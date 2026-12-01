@@ -41,6 +41,11 @@ export interface InternalSessionMessageRuntime {
     };
     /** The worker's scope. Unset is "fleet". */
     scope?: SessionMessageScope;
+    /**
+     * Review S5 (#376): a synchronous check run just before the message is queued, its only external write. A turn's
+     * tool passes its bridge fence (control-bridge-fence.ts); it throws to stop the send.
+     */
+    beforeEnqueue?: () => void;
 }
 
 function normalizeSessionId(value: unknown): string {
@@ -238,6 +243,7 @@ export async function sendInternalSessionMessage(
         crossOwnerPreamble +
         replyInstructions +
         `\nRequest body:\n${body}`;
+    runtime.beforeEnqueue?.();
     // With secret redaction on, a token in the subject or body is not queued:
     // the target session reads [REDACTED] in its place.
     await runtime.duroxideClient.enqueueEvent(
@@ -288,6 +294,7 @@ export async function replyInternalSessionMessage(
         `[SESSION_MESSAGE_RESPONSE request_id=${requestId} from=${fromSessionId}${relationTag} verdict=${verdict}]\n` +
         `${guidance}\n\n` +
         body;
+    runtime.beforeEnqueue?.();
     await runtime.duroxideClient.enqueueEvent(
         orchestrationId,
         "messages",

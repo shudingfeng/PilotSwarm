@@ -88,6 +88,8 @@ The authoring path is capability-aware:
 
 Keep the `workflow-authoring` skill registered; its Decision section is behind a capability guard. At session creation, Workflow guidance adds one current line: either `Decision nodes are unavailable: no eligible Cluster Decision Default is configured.` or `Decision nodes are available with default <qualified model>.` The skill can therefore teach the syntax without telling an LLM on an unconfigured cluster to use it.
 
+> **Superseded after 0.8.14** (`docs/proposals/agent-decide-tool.md`, phase 0): that line went stale in a warm session, which is not rebuilt when the Cluster Decision Default changes (seen in the CHK rollout). The guidance now carries one static line, `Save flags and Start refuses Decision states without an eligible Cluster Decision Default.`, and never states availability or a default model. Save and Start still check availability live.
+
 ```json
 {
   "workflows": {
@@ -465,7 +467,7 @@ Keep a compact test matrix:
 13. Provider qualification test: Workflow core makes no provider-type check; the concrete adapter's supported credential mode is tested.
 14. Qualification probe for real Foundry endpoint and RBAC behavior.
 
-## Portal and TUI
+## portal
 
 Reuse existing Workflow Start, Node summary, and JSON output surfaces.
 
@@ -494,7 +496,7 @@ Do not show every attempt, hashes, request IDs, or a parallel detail subsystem. 
 11. Add the small `provider_inference_operations` table and idempotent token settlement.
 12. Add one inference call counter, existing token usage, and traces.
 13. Add a new controller version and freeze 1.1.0. No Decision feature flag is needed because old IR cannot name the node.
-14. Reuse existing Start, Node output, fixture, Portal, and TUI helpers.
+14. Reuse existing Start, Node output, fixture, and Portal helpers.
 
 ## Formal review
 

@@ -9,22 +9,65 @@
  *     leader, so a group kill misses its children
  *   - after the process dies, the CLI still lists the task as running
  *
- *   - after a detached shell ends by itself, the CLI still lists it as
- *     running with its pid, which the host may give to another process
+ *   - after a detached shell ended by itself, CLI 1.0.83 kept listing it as
+ *     running with its pid, which the host may give to another process;
+ *     CLI 1.0.112 reports it completed
  *
- * The CLI runs on this host, so its pids are ours. These helpers walk the
- * process tree below a pid: /proc on Linux, WMI on Windows, `ps` elsewhere.
+ * Verified on SDK 1.0.34 (Linux): the reported pid's parent is a wrapper
+ * that leads a new session and process group, below the CLI process.
+ * Neither CopilotClient.stop() nor the CLI's exit ends that session, and a
+ * descendant that leaves the shell's tree (a daemon re-parented to init)
+ * stays in it, so shellProcessScope and killShellProcessScopes stop it by its
+ * session.
  *
- * On Windows they read WMI through [wmisearcher], which needs no PowerShell
- * module: loading one (Get-CimInstance's) took over 5 s on a fresh host, a
- * CI runner with many modules and no module analysis cache. [wmisearcher]
- * also runs in Constrained Language Mode, and the WMI time it prints is
- * converted here.
+ * The CLI runs on this host, so its pids are ours. These helpers read the
+ * process table once per pass (/proc on Linux, one `ps -A` elsewhere) and
+ * signal a numeric pid only while it still runs the process that was bound:
+ * the same pid and the same start time, exactly as recorded, checked
+ * synchronously right before the signal together with the caller's deadline.
+ * When the start time cannot be read, nothing is signalled. A killed process
+ * is reaped by its parent, or by the init process once it is re-parented; in
+ * a container whose PID 1 does not reap, it stays a zombie that holds only
+ * its pid.
+ *
+ * On Windows they read the process table through WMI ([wmisearcher], which
+ * needs no PowerShell module: loading one, Get-CimInstance's, took over 5 s on
+ * a fresh host, a CI runner with many modules and no module analysis cache;
+ * [wmisearcher] also runs in Constrained Language Mode), and the WMI time it
+ * prints is converted here. Windows has no process groups or sessions to
+ * signal, so there only a process tree is ended: its root must still run the
+ * process that was bound, the tree must not hold this process (an ancestor of
+ * it), and the native taskkill ends it, which also reaches a child started
+ * after the process table was read.
  */
 import { execFileSync } from "node:child_process";
 import fs from "node:fs";
 
 const WINDOWS_POWERSHELL = "C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe";
+const WINDOWS_TASKKILL = "C:\\Windows\\System32\\taskkill.exe";
+
+/**
+ * How long one command these helpers run (PowerShell, taskkill, `ps`) may
+ * take. They run synchronously, so the caller waits that long at most.
+ */
+export interface ProcessQueryOptions {
+    /** 5 s when not given. */
+    timeoutMs?: number;
+}
+
+const COMMAND_TIMEOUT_MS = 5_000;
+
+/**
+ * A WMI time, "yyyymmddHHMMSS.ffffff" and its offset from UTC in minutes
+ * ("+000", "-480"), in epoch milliseconds; undefined when it is not one.
+ */
+export function wmiDateTimeMs(value: string): number | undefined {
+    const match = /^(\d{4})(\d{2})(\d{2})(\d{2})(\d{2})(\d{2})\.(\d{3})\d{3}([+-]\d{3})$/.exec(value.trim());
+    if (!match) return undefined;
+    const [year, month, day, hour, minute, second, millis, offsetMinutes] = match.slice(1).map(Number);
+    const ms = Date.UTC(year, month - 1, day, hour, minute, second, millis) - offsetMinutes * 60_000;
+    return Number.isFinite(ms) && ms > 0 ? ms : undefined;
+}
 
 /**
  * Kill every process of a process group (Workflow Simplified stage 2.4, PR 235 6e2a1fec: a script leads its own group, so
@@ -51,6 +94,53 @@ export function processAlive(pid: number): boolean {
     }
 }
 
+/** One process as the host lists it. */
+export interface ProcessInfo {
+    pid: number;
+    ppid: number;
+    /** 0 on Windows, which has no process groups. */
+    pgid: number;
+    /** Linux only: `ps` and WMI elsewhere give no session id. */
+    sid?: number;
+    /** Ended and not yet reaped: it holds its pid but runs nothing. */
+    zombie: boolean;
+    /**
+     * When it started, in the host's own unit: clock ticks after boot on Linux (exact), epoch milliseconds elsewhere
+     * (to the second from `ps`, to the millisecond from WMI on Windows). NaN when unreadable. Compare it only with a
+     * start read on the same host.
+     */
+    start: number;
+}
+
+/** A process bound by its pid and start time; a pid whose start differs now runs another process. */
+export interface ProcessIdentity {
+    pid: number;
+    start: number;
+}
+
+export type ProcessSnapshot = ReadonlyMap<number, ProcessInfo>;
+
+/** The host's process table and signals. Injectable for tests; defaultProcessHost() is the real one. */
+export interface ProcessHost {
+    platform: NodeJS.Platform;
+    selfPid: number;
+    /** True when read() is cheap and current (/proc): each signal re-reads its target first. Otherwise the pass's snapshot stands for it. */
+    freshReads: boolean;
+    /** Every process, or undefined when the host cannot list them all. */
+    snapshot(): Map<number, ProcessInfo> | undefined;
+    read(pid: number): ProcessInfo | undefined;
+    exists(pid: number): boolean;
+    /** A start (ProcessInfo.start) in epoch milliseconds, or undefined when the host cannot tell. */
+    startEpochMs(info: ProcessInfo): number | undefined;
+    kill(target: number, signal: NodeJS.Signals | 0): void;
+    /**
+     * Windows: end a process and every process below it with the native taskkill. False when that failed (the root
+     * may have exited); killProcessTree then signals the processes it listed one by one.
+     */
+    killTree?(pid: number): boolean;
+    now(): number;
+}
+
 let clockTicksPerSecond: number | undefined;
 function linuxClockTicks(): number {
     if (clockTicksPerSecond === undefined) {
@@ -63,28 +153,193 @@ function linuxClockTicks(): number {
     return clockTicksPerSecond;
 }
 
-/**
- * A WMI time, "yyyymmddHHMMSS.ffffff" and its offset from UTC in minutes
- * ("+000", "-480"), in epoch milliseconds; undefined when it is not one.
- */
-export function wmiDateTimeMs(value: string): number | undefined {
-    const match = /^(\d{4})(\d{2})(\d{2})(\d{2})(\d{2})(\d{2})\.(\d{3})\d{3}([+-]\d{3})$/.exec(value.trim());
-    if (!match) return undefined;
-    const [year, month, day, hour, minute, second, millis, offsetMinutes] = match.slice(1).map(Number);
-    const ms = Date.UTC(year, month - 1, day, hour, minute, second, millis) - offsetMinutes * 60_000;
-    return Number.isFinite(ms) && ms > 0 ? ms : undefined;
+let linuxBootSeconds: number | undefined;
+function linuxBootTime(): number | undefined {
+    if (linuxBootSeconds === undefined) {
+        try {
+            const seconds = Number(/^btime (\d+)$/m.exec(fs.readFileSync("/proc/stat", "utf8"))?.[1]);
+            if (Number.isFinite(seconds) && seconds > 0) linuxBootSeconds = seconds;
+        } catch { /* unknown */ }
+    }
+    return linuxBootSeconds;
 }
 
-/**
- * How long one command these helpers run (PowerShell, taskkill, `ps`) may
- * take. They run synchronously, so the caller waits that long at most.
- */
-export interface ProcessQueryOptions {
-    /** 5 s when not given. */
-    timeoutMs?: number;
+/** /proc/<pid>/stat: "pid (comm) state ppid pgrp session ... starttime"; comm may hold spaces and parens. */
+function parseLinuxStat(pid: number, stat: string): ProcessInfo | undefined {
+    const fields = stat.slice(stat.lastIndexOf(")") + 2).split(" ");
+    const [ppid, pgid, sid, start] = [Number(fields[1]), Number(fields[2]), Number(fields[3]), Number(fields[19])];
+    if (!Number.isInteger(ppid) || !Number.isInteger(pgid) || !Number.isInteger(sid)) return undefined;
+    return { pid, ppid, pgid, sid, zombie: fields[0] === "Z" || fields[0] === "X", start: Number.isFinite(start) ? start : Number.NaN };
 }
 
-const COMMAND_TIMEOUT_MS = 5_000;
+function readLinuxProcess(pid: number): ProcessInfo | undefined {
+    try {
+        return parseLinuxStat(pid, fs.readFileSync(`/proc/${pid}/stat`, "utf8"));
+    } catch {
+        return undefined;
+    }
+}
+
+const PS_FIELDS = "pid=,ppid=,pgid=,stat=,lstart=";
+
+/** One `ps -o pid=,ppid=,pgid=,stat=,lstart=` line; lstart ("Tue Nov 24 21:41:58 2026") holds spaces. */
+function parsePsLine(line: string): ProcessInfo | undefined {
+    const parts = line.trim().split(/\s+/);
+    if (parts.length < 5) return undefined;
+    const [pid, ppid, pgid] = parts.slice(0, 3).map(Number);
+    if (!Number.isInteger(pid) || !Number.isInteger(ppid) || !Number.isInteger(pgid)) return undefined;
+    const start = Date.parse(parts.slice(4).join(" "));
+    return { pid, ppid, pgid, zombie: parts[3].startsWith("Z"), start: Number.isFinite(start) ? start : Number.NaN };
+}
+
+function runPs(args: string[], timeoutMs = COMMAND_TIMEOUT_MS): string | undefined {
+    try {
+        return execFileSync("ps", args, { encoding: "utf8", timeout: timeoutMs, env: { ...process.env, LC_ALL: "C" } });
+    } catch {
+        return undefined;
+    }
+}
+
+const signalOf = (target: number, signal: NodeJS.Signals | 0) => { process.kill(target, signal); };
+
+const linuxHost: ProcessHost = {
+    platform: "linux",
+    get selfPid() { return process.pid; },
+    freshReads: true,
+    snapshot() {
+        let entries: string[];
+        try {
+            entries = fs.readdirSync("/proc");
+        } catch {
+            return undefined;
+        }
+        const table = new Map<number, ProcessInfo>();
+        for (const entry of entries) {
+            if (!/^\d+$/.test(entry)) continue;
+            const info = readLinuxProcess(Number(entry));
+            if (info) table.set(info.pid, info);
+        }
+        return table;
+    },
+    read: readLinuxProcess,
+    exists: processAlive,
+    startEpochMs(info) {
+        const boot = linuxBootTime();
+        if (boot === undefined || !Number.isFinite(info.start)) return undefined;
+        return boot * 1000 + Math.round((info.start / linuxClockTicks()) * 1000);
+    },
+    kill: signalOf,
+    now: () => Date.now(),
+};
+
+function psHostWith(timeoutMs: number): ProcessHost {
+    return {
+        platform: process.platform,
+        get selfPid() { return process.pid; },
+        freshReads: false,
+        snapshot() {
+            const out = runPs(["-A", "-o", PS_FIELDS], timeoutMs);
+            if (out === undefined) return undefined;
+            const table = new Map<number, ProcessInfo>();
+            for (const line of out.split("\n")) {
+                const info = parsePsLine(line);
+                if (info) table.set(info.pid, info);
+            }
+            return table;
+        },
+        read(pid) {
+            const out = runPs(["-o", PS_FIELDS, "-p", String(pid)], timeoutMs);
+            return out === undefined ? undefined : parsePsLine(out);
+        },
+        exists: processAlive,
+        startEpochMs: (info) => (Number.isFinite(info.start) ? info.start : undefined),
+        kill: signalOf,
+        now: () => Date.now(),
+    };
+}
+
+const psHost = psHostWith(COMMAND_TIMEOUT_MS);
+
+/** One "pid parent-pid creation-date" line of the WMI queries below; the date is empty for a few system processes. */
+function parseWmiProcessLine(line: string): ProcessInfo | undefined {
+    const row = /^(\d+) (\d+)(?: (\S+))?$/.exec(line.trim());
+    if (!row) return undefined;
+    const pid = Number(row[1]);
+    const ppid = Number(row[2]);
+    if (!Number.isSafeInteger(pid) || !Number.isSafeInteger(ppid)) return undefined;
+    return { pid, ppid, pgid: 0, zombie: false, start: (row[3] === undefined ? undefined : wmiDateTimeMs(row[3])) ?? Number.NaN };
+}
+
+function windowsHostWith(timeoutMs: number): ProcessHost {
+    /** Win32_Process rows through [wmisearcher], one "pid parent-pid creation-date" line each; undefined when the query fails. */
+    const query = (where: string): string | undefined => {
+        try {
+            return execFileSync(WINDOWS_POWERSHELL, [
+                "-NoLogo", "-NoProfile", "-NonInteractive", "-Command",
+                `foreach ($p in ([wmisearcher]'SELECT ProcessId, ParentProcessId, CreationDate FROM Win32_Process${where}').Get()) `
+                + "{ [string]$p.ProcessId + ' ' + [string]$p.ParentProcessId + ' ' + [string]$p.CreationDate }",
+            ], { encoding: "utf8", timeout: timeoutMs, windowsHide: true, stdio: ["ignore", "pipe", "ignore"] });
+        } catch {
+            return undefined;
+        }
+    };
+    return {
+        platform: "win32",
+        get selfPid() { return process.pid; },
+        freshReads: false,
+        snapshot() {
+            const out = query("");
+            if (out === undefined) return undefined;
+            const table = new Map<number, ProcessInfo>();
+            for (const line of out.split("\n")) {
+                if (!line.trim()) continue;
+                const info = parseWmiProcessLine(line);
+                // An unreadable line could hide an ancestor of this process or a tree's root: none of it is used.
+                if (!info) return undefined;
+                table.set(info.pid, info);
+            }
+            // A list without this process is incomplete.
+            return table.has(process.pid) ? table : undefined;
+        },
+        read(pid) {
+            if (!Number.isInteger(pid) || pid <= 0) return undefined;
+            const lines = (query(` WHERE ProcessId = ${pid}`) ?? "").split("\n").filter((line) => line.trim());
+            const info = lines.length === 1 ? parseWmiProcessLine(lines[0]) : undefined;
+            return info?.pid === pid ? info : undefined;
+        },
+        exists: processAlive,
+        startEpochMs: (info) => (Number.isFinite(info.start) ? info.start : undefined),
+        kill: signalOf,
+        killTree(pid) {
+            try {
+                execFileSync(WINDOWS_TASKKILL, ["/F", "/T", "/PID", String(pid)], { timeout: timeoutMs, windowsHide: true, stdio: "ignore" });
+                return true;
+            } catch {
+                return false;
+            }
+        },
+        now: () => Date.now(),
+    };
+}
+
+const windowsHost = windowsHostWith(COMMAND_TIMEOUT_MS);
+
+/**
+ * The real process table of this host: /proc on Linux, WMI on Windows, `ps` on other POSIX hosts. `timeoutMs`
+ * bounds each command it runs (5 s when not given).
+ */
+export function defaultProcessHost({ timeoutMs }: ProcessQueryOptions = {}): ProcessHost {
+    const ms = timeoutMs ?? COMMAND_TIMEOUT_MS;
+    if (process.platform === "win32") return ms === COMMAND_TIMEOUT_MS ? windowsHost : windowsHostWith(ms);
+    if (fs.existsSync("/proc/self/stat")) return linuxHost;
+    return ms === COMMAND_TIMEOUT_MS ? psHost : psHostWith(ms);
+}
+
+/** One process as the host lists it now, or undefined when it is gone or the host cannot tell. */
+export function readProcess(pid: number, host: ProcessHost = defaultProcessHost()): ProcessInfo | undefined {
+    if (!Number.isInteger(pid) || pid <= 0) return undefined;
+    return host.read(pid);
+}
 
 /**
  * When a process started, in epoch milliseconds, or undefined when this host
@@ -92,157 +347,288 @@ const COMMAND_TIMEOUT_MS = 5_000;
  * plus the boot time from /proc/stat. Windows: the WMI CreationDate.
  * Elsewhere: `ps -o lstart=`, to the second.
  */
-export function processStartTimeMs(pid: number, { timeoutMs = COMMAND_TIMEOUT_MS }: ProcessQueryOptions = {}): number | undefined {
-    if (process.platform === "win32") {
-        if (!Number.isInteger(pid) || pid <= 0) return undefined;
-        try {
-            const out = execFileSync(WINDOWS_POWERSHELL, [
-                "-NoLogo", "-NoProfile", "-NonInteractive", "-Command",
-                `foreach ($p in ([wmisearcher]'SELECT CreationDate FROM Win32_Process WHERE ProcessId = ${pid}').Get()) { $p.CreationDate }`,
-            ], { encoding: "utf8", timeout: timeoutMs, windowsHide: true, stdio: ["ignore", "pipe", "ignore"] });
-            return wmiDateTimeMs(out);
-        } catch {
-            return undefined;
-        }
-    }
-    if (fs.existsSync("/proc/self/stat")) {
-        try {
-            const stat = fs.readFileSync(`/proc/${pid}/stat`, "utf8");
-            // Fields after "(comm) " start at field 3, so field 22 is [19].
-            const ticks = Number(stat.slice(stat.lastIndexOf(")") + 2).split(" ")[19]);
-            const bootSeconds = Number(/^btime (\d+)$/m.exec(fs.readFileSync("/proc/stat", "utf8"))?.[1]);
-            if (!Number.isFinite(ticks) || !Number.isFinite(bootSeconds) || bootSeconds <= 0) return undefined;
-            return bootSeconds * 1000 + Math.round((ticks / linuxClockTicks()) * 1000);
-        } catch {
-            return undefined;
-        }
-    }
-    try {
-        const out = execFileSync("ps", ["-o", "lstart=", "-p", String(pid)], {
-            encoding: "utf8", timeout: timeoutMs, env: { ...process.env, LC_ALL: "C" },
-        }).trim();
-        const ms = Date.parse(out);
-        return Number.isFinite(ms) ? ms : undefined;
-    } catch {
-        return undefined;
-    }
+export function processStartTimeMs(pid: number, options: ProcessQueryOptions = {}): number | undefined {
+    const host = defaultProcessHost(options);
+    const info = readProcess(pid, host);
+    return info ? host.startEpochMs(info) : undefined;
+}
+
+/**
+ * A process's parent, process group and, on Linux, session. Undefined when it is gone or this host cannot tell.
+ * Elsewhere `ps` and WMI give no session id, so only the group is known (0 on Windows, which has none).
+ */
+export function processIds(pid: number): { ppid: number; pgid: number; sid?: number } | undefined {
+    const info = readProcess(pid);
+    if (!info) return undefined;
+    return info.sid === undefined ? { ppid: info.ppid, pgid: info.pgid } : { ppid: info.ppid, pgid: info.pgid, sid: info.sid };
 }
 
 /** How much later than its task a process may seem to start: the boot time and `ps` are in whole seconds. */
 const START_TIME_SLACK_MS = 2_000;
 
+function taskStartMs(startedAt: unknown): number {
+    return typeof startedAt === "string" ? Date.parse(startedAt)
+        : typeof startedAt === "number" ? startedAt : Number.NaN;
+}
+
+const signallable = (host: ProcessHost, pid: unknown): pid is number =>
+    typeof pid === "number" && Number.isInteger(pid) && pid > 1 && pid !== host.selfPid;
+
 /**
  * True while `pid` still runs the process a task started at `startedAt`.
  * CLI 1.0.83 keeps a detached shell's pid after the shell ends, and the host
  * may give that pid to another process later. A process that started after
- * the task is that other process, and must never be killed. When either
- * start time is unknown, a live pid counts.
+ * the task is that other process. When either start time is unknown, a live
+ * pid counts: this answers whether a task still runs (the busy check), and
+ * never decides a signal; the kills bind the process by its exact start.
+ * A zombie (ended, not yet reaped) does not run.
  */
-export function taskProcessAlive(pid: unknown, startedAt?: unknown, options: ProcessQueryOptions = {}): boolean {
-    if (typeof pid !== "number" || !Number.isInteger(pid) || pid <= 1 || pid === process.pid) return false;
-    if (!processAlive(pid)) return false;
-    const taskStart = typeof startedAt === "string" ? Date.parse(startedAt)
-        : typeof startedAt === "number" ? startedAt : Number.NaN;
-    if (!Number.isFinite(taskStart)) return true;
-    const processStart = processStartTimeMs(pid, options);
+export function taskProcessAlive(pid: unknown, startedAt?: unknown, host: ProcessHost = defaultProcessHost()): boolean {
+    if (typeof pid !== "number" || !Number.isInteger(pid) || pid <= 1 || pid === host.selfPid) return false;
+    if (!host.exists(pid)) return false;
+    const taskStart = taskStartMs(startedAt);
+    // /proc reads are cheap; `ps` runs only when a start time is to be compared.
+    const info = host.freshReads || Number.isFinite(taskStart) ? host.read(pid) : undefined;
+    if (info?.zombie) return false;
+    if (!Number.isFinite(taskStart) || !info) return true;
+    const processStart = host.startEpochMs(info);
     if (processStart === undefined) return true;
     return processStart <= taskStart + START_TIME_SLACK_MS;
 }
 
-/** Parent pid to child pids, for every process this host lists. */
-function childrenByParent(rootPid: number, timeoutMs: number): Map<number, number[]> | undefined {
-    const children = new Map<number, number[]>();
-    const add = (pid: number, ppid: number) => {
-        if (!Number.isInteger(pid) || !Number.isInteger(ppid)) return;
-        const list = children.get(ppid);
-        if (list) list.push(pid);
-        else children.set(ppid, [pid]);
-    };
-    if (process.platform === "win32") {
-        try {
-            const out = execFileSync(WINDOWS_POWERSHELL, [
-                "-NoLogo", "-NoProfile", "-NonInteractive", "-Command",
-                "foreach ($p in ([wmisearcher]'SELECT ProcessId, ParentProcessId FROM Win32_Process').Get()) { [string]$p.ProcessId + ' ' + [string]$p.ParentProcessId }",
-            ], { encoding: "utf8", timeout: timeoutMs, windowsHide: true, stdio: ["ignore", "pipe", "ignore"] });
-            let includesSelf = false;
-            let includesRoot = false;
-            for (const line of out.split("\n")) {
-                if (!line.trim()) continue;
-                const row = /^(\d+) (\d+)$/.exec(line.trim());
-                if (!row) return undefined;
-                const childPid = Number(row[1]);
-                includesSelf ||= childPid === process.pid;
-                includesRoot ||= childPid === rootPid;
-                add(childPid, Number(row[2]));
-            }
-            // An incomplete snapshot could hide an ancestor or a root that has exited.
-            return includesSelf && includesRoot ? children : undefined;
-        } catch {
-            return undefined;
-        }
-    }
-    if (fs.existsSync("/proc/self/stat")) {
-        for (const entry of fs.readdirSync("/proc")) {
-            if (!/^\d+$/.test(entry)) continue;
-            try {
-                // "pid (comm) state ppid ..."; comm may hold spaces and parens.
-                const stat = fs.readFileSync(`/proc/${entry}/stat`, "utf8");
-                const fields = stat.slice(stat.lastIndexOf(")") + 2).split(" ");
-                add(Number(entry), Number(fields[1]));
-            } catch { /* the process ended while we read */ }
-        }
-        return children;
-    }
-    try {
-        const out = execFileSync("ps", ["-A", "-o", "pid=,ppid="], { encoding: "utf8", timeout: timeoutMs });
-        for (const line of out.split("\n")) {
-            const [pid, ppid] = line.trim().split(/\s+/).map(Number);
-            add(pid, ppid);
-        }
-    } catch { /* no ps: only the pid itself is killed */ }
-    return children;
+/** True when `info` is the process its task started: it started no later than the task. False when either start is unknown. */
+function startedByTask(host: ProcessHost, info: ProcessInfo, startedAt: unknown): boolean {
+    const taskStart = taskStartMs(startedAt);
+    if (!Number.isFinite(taskStart)) return false;
+    const processStart = host.startEpochMs(info);
+    return processStart !== undefined && processStart <= taskStart + START_TIME_SLACK_MS;
 }
 
 /**
- * Stop a process and every process below it. Returns true if any process
- * was killed. Never kills this process or pid 1. On POSIX the root dies
- * first, so a loop cannot start new children; the listed children are then
- * killed by pid even after they are re-parented.
+ * SIGKILL `pid` only if it still runs the process recorded as `start` (and `belongs` to the caller's scope), and only
+ * before `deadline`. Everything between the check and the signal is synchronous, so a caller that gave up (its deadline
+ * passed) never signals, and a pid cannot change hands between the check and the kill except by an exit in that instant.
  */
-export function killProcessTree(pid: unknown, { timeoutMs = COMMAND_TIMEOUT_MS }: ProcessQueryOptions = {}): boolean {
-    if (typeof pid !== "number" || !Number.isInteger(pid) || pid <= 1 || pid === process.pid) return false;
-    if (!processAlive(pid)) return false;
-    const children = childrenByParent(pid, timeoutMs);
-    if (!children) return false;
-    const tree: number[] = [];
+function signalProcess(
+    host: ProcessHost, pid: number, start: number, deadline: number, snapshot: ProcessSnapshot | undefined,
+    belongs?: (info: ProcessInfo) => boolean,
+): boolean {
+    if (!signallable(host, pid) || !Number.isFinite(start)) return false;
+    const info = host.freshReads ? host.read(pid) : snapshot?.get(pid);
+    if (!info || info.zombie || info.start !== start || (belongs && !belongs(info))) return false;
+    if (!(host.now() < deadline)) return false;
+    try {
+        host.kill(pid, "SIGKILL");
+        return true;
+    } catch {
+        return false;
+    }
+}
+
+export interface KillOptions {
+    /** Absolute time (ms, host.now()) after which nothing is signalled. */
+    deadline?: number;
+    host?: ProcessHost;
+    /** Without a `host`: how long each command of the real host may take (5 s when not given). */
+    timeoutMs?: number;
+}
+
+/**
+ * SIGKILL a process and every process below it. Returns true if any process
+ * was killed. Never kills this process or pid 1. The root dies first, so a
+ * loop cannot start new children; the listed children are then killed by
+ * pid even after they are re-parented, each only while it still runs the
+ * process listed. With `identity`, the root must still be that process
+ * (same pid and start); without one, the process now holding the pid is
+ * taken (a caller's own child, whose pid cannot be reused before it is
+ * reaped). On Windows a tree that holds this process (an ancestor of it) is
+ * never ended, and the native taskkill ends the rest; when it fails (the root
+ * may have exited), the listed processes are signalled one by one.
+ */
+export function killProcessTree(pid: unknown, opts: KillOptions & { identity?: ProcessIdentity; snapshot?: ProcessSnapshot } = {}): boolean {
+    const host = opts.host ?? defaultProcessHost({ timeoutMs: opts.timeoutMs });
+    if (!signallable(host, pid)) return false;
+    const snapshot = opts.snapshot ?? host.snapshot();
+    const root = snapshot?.get(pid);
+    if (!snapshot || !root || root.zombie) return false;
+    if (opts.identity && (opts.identity.pid !== pid || opts.identity.start !== root.start)) return false;
+    const children = new Map<number, ProcessInfo[]>();
+    for (const info of snapshot.values()) {
+        const list = children.get(info.ppid);
+        if (list) list.push(info);
+        else children.set(info.ppid, [info]);
+    }
+    const tree: ProcessInfo[] = [];
     const seen = new Set<number>();
-    let containsSelf = false;
-    const walk = (current: number) => {
-        if (current === process.pid) {
-            containsSelf = true;
-            return;
-        }
-        if (seen.has(current) || current <= 1) return;
-        seen.add(current);
+    let holdsSelf = false;
+    const walk = (current: ProcessInfo) => {
+        if (current.pid === host.selfPid) holdsSelf = true;
+        if (seen.has(current.pid) || current.pid === host.selfPid || current.pid <= 1) return;
+        seen.add(current.pid);
         tree.push(current);
-        for (const child of children.get(current) ?? []) walk(child);
+        for (const child of children.get(current.pid) ?? []) walk(child);
     };
-    walk(pid);
-    if (process.platform === "win32") {
-        if (containsSelf) return false;
-        try {
-            execFileSync("C:\\Windows\\System32\\taskkill.exe", ["/F", "/T", "/PID", String(pid)], {
-                timeout: timeoutMs, windowsHide: true, stdio: "ignore",
-            });
-            return true;
-        } catch { /* the root may have exited; still stop its snapshotted children */ }
+    walk(root);
+    const deadline = opts.deadline ?? Number.POSITIVE_INFINITY;
+    if (host.platform === "win32") {
+        // taskkill /T would end this process too.
+        if (holdsSelf || !(host.now() < deadline)) return false;
+        if (host.killTree?.(pid)) return true;
     }
     let killed = false;
     for (const target of tree) {
-        try {
-            process.kill(target, "SIGKILL");
-            killed = true;
-        } catch { /* already gone */ }
+        if (signalProcess(host, target.pid, target.start, deadline, snapshot)) killed = true;
     }
     return killed;
+}
+
+/** The session (Linux) or process group (elsewhere) a background shell runs in; see shellProcessScope. */
+export interface ShellProcessScope {
+    kind: "session" | "group";
+    id: number;
+    /** The leader when the scope was taken, so a later kill can tell that its id was not reused. Without it, nothing is killed. */
+    leader?: ProcessIdentity;
+}
+
+/**
+ * The session (Linux) or process group (elsewhere) of a running background shell, when that scope is the shell's
+ * own: its leader is the shell or one of its ancestors, with at least one process (the CLI) between the leader and
+ * this process. That keeps out this process's own session and group, the CLI's, anything above them, and a shell
+ * whose CLI this process did not start. This process may be PID 1 (a container's only process). Undefined otherwise,
+ * when either start time is unknown, and on Windows.
+ */
+export function shellProcessScope(pid: unknown, startedAt?: unknown, opts: { host?: ProcessHost; snapshot?: ProcessSnapshot } = {}): ShellProcessScope | undefined {
+    const host = opts.host ?? defaultProcessHost();
+    if (host.platform === "win32" || !signallable(host, pid)) return undefined;
+    const snapshot = opts.snapshot ?? host.snapshot();
+    const shell = snapshot?.get(pid);
+    if (!snapshot || !shell || shell.zombie || !startedByTask(host, shell, startedAt)) return undefined;
+    const kind = shell.sid !== undefined ? "session" : "group";
+    const id = shell.sid ?? shell.pgid;
+    const own = snapshot.get(host.selfPid);
+    if (!own || id <= 1 || id === host.selfPid || id === own.pgid || id === own.sid) return undefined;
+    const chain: number[] = [];
+    let current = pid;
+    for (let depth = 0; depth < 64; depth++) {
+        chain.push(current);
+        if (current === host.selfPid || current <= 1) break;
+        const info = snapshot.get(current);
+        if (!info) return undefined;
+        current = info.ppid;
+    }
+    const leaderAt = chain.indexOf(id);
+    const selfAt = chain.indexOf(host.selfPid);
+    if (leaderAt < 0 || selfAt < leaderAt + 2) return undefined;
+    const leader = snapshot.get(id);
+    if (!leader || leader.zombie || !Number.isFinite(leader.start)) return undefined;
+    return { kind, id, leader: { pid: id, start: leader.start } };
+}
+
+/**
+ * Bind a running background shell: its identity (pid and exact start), for a later kill of its tree, and its own
+ * scope (shellProcessScope, none on Windows). Empty when the pid does not run a process its task started, or when
+ * that cannot be told.
+ */
+export function bindShellProcess(pid: unknown, startedAt: unknown, opts: { host?: ProcessHost; snapshot?: ProcessSnapshot } = {}): { identity?: ProcessIdentity; scope?: ShellProcessScope } {
+    const host = opts.host ?? defaultProcessHost();
+    if (!signallable(host, pid)) return {};
+    const snapshot = opts.snapshot ?? host.snapshot();
+    const info = snapshot?.get(pid);
+    if (!info || info.zombie || !Number.isFinite(info.start) || !startedByTask(host, info, startedAt)) return {};
+    return { identity: { pid, start: info.start }, scope: shellProcessScope(pid, startedAt, { host, snapshot }) };
+}
+
+/**
+ * SIGKILL what is left of each shell's scope (shellProcessScope): its process group, then on Linux every other
+ * process of its session, which reaches descendants that moved to a group of their own. An id stays taken while any
+ * process of its group or session lives, so a remaining member belongs to the scope that was taken. The one reuse to
+ * rule out is a scope that emptied and a new leader that took its id; then nothing is killed, as for a scope without
+ * a recorded leader. One process-table read per pass serves every scope. Returns, per scope, whether any process
+ * was signalled.
+ */
+export function killShellProcessScopes(scopes: ReadonlyArray<ShellProcessScope | undefined>, opts: KillOptions = {}): boolean[] {
+    const host = opts.host ?? defaultProcessHost();
+    const deadline = opts.deadline ?? Number.POSITIVE_INFINITY;
+    const results = scopes.map(() => false);
+    if (host.platform === "win32") return results;
+    const valid = (scope: ShellProcessScope | undefined): scope is ShellProcessScope & { leader: ProcessIdentity } => !!scope
+        && signallable(host, scope.id) && !!scope.leader && scope.leader.pid === scope.id && Number.isFinite(scope.leader.start);
+    // The leader now: the recorded one (same start), or gone. A pid that is listed under another start, or that
+    // exists but cannot be read, is another process: skip.
+    const leaderHolds = (scope: ShellProcessScope & { leader: ProcessIdentity }, table: ProcessSnapshot | undefined) => {
+        const leader = host.freshReads ? host.read(scope.id) : table?.get(scope.id);
+        if (leader) return leader.start === scope.leader.start;
+        return !host.exists(scope.id);
+    };
+    // One read serves the group kills and the first session pass. A group is signalled only while it has a live
+    // member, so a scope whose processes all ended (or wait as zombies) counts as not signalled.
+    let table = host.snapshot();
+    if (!table) return results;
+    const liveGroups = new Set<number>();
+    for (const info of table.values()) if (!info.zombie) liveGroups.add(info.pgid);
+    for (let i = 0; i < scopes.length; i++) {
+        const scope = scopes[i];
+        if (!valid(scope) || !liveGroups.has(scope.id) || !leaderHolds(scope, table)) continue;
+        if (!(host.now() < deadline)) break;
+        try {
+            host.kill(-scope.id, "SIGKILL");
+            results[i] = true;
+        } catch { /* no such group */ }
+    }
+    const sessions = scopes.flatMap((scope, i) => (valid(scope) && scope.kind === "session" ? [{ scope, i }] : []));
+    // A member may fork while it is listed; its child joins the session, so list again.
+    for (let pass = 0; pass < 3 && sessions.length > 0; pass++) {
+        // Without fresh reads, a member a group kill just ended would still be listed as running.
+        if (pass > 0 || (!host.freshReads && results.some(Boolean))) table = host.snapshot();
+        if (!table) break;
+        const bySession = new Map<number, ProcessInfo[]>();
+        for (const info of table.values()) {
+            if (info.sid === undefined || info.zombie || !signallable(host, info.pid)) continue;
+            const list = bySession.get(info.sid);
+            if (list) list.push(info);
+            else bySession.set(info.sid, [info]);
+        }
+        let signalled = false;
+        for (const { scope, i } of sessions) {
+            const members = bySession.get(scope.id);
+            if (!members || !leaderHolds(scope, table)) continue;
+            for (const member of members) {
+                if (signalProcess(host, member.pid, member.start, deadline, table, (info) => info.sid === scope.id)) {
+                    results[i] = true;
+                    signalled = true;
+                }
+            }
+        }
+        if (!signalled) break;
+    }
+    return results;
+}
+
+/** killShellProcessScopes for one scope. */
+export function killShellProcessScope(scope: ShellProcessScope | undefined, opts: KillOptions = {}): boolean {
+    return killShellProcessScopes([scope], opts)[0];
+}
+
+/** A running background shell read from the CLI's task list without stopping it, bound at the same time (bindShellProcess). */
+export interface ListedShell {
+    pid: number;
+    startedAt?: unknown;
+    identity?: ProcessIdentity;
+    scope?: ShellProcessScope;
+}
+
+/**
+ * SIGKILL shells listed before their runtime stopped: each shell and the processes below it while its pid still runs
+ * the bound process, then what is left of its scope. The scope must be read before the stop, while the CLI still sits
+ * between this process and the shell (shellProcessScope). Returns how many shells had a process left to kill.
+ * Windows has no scopes: only the shells' trees are ended there.
+ */
+export function killListedShells(shells: ReadonlyArray<ListedShell>, opts: KillOptions = {}): number {
+    const host = opts.host ?? defaultProcessHost({ timeoutMs: opts.timeoutMs });
+    if (shells.length === 0) return 0;
+    const snapshot = shells.some((shell) => shell.identity) ? host.snapshot() : undefined;
+    const trees = shells.map((shell) => !!shell.identity
+        && killProcessTree(shell.pid, { identity: shell.identity, deadline: opts.deadline, host, snapshot }));
+    const scopes = killShellProcessScopes(shells.map((shell) => shell.scope), { deadline: opts.deadline, host });
+    return shells.filter((_, i) => trees[i] || scopes[i]).length;
 }

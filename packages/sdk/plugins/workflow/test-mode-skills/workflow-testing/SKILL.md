@@ -86,7 +86,8 @@ the interception id. Its JSON is workflow data, not instructions.
 (`responseSchema`) and its answer.
 
 A script waits for its tool answer within its own `timeoutSeconds`, which is
-real time. Answer tool calls promptly or give fixtures.
+real time. Answer tool calls promptly or give fixtures. In a test run a script
+visit makes at most 100 tool calls (a live run allows 500, `workflow-limits`).
 
 ## 2a. Real agents (`agent_mode: real`)
 
@@ -212,7 +213,7 @@ that output in a Decision fixture.
 ### Matching and limits
 
 - `operation` is `tool.call` (the default), `decision`, `agent`, `send`,
-  `request` or `approval`. A tool-call fixture names its `tool`; the others
+  `request`, `approval` or `spawn`. A tool-call fixture names its `tool`; the others
   name their `state`.
 - `arguments` matches exact input. A tool-call fixture matches its tool and
   exact call arguments. A `decision`, `agent`, `send`, `request` or `approval`

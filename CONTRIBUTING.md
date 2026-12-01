@@ -31,7 +31,8 @@ packages/
   sdk/           — runtime, orchestration, worker, session manager, CMS catalog
     api/         —   zero-dep isomorphic Web API client (pilotswarm-sdk/api)
   app/           — the "pilotswarm" application package
-    tui/         —   terminal UI host (+ pilotswarm/host node layer)
+    host/        —   portal server host glue (pilotswarm/host) + bundled plugins
+    cli/         —   headless CLI (pilotswarm auth, pilotswarm agents)
     web/         —   portal server (Web API host) + browser portal UI
     mcp/         —   MCP server (Web API mode)
     ui/          —   shared UI layers (pilotswarm/ui-core, pilotswarm/ui-react)
@@ -74,8 +75,6 @@ environment approval is still required. Alternatively, the maintainer can
 dispatch **Tests** from `main` with your `pr_number`, `providers=all`, and a blank
 `suite`, then approve that exact head SHA. The result appears on the tested
 commit; new commits need a new run. See [maintainer PR testing](.github/CI.md#maintainer-triggered-tests-before-merging-a-pr).
-For now, `/test all` runs the PostgreSQL baseline only: live HorizonDB runs are
-paused while CI cannot sign in to Azure.
 
 You can run the full local suite at any time:
 

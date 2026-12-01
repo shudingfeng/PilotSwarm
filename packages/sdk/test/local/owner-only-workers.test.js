@@ -73,8 +73,8 @@ const unfinished = (activities) => activities.filter((a) => !a.done).map((a) => 
 
 /** The session-scoped activities that carry an owner-tagged session's owner tag. */
 const OWNER_TAGGED = new Set([
-    "runTurnV6", "runTurnEpochV6", "captureSpawnToolsV1", "hydrateSession", "dehydrateSession", "needsHydrationSession",
-    "checkpointSession", "abortTurn", "checkWorkspace", "releaseWorkspace", "destroySession",
+    "runTurnV6", "runTurnEpochV6", "captureSpawnToolsV1", "hydrateSession", "abortTurn", "checkWorkspace",
+    "releaseWorkspace", "destroySession",
 ]);
 
 /** Which conversation a model request belongs to, from its first prompt. */

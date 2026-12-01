@@ -65,7 +65,7 @@ fixes run only on Windows.
 
 ```mermaid
 flowchart LR
-    USER["User<br/>(browser or TUI)"]
+    USER["User<br/>(browser)"]
     DISP["Dispatcher service<br/>(optional)"]
     subgraph CP["Linux control plane (AKS)"]
         direction TB
@@ -144,7 +144,8 @@ token only to a VM bound to its owner.
 
 In orchestration `1.0.1000`, every session-scoped activity of a tagged session carries the tag:
 - the turn (`runTurnV6` and `runTurnEpochV6` today) and a spawn's tool capture (`captureSpawnToolsV1`);
-- `hydrateSession`, `dehydrateSession`, `needsHydrationSession`, `checkpointSession` and `abortTurn`;
+- `hydrateSession` and `abortTurn` (the `dehydrateSession`, `needsHydrationSession` and `checkpointSession` activities,
+  which only the retired orchestrations up to 1.0.57 scheduled, are no longer registered);
 - `checkWorkspace`, `releaseWorkspace` and `destroySession`.
 
 duroxide gives an activity one tag. The turn, the capture and the two workspace activities carry a capability tag today. On
@@ -377,7 +378,7 @@ worker's environment and starts the SDK's bundled runtime (`copilot-client.ts:25
 
 - **Opt-in:** a deployment may run a dispatcher service that creates sessions for users. Migration `9001` adds
   `users.allow_dispatcher_delegation` (default `false`) with two stored procedures. Users set it through
-  `setMyDispatcherDelegation`, from a Portal switch or a TUI command, bound to the signed-in caller.
+  `setMyDispatcherDelegation`, from a Portal switch, bound to the signed-in caller.
 - **Creating sessions:** `createSession` and `createSessionForAgent` accept `onBehalfOfOwner`, only from
   `DISPATCHER_SP_OBJECT_ID` and only for a user who opted in. The session stays private, the dispatcher gets a targeted
   `write` share, and the creation is audited and recorded in the session's creation config for owner routing.

@@ -1,7 +1,7 @@
 // The dispatcher-delegation switch: the portal's My Providers block and the
-// TUI's Admin Console command share one controller path. The control exists
-// only when the deployment names a dispatcher; turning delegation off asks
-// first, because the dispatcher loses access to the work it runs.
+// controller's toggle share one controller path. The control exists only when
+// the deployment names a dispatcher; turning delegation off asks first,
+// because the dispatcher loses access to the work it runs.
 import test from "node:test";
 import assert from "node:assert/strict";
 import {

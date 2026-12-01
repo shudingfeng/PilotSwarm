@@ -6,8 +6,13 @@ import {
 } from "./types.js";
 import { DURABLE_SESSION_ORCHESTRATION_NAME, DURABLE_SESSION_ORCHESTRATION_REGISTRY } from "./orchestration-registry.js";
 // From the leaf module, not the registry's re-export: the registry sits on an import cycle
-// (registry -> orchestration_1_0_47 -> session-proxy -> client -> registry).
-import { DURABLE_SESSION_LATEST_VERSION } from "./orchestration-version.js";
+// (registry -> orchestration_1_0_82 -> session-proxy -> client -> registry).
+import {
+    DURABLE_SESSION_LATEST_VERSION,
+    extractSessionOrchestrationVersion,
+    isRetiredSessionOrchestrationVersion,
+    retiredSessionOrchestrationError,
+} from "./orchestration-version.js";
 import type {
     PilotSwarmClientOptions,
     ManagedSessionConfig,
@@ -157,6 +162,8 @@ export class PilotSwarmClient {
     private _modelProviderTypes: ModelProviderRegistry | null = null;
     private duroxideClient: any = null;
     private sessionConfigs = new Map<string, ManagedSessionConfig>();
+    private sessionEventHandles = new Map<string, PilotSwarmSession>();
+    private liveEventWakeConnected = false;
     /** parentSessionId for sub-agent sessions. */
     private parentSessionIds = new Map<string, string>();
     /** nestingLevel for sub-agent sessions. */
@@ -301,7 +308,9 @@ export class PilotSwarmClient {
         if (config?.delegatedCreation != null && !delegatedCreation) {
             throw Object.assign(new Error("delegatedCreation must be { dispatcher: { provider, subject } }."), { code: "INVALID_REQUEST", status: 400 });
         }
-        const resolved = await this._resolveCreationModel(config ?? {}, false);
+        const resolved = await this._resolveCreationModel(config ?? {}, false, {
+            strictExplicitSettings: !isSubAgent,
+        });
         const { workspace: _rawWorkspace, ...configWithoutWorkspace } = config ?? {};
         const resolvedConfig = {
             ...configWithoutWorkspace,
@@ -489,7 +498,7 @@ export class PilotSwarmClient {
      * Create a system session (e.g. Sweeper Agent).
      *
      * System sessions are protected from deletion and appear with distinct
-     * styling in the TUI. They use the same orchestration as regular sessions.
+     * styling in the portal. They use the same orchestration as regular sessions.
      * Idempotent: if a system session already exists, it is resumed.
      */
     async createSystemSession(config: {
@@ -514,7 +523,9 @@ export class PilotSwarmClient {
         }
 
         const sessionId = crypto.randomUUID();
-        const resolved = await this._resolveCreationModel(config, true);
+        const resolved = await this._resolveCreationModel(config, true, {
+            strictExplicitSettings: config.reasoningEffort !== undefined,
+        });
         if (!resolved) throw new Error("No system-eligible model provider is available.");
         this.systemSessions.add(sessionId);
         const fullConfig: ManagedSessionConfig = {
@@ -545,6 +556,49 @@ export class PilotSwarmClient {
         }
 
         return new PilotSwarmSession(sessionId, this, config.onUserInputRequest);
+    }
+
+    /** Subscribe to durable events without resuming a conversation. Works for Workflow sessions too. */
+    subscribeSessionEvents(sessionId: string, handler: SessionEventHandler): () => void {
+        return this._sessionEventHandle(sessionId)._on(null, event => handler(event));
+    }
+
+    /** @internal A conversational handle and event-only subscribers use the same poll and cursor. */
+    _sessionEventHandle(sessionId: string, session?: PilotSwarmSession): PilotSwarmSession {
+        let handle = this.sessionEventHandles.get(sessionId);
+        if (!handle) {
+            handle = session ?? new PilotSwarmSession(sessionId, this);
+            this.sessionEventHandles.set(sessionId, handle);
+        }
+        return handle;
+    }
+
+    /** @internal Whether a live pg_notify event wake bridge is currently connected. */
+    _isLiveEventWakeConnected(): boolean {
+        return this.liveEventWakeConnected;
+    }
+
+    /** @internal Wake a subscribed session handle immediately after a pg_notify session.events signal. */
+    _notifySessionEvent(sessionId: string, maxSeq?: number | null): void {
+        if (!sessionId) return;
+        const handle = this.sessionEventHandles.get(sessionId);
+        if (!handle) return;
+        handle._wake(typeof maxSeq === "number" && Number.isFinite(maxSeq) ? maxSeq : null);
+    }
+
+    /**
+     * @internal Toggle live pg_notify wake availability.
+     * Connected handles drop to a 5,000 ms safety fallback poll and wake
+     * immediately on reconnect (`false -> true`) to recover any events
+     * committed while the LISTEN socket was down.
+     */
+    _setLiveEventWakeConnected(connected: boolean): void {
+        const next = Boolean(connected);
+        const reconnected = !this.liveEventWakeConnected && next;
+        this.liveEventWakeConnected = next;
+        for (const handle of this.sessionEventHandles.values()) {
+            handle._onLiveEventWakeConnectionChanged(next, reconnected);
+        }
     }
 
     async resumeSession(sessionId: string, config?: ManagedSessionConfig & {
@@ -662,9 +716,10 @@ export class PilotSwarmClient {
         } catch (err) {
             console.error(`[PilotSwarmClient] descendant enumeration failed for ${sessionId}:`, err);
         }
+        const visited = new Set<string>();
         for (const descendantId of descendants) {
             try {
-                await this._deleteOneSession(descendantId);
+                await this._deleteOneSession(descendantId, visited);
             } catch (err) {
                 // Non-fatal (e.g. a system/service descendant): keep going so
                 // one refusal doesn't strand its siblings.
@@ -672,21 +727,42 @@ export class PilotSwarmClient {
             }
         }
 
-        await this._deleteOneSession(sessionId);
+        await this._deleteOneSession(sessionId, visited);
     }
 
     /**
      * Delete a single session row: CMS soft-delete, session-fact cleanup,
-     * best-effort duroxide cancel. No descendant handling — deleteSession()
-     * cascades before calling this.
+     * best-effort duroxide cancel. For a Workflow session, soft-deletes it first
+     * (blocking any in-flight spawn) and scans direct child Workflows and bare
+     * claims before cancelling the controller.
      */
-    private async _deleteOneSession(sessionId: string): Promise<void> {
+    private async _deleteOneSession(sessionId: string, visited: Set<string> = new Set()): Promise<void> {
+        if (visited.has(sessionId)) return;
+        visited.add(sessionId);
+        const existing = await this._catalog.getSession(sessionId);
         this.sessionConfigs.delete(sessionId);
         this.parentSessionIds.delete(sessionId);
         this.nestingLevels.delete(sessionId);
 
         // CMS: soft-delete (source of truth)
         await this._catalog.softDeleteSession(sessionId);
+        this.sessionEventHandles.get(sessionId)?._closeEventSubscriptions();
+        this.sessionEventHandles.delete(sessionId);
+
+        if (existing?.sessionKind === "workflow") {
+            const wfStore = this._catalog.workflowStore?.();
+            if (wfStore) {
+                const postChildren = await wfStore.listChildWorkflows(sessionId, { includeDeleted: false });
+                const postBare = await wfStore.listBareChildWorkflowClaims(sessionId);
+                for (const childId of [...postChildren.map(c => c.workflowSessionId), ...postBare]) {
+                    const nested = await this._catalog.getDescendantSessionIds(childId);
+                    for (const nid of nested) {
+                        if (!visited.has(nid)) await this._deleteOneSession(nid, visited);
+                    }
+                    if (!visited.has(childId)) await this._deleteOneSession(childId, visited);
+                }
+            }
+        }
 
         if (this._factStore) {
             try {
@@ -716,6 +792,7 @@ export class PilotSwarmClient {
         if (ids.length === 0) return;
         if (!this.duroxideClient) return;
         const orchestrationId = `session-${sessionId}`;
+        await this._assertOrchestrationVersionSupported(orchestrationId, sessionId, "cancelPendingMessage");
         await this.duroxideClient.enqueueEvent(
             orchestrationId,
             "messages",
@@ -868,6 +945,8 @@ export class PilotSwarmClient {
     }
 
     async stop(): Promise<void> {
+        for (const handle of this.sessionEventHandles.values()) handle._closeEventSubscriptions();
+        this.sessionEventHandles.clear();
         for (const controller of [...this.activeWaitControllers]) {
             controller.abort(createAbortError("PilotSwarmClient stopped"));
         }
@@ -1063,6 +1142,12 @@ export class PilotSwarmClient {
         // so the children it spawns come out non-system and cannot resolve the
         // admin-stored System GitHub Copilot key (the parent still resolves it
         // via its own row, which is why only the sub-agents fail).
+        // Boundary 2: fail fast before any CMS mutation or enqueue if this
+        // session's existing Duroxide instance runs a retired orchestration
+        // version (1.0.26..1.0.81). Fails open only on NotFound / transient
+        // read errors so brand-new starts are unaffected.
+        await this._assertOrchestrationVersionSupported(orchestrationId, sessionId, "send");
+
         if (cmsRow?.isSystem) this.systemSessions.add(sessionId);
         if (
             (cmsRow?.state === "completed" || cmsRow?.state === "cancelled")
@@ -1219,11 +1304,46 @@ export class PilotSwarmClient {
     }
 
     /**
+     * @internal Throws ORCHESTRATION_VERSION_RETIRED (409) when the existing
+     * Duroxide instance runs a retired orchestration version. Fails open on
+     * NotFound or transient read errors.
+     */
+    async _assertOrchestrationVersionSupported(
+        orchestrationId: string,
+        sessionId: string,
+        operation: string,
+    ): Promise<void> {
+        const existingVersion = await this._readOrchestrationVersion(orchestrationId);
+        if (isRetiredSessionOrchestrationVersion(existingVersion)) {
+            throw retiredSessionOrchestrationError(existingVersion!, { sessionId, operation });
+        }
+    }
+
+    /**
+     * Best-effort lookup of an existing Duroxide instance's orchestrationVersion.
+     * Returns null when the instance does not exist yet or on transient read errors.
+     */
+    private async _readOrchestrationVersion(orchestrationId: string): Promise<string | null> {
+        if (!this.duroxideClient || typeof this.duroxideClient.getInstanceInfo !== "function") {
+            return null;
+        }
+        try {
+            const info = await this.duroxideClient.getInstanceInfo(orchestrationId);
+            return extractSessionOrchestrationVersion(info);
+        } catch {
+            return null;
+        }
+    }
+
+    /**
      * @internal Test-only: start this client's new sessions at a registered older version instead of the latest, as a
      * session of an earlier release runs (an upgrade test: a 1.0.82 session that continues as new into 1.0.83). Products never
      * call it: new sessions start at the latest version. A started session keeps its version until its continue-as-new.
      */
     _startSessionsAt(version: string): void {
+        if (isRetiredSessionOrchestrationVersion(version)) {
+            throw retiredSessionOrchestrationError(version, { operation: "startSession" });
+        }
         if (!DURABLE_SESSION_ORCHESTRATION_REGISTRY.some(registration => registration.version === version)) {
             throw new Error(`New sessions start at a registered version (the latest is ${DURABLE_SESSION_LATEST_VERSION}); not at ${version}.`);
         }
@@ -1661,11 +1781,15 @@ export class PilotSwarmSession {
     lastOrchestrationId?: string;
 
     // Event subscription state
+    private static POLL_INTERVAL = 500; // ms when LISTEN wake is disconnected
+    private static FALLBACK_POLL_INTERVAL = 5_000; // ms safety fallback when LISTEN wake is connected
+    private static PAGE_SIZE = 200;
     private handlers = new Map<string | null, Set<SessionEventHandler>>();
     private lastSeenSeq = 0;
     private pollTimer: ReturnType<typeof setInterval> | null = null;
+    private pollIntervalMs = PilotSwarmSession.POLL_INTERVAL;
     private polling = false;
-    private static POLL_INTERVAL = 500; // ms
+    private pollPending = false;
 
     /** @internal */
     constructor(sessionId: string, client: PilotSwarmClient, onUserInput?: UserInputHandler) {
@@ -1717,17 +1841,14 @@ export class PilotSwarmSession {
     on(eventType: string, handler: SessionEventHandler): () => void;
     on(handler: SessionEventHandler): () => void;
     on(eventTypeOrHandler: string | SessionEventHandler, handler?: SessionEventHandler): () => void {
-        let key: string | null;
-        let fn: SessionEventHandler;
+        const handle = this.client._sessionEventHandle(this.sessionId, this);
+        return typeof eventTypeOrHandler === "function"
+            ? handle._on(null, eventTypeOrHandler)
+            : handle._on(eventTypeOrHandler, handler!);
+    }
 
-        if (typeof eventTypeOrHandler === "function") {
-            key = null;
-            fn = eventTypeOrHandler;
-        } else {
-            key = eventTypeOrHandler;
-            fn = handler!;
-        }
-
+    /** @internal */
+    _on(key: string | null, fn: SessionEventHandler): () => void {
         if (!this.handlers.has(key)) {
             this.handlers.set(key, new Set());
         }
@@ -1784,6 +1905,7 @@ export class PilotSwarmSession {
         const duroxideClient = this.client._getDuroxideClient();
         const orchestrationId = this.lastOrchestrationId ?? `session-${this.sessionId}`;
         if (duroxideClient) {
+            await this.client._assertOrchestrationVersionSupported?.(orchestrationId, this.sessionId, "sendEvent");
             await duroxideClient.enqueueEvent(
                 orchestrationId,
                 "messages",
@@ -1807,6 +1929,7 @@ export class PilotSwarmSession {
         const duroxideClient = this.client._getDuroxideClient();
         if (!duroxideClient) return;
         const orchestrationId = this.lastOrchestrationId ?? `session-${this.sessionId}`;
+        await this.client._assertOrchestrationVersionSupported?.(orchestrationId, this.sessionId, "cancelPendingMessage");
         await duroxideClient.enqueueEvent(
             orchestrationId,
             "messages",
@@ -1839,11 +1962,27 @@ export class PilotSwarmSession {
 
     // ─── Private: event polling ──────────────────────────────
 
+    private _desiredPollIntervalMs(): number {
+        return this.client._isLiveEventWakeConnected()
+            ? PilotSwarmSession.FALLBACK_POLL_INTERVAL
+            : PilotSwarmSession.POLL_INTERVAL;
+    }
+
+    private _armPollTimer(intervalMs: number): void {
+        if (this.pollTimer) {
+            clearInterval(this.pollTimer);
+            this.pollTimer = null;
+        }
+        this.pollIntervalMs = intervalMs;
+        this.pollTimer = setInterval(() => this._wake(null), intervalMs);
+        (this.pollTimer as any).unref?.();
+    }
+
     private _startPolling(): void {
         if (this.pollTimer) return;
-        this.pollTimer = setInterval(() => this._poll(), PilotSwarmSession.POLL_INTERVAL);
+        this._armPollTimer(this._desiredPollIntervalMs());
         // Fire immediately too
-        this._poll();
+        this._wake(null);
     }
 
     private _stopPolling(): void {
@@ -1851,39 +1990,108 @@ export class PilotSwarmSession {
             clearInterval(this.pollTimer);
             this.pollTimer = null;
         }
+        this.pollPending = false;
+    }
+
+    /** @internal */
+    _onLiveEventWakeConnectionChanged(connected: boolean, reconnected: boolean): void {
+        if (this.handlers.size === 0) return;
+        const desired = connected
+            ? PilotSwarmSession.FALLBACK_POLL_INTERVAL
+            : PilotSwarmSession.POLL_INTERVAL;
+        if (this.pollTimer && this.pollIntervalMs !== desired) {
+            this._armPollTimer(desired);
+        }
+        if (reconnected) {
+            this._wake(null);
+        }
+    }
+
+    /**
+     * @internal Gap-free wake entry point verified by docs/formal/SessionEventWake.tla.
+     * Drops stale hints (`maxSeq <= lastSeenSeq`), sets `pollPending` if a query is
+     * already in flight, or starts `_poll()` immediately when idle.
+     */
+    _wake(maxSeq: number | null = null): void {
+        if (this.handlers.size === 0) return;
+        if (typeof maxSeq === "number" && Number.isFinite(maxSeq) && maxSeq <= this.lastSeenSeq) {
+            return;
+        }
+        if (this.polling) {
+            this.pollPending = true;
+            return;
+        }
+        void this._poll();
+    }
+
+    /** @internal */
+    _closeEventSubscriptions(): void {
+        this.handlers.clear();
+        this._stopPolling();
     }
 
     private async _poll(): Promise<void> {
-        if (this.polling) return; // prevent overlapping polls
+        if (this.polling) {
+            this.pollPending = true;
+            return;
+        }
         this.polling = true;
         try {
             const catalog = this.client._getCatalog();
-            const events = await catalog.getSessionEvents(
-                this.sessionId,
-                this.lastSeenSeq,
-                200,
-            );
-            for (const event of events) {
-                this.lastSeenSeq = event.seq;
-                this._dispatch(event);
-            }
+            do {
+                // Clear pollPending BEFORE reading the DB snapshot so any wake
+                // arriving while getSessionEvents is in flight triggers a follow-up page.
+                this.pollPending = false;
+                if (this.handlers.size === 0) break;
+                const events = await catalog.getSessionEvents(
+                    this.sessionId,
+                    this.lastSeenSeq,
+                    PilotSwarmSession.PAGE_SIZE,
+                );
+                for (const event of events) {
+                    if (this.handlers.size === 0) break;
+                    if (event.seq <= this.lastSeenSeq) continue;
+                    this.lastSeenSeq = event.seq;
+                    this._dispatch(event);
+                }
+                if (events.length >= PilotSwarmSession.PAGE_SIZE) {
+                    this.pollPending = true;
+                }
+            } while (this.pollPending && this.handlers.size > 0);
         } catch {
-            // Swallow — will retry on next poll
+            // Swallow — will retry on next wake or safety fallback poll
         } finally {
             this.polling = false;
+            if (this.pollPending && this.handlers.size > 0) {
+                this.pollPending = false;
+                void this._poll();
+            }
         }
     }
 
     private _dispatch(event: SessionEvent): void {
-        // Typed handlers
+        // Snapshot handler sets so re-entrant unsubscribes do not skip siblings,
+        // and isolate individual listener throws so one faulty callback never
+        // stalls sibling subscribers or aborts the _poll() drain loop.
         const typed = this.handlers.get(event.eventType);
         if (typed) {
-            for (const fn of typed) fn(event);
+            for (const fn of Array.from(typed)) {
+                try {
+                    fn(event);
+                } catch {
+                    // Isolate faulty subscriber from sibling handlers and poll drain
+                }
+            }
         }
-        // Catch-all handlers
         const catchAll = this.handlers.get(null);
         if (catchAll) {
-            for (const fn of catchAll) fn(event);
+            for (const fn of Array.from(catchAll)) {
+                try {
+                    fn(event);
+                } catch {
+                    // Isolate faulty subscriber from sibling handlers and poll drain
+                }
+            }
         }
     }
 }   

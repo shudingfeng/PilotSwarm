@@ -14,7 +14,7 @@ duroxide-windows-x64. It packs a lockfile-preserving tarball install:
   3. npm prune --omit=dev;
   4. replaces the three workspace links in node_modules by the extracted
      tarballs (a workspace's own node_modules, if npm kept one, goes inside);
-  5. copies packages/sdk/examples/ and packages/app/tui/plugins/;
+  5. copies packages/sdk/examples/ and packages/app/host/plugins/;
   6. writes a stub packages/sdk/package.json holding only {"type":"module"},
      never the real one, whose exports would make Node look for a missing
      packages/sdk/dist/index.js;
@@ -209,7 +209,7 @@ function Invoke-Main {
 
     # 5-6: the examples, the plugin catalog and the stub package.json.
     Invoke-Robocopy -Source (Join-Path $RepoRoot 'packages\sdk\examples') -Destination (Join-Path $stage 'packages\sdk\examples')
-    Invoke-Robocopy -Source (Join-Path $RepoRoot 'packages\app\tui\plugins') -Destination (Join-Path $stage 'packages\app\tui\plugins')
+    Invoke-Robocopy -Source (Join-Path $RepoRoot 'packages\app\host\plugins') -Destination (Join-Path $stage 'packages\app\host\plugins')
     Write-SdkPackageStub -Stage $stage
 
     # 7: the Copilot CLI program, unpacked once into the release, where the worker can only read it.

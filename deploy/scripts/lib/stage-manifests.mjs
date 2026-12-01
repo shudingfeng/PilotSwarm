@@ -365,6 +365,9 @@ export function stageManifests({ service, envName, env, stagingDir }) {
     ...PORTAL_SETTING_DEFAULTS,
     ...WORKER_ENV_DEFAULTS,
     ...env,
+    // This optional public JSON string must also work for older stamps and
+    // explicitly blank inputs without loosening substitute-env's general gate.
+    PORTAL_API_CORS_ALLOWED_ORIGINS: String(env.PORTAL_API_CORS_ALLOWED_ORIGINS ?? "").trim() || "__PS_UNSET__",
     PILOTSWARM_PERSONAL_SECRET_VAULT_URI: personalSecretVaultUri(env),
     // The coordination host's own identity, in this call's map only: the
     // portal, staged from the same env map, keeps the portal's.

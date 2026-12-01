@@ -1,9 +1,16 @@
-// AKS node-pool settings from the env map, for base-infra's parameters.
+// AKS settings from the env map, for base-infra's parameters.
 //
 //   USER_POOL_MIN_COUNT   the user pool's autoscaler minimum, 1 to 10
 //                         (default 1). The session-workspaces tests need two
 //                         agent nodes (docs/proposals/session-workspaces.md,
 //                         section 12.1).
+//
+//   AKS_ENTRA_ID_AUTH     true: callers sign in to the cluster API with
+//                         Microsoft Entra ID, and Azure role assignments
+//                         decide what they may do. kubectl and flux then
+//                         need kubelogin. AKS cannot turn it off again on a
+//                         cluster. Older env files without the key keep the
+//                         cluster as it is (false).
 //
 // The `repocache` pool follows WORKSPACES_ENABLED (lib/workspaces.mjs).
 // AZURE_POLICY_RESTRICTED and the Windows worker pool's settings are the Azure
@@ -43,11 +50,20 @@ export {
 
 export const AKS_ENV_DEFAULTS = Object.freeze({
   USER_POOL_MIN_COUNT: "1",
+  AKS_ENTRA_ID_AUTH: "false",
   AZURE_POLICY_RESTRICTED: "false",
   ...WIN_WORKER_ENV_DEFAULTS,
   ...DISK_CONTROLLER_ENV_DEFAULTS,
   ...PORTAL_SETTING_DEFAULTS,
 });
+
+export function aksEntraIdAuth(env) {
+  const raw = env?.AKS_ENTRA_ID_AUTH;
+  const value = String(raw ?? "").trim().toLowerCase();
+  if (value === "true") return true;
+  if (value === "false" || value === "") return false;
+  throw new Error(`AKS_ENTRA_ID_AUTH must be true or false, not '${raw}'.`);
+}
 
 export function userPoolMinCount(env) {
   const raw = env?.USER_POOL_MIN_COUNT;

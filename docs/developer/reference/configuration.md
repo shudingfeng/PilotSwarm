@@ -46,6 +46,7 @@ AZURE_STORAGE_CONTAINER=copilot-sessions
 # PILOTSWARM_ORCHESTRATION_CONCURRENCY=2
 # PILOTSWARM_WORKER_CONCURRENCY=2
 # PILOTSWARM_TURN_TIMEOUT_MS=1200000
+# PILOTSWARM_COPILOT_CLIENT_IDLE_STOP_MS=30000
 ```
 
 > **Provider types and models** are declared in `.model_providers.json`, usually
@@ -262,7 +263,7 @@ Override those names with `PORTAL_AUTH_PROXY_SUBJECT_HEADER`,
 loads, so this provider has no browser-side PKCE flow or token cache.
 
 Portal branding and sign-in copy come from `plugin.json.portal`, with
-`plugin.json.tui` used as a fallback when the portal plugin metadata does not
+`plugin.json.portal.branding` used as a fallback when the portal plugin metadata does not
 provide an override. Preferred portal metadata shape is nested under
 `portal.branding`, `portal.ui`, and `portal.auth`; browser logo assets can be
 supplied with `portal.branding.logoFile` and optional
@@ -318,7 +319,7 @@ it ignores `onBehalfOfOwner`, as it did before the parameter existed.
 
 - **The opt-in.** Each user turns delegation on or off for themselves only:
   the **Dispatcher Delegation** switch in Admin Console → Model Providers →
-  My Providers (`g` on the same page of the TUI), or
+  My Providers, or
   `PUT /api/v1/me/dispatcher-delegation`. It is stored in
   `users.allow_dispatcher_delegation` (CMS migration `9001`) and is off until
   the user turns it on. The switch shows only on deployments that name a
@@ -397,8 +398,8 @@ receive. Any other message or reply is refused with `policy_denied` before
 it is queued. `list_sessions` is unchanged.
 
 Set it on the workers and on the portal. The standalone worker
-(`packages/sdk/examples/worker.js`) and the workers that the portal and the
-TUI embed pass it to the `PilotSwarmWorker` option `sessionMessageScope`.
+(`packages/sdk/examples/worker.js`) and the workers that the portal embeds
+pass it to the `PilotSwarmWorker` option `sessionMessageScope`.
 With `owner`, the portal also refuses a non-admin's shared `storeFact` under
 `skills/`, `asks/` or `config/facts-manager/`, and a shared `deleteFact`
 whose key or pattern can match one of them: every session's prompt reads
@@ -478,6 +479,17 @@ Duroxide runtime concurrency, and process-wide worker limits.
   readable row is not. Other sessions are unchanged. Default: `0`, which
   gives system sessions the CLI's built-in tools too and sets neither option.
   Leave it off if an app's system agents need tools beyond PilotSwarm's.
+- `PILOTSWARM_COPILOT_CLIENT_IDLE_STOP_MS`
+  Stops a pooled Copilot runtime (one `copilot` process per credential,
+  transport and workspace root) after it has had no session and no
+  short-lived user, such as a model list, for this many ms. The next session
+  for that key starts a fresh runtime. Default: `30000`. `0` keeps idle
+  runtimes. The value must be a whole number of milliseconds; anything else
+  (`30s`, `1e3`, `-1`) logs a warning and uses the default. Values above
+  `2147483647` (about 24.8 days) are capped there. The
+  `PilotSwarmWorker({ copilotClientIdleStopMs })` option takes precedence. It
+  is parsed the same way, except that a number is rounded down, and an
+  invalid option falls back to the default, not to the env var.
 - Duroxide lock settings. Each has a matching `PilotSwarmWorker` option
   (`workerLockTimeoutMs`, `workerLockRenewalBufferMs`, `orchestratorLockTimeoutMs`,
   `orchestratorLockRenewalBufferMs`, `sessionLockTimeoutMs`,
@@ -511,6 +523,7 @@ PILOTSWARM_FACTS_PG_POOL_MAX=3
 PILOTSWARM_ORCHESTRATION_CONCURRENCY=2
 PILOTSWARM_WORKER_CONCURRENCY=2
 PILOTSWARM_TURN_TIMEOUT_MS=1200000
+PILOTSWARM_COPILOT_CLIENT_IDLE_STOP_MS=30000
 PILOTSWARM_WORKER_LOCK_TIMEOUT_MS=10000
 PILOTSWARM_ORCHESTRATOR_LOCK_TIMEOUT_MS=60000
 PILOTSWARM_ORCHESTRATOR_LOCK_RENEWAL_BUFFER_MS=45000
@@ -661,6 +674,7 @@ new PilotSwarmWorker({
     sessionMessageScope: "fleet", // "fleet" | "owner"; see Session Message Scope above
     ownerTag: "owner.<subject>", // owner routing: also run this owner's sessions (default: none)
     ownerOnly: false,        // owner routing: run only this owner's sessions, nothing else (needs ownerTag)
+    copilotClientIdleStopMs: 30_000, // stop an unused pooled Copilot runtime after this long; 0 keeps it
     workflowScripts: { enabled: true },  // run workflow script states; on by default (env PILOTSWARM_WORKFLOW_SCRIPTS=0 turns them off)
 
     // Blob storage for session dehydration
@@ -676,7 +690,9 @@ new PilotSwarmWorker({
   PostgreSQL pool sizing and Duroxide concurrency are intentionally **not** part
   of `PilotSwarmWorkerOptions`; configure them with the env vars above. Turn
   timeout supports both layers: the explicit constructor option wins, then
-  `PILOTSWARM_TURN_TIMEOUT_MS`, then the 20-minute SDK default.
+  `PILOTSWARM_TURN_TIMEOUT_MS`, then the 20-minute SDK default. The idle
+  runtime stop works the same way: `copilotClientIdleStopMs`, then
+  `PILOTSWARM_COPILOT_CLIENT_IDLE_STOP_MS`, then 30 seconds.
 
 ### Copilot CLI Environment
 
@@ -1155,13 +1171,13 @@ new PilotSwarmClient({
 });
 ```
 
-The portal and the terminal UI host a direct-mode client. Set
+The portal hosts a direct-mode client. Set
 `PILOTSWARM_DEFAULT_IDLE_TIMEOUT_SEC` in their environment to pass it as that
 client's `dehydrateOnIdle`. Default: unset, so the client keeps its own
 default of `1800` seconds (30 minutes). Each session keeps the value it
 started with, so the setting applies to sessions started after it is set. The
-value is a positive whole number of seconds; the portal and the terminal UI
-refuse to start with any other value. The orchestration reads `60` as the old
+value is a positive whole number of seconds; the portal refuses to start with
+any other value. The orchestration reads `60` as the old
 default and holds for 1,800 seconds instead, so use `59` or `61` for about a
 minute.
 
@@ -1539,7 +1555,7 @@ is not listed either, because that key is not used.
 Only `github` types accept the field, and only as a boolean; anything else
 fails the catalog load. It is off by default. The model picker, session
 create, model switch, defaults and the worker's registry refresh all apply it,
-so the TUI and portal show the same list.
+so every client shows the same list.
 
 ### Request Format (`wireApi`)
 
@@ -1828,8 +1844,8 @@ person's key already stored there; the System key still works.
 | `npm run dev` | Watch mode compilation |
 | `npm test` | Run test suite |
 | `npm run chat` | Interactive chat (single-process) |
-| `npm run tui` | Full TUI with embedded workers |
-| `npm run tui:remote` | TUI client-only against a remote deployment (`.env.remote` carries `PILOTSWARM_API_URL`) |
+| `npm run portal:start` | Full portal with embedded workers |
+| `./scripts/portal-start.sh remote` | Client-only portal against a remote deployment (`.env.remote`) |
 | `npm run worker` | Headless worker process |
 | `npm run db:reset` | Reset database schemas |
 
@@ -1838,12 +1854,19 @@ person's key already stored there; the System key still works.
 Workflows are always on, on the portal, every worker and the MCP server; they
 need no setting. Script nodes are on by default: a workflow's script states
 run as processes on the worker, on its Node with the permission model (file
-access limited to the script's own folder, no child processes). See
-[Durable workflows](../building/workflow-sessions.md).
+access limited to the script's own folder, no child processes; the network is
+not limited, and on Node 26 the runner grants it with `--allow-net`). See
+[Durable workflows](../building/workflow-sessions.md). A script can reach
+whatever the worker can, so anyone who can save and start a Workflow
+Definition can run such code. Leave scripts on only where everyone who can do
+that is trusted with the worker's network, or where script execution is
+isolated by other means; otherwise set `PILOTSWARM_WORKFLOW_SCRIPTS=0` on the
+workers, the portal and the MCP server. Blocking the metadata address alone
+is not enough.
 
 | Variable | Default | Effect |
 |---|---|---|
 | `PILOTSWARM_WORKFLOW_SCRIPTS` | on | An opt-out. Unset or empty: script states run on this worker. `0`, `false`, `no` or `off` turns them off; `1`, `true` or `yes` keeps them on; any other value keeps them on, with one startup warning. The `workflowScripts.enabled` option wins. Off, a definition with a script node is refused at save and Start (`WORKFLOW_SCRIPTS_DISABLED`). Set the same value on the portal and the MCP server, so a person's save or Start is checked there. |
-| `PILOTSWARM_WORKFLOW_TEST_MODE` | off | Exactly `on` turns test mode on: the `update_workflow` operations `test`, `test_respond` and `test_advance`, test runs in reads, and test controls in the portal and the terminal UI. Unset, empty or any other value: off. A session's Workflow Definition tests (`workflow_definition` `test`) run on every deployment without it. See [Durable workflows](../building/workflow-sessions.md). |
+| `PILOTSWARM_WORKFLOW_TEST_MODE` | off | Exactly `on` turns test mode on: the `update_workflow` operations `test`, `test_respond` and `test_advance`, test runs in reads, and test controls in the portal. Unset, empty or any other value: off. A session's Workflow Definition tests (`workflow_definition` `test`) run on every deployment without it. See [Durable workflows](../building/workflow-sessions.md). |
 | `PILOTSWARM_WORKER_SHUTDOWN_GRACE_MS` | `15000` | A worker's shutdown waits for its runtime to drain (`PILOTSWARM_WORKER_SHUTDOWN_TIMEOUT_MS`, 60 s by default), then this long for the release of its sessions and the closes; a step still waiting then is left behind and the process exits. |
 | `PILOTSWARM_PORTAL_SHUTDOWN_TIMEOUT_MS` | `20000` | The portal's whole shutdown ends within this. Unset with embedded workers: their own budget (`PILOTSWARM_WORKER_SHUTDOWN_TIMEOUT_MS` plus `PILOTSWARM_WORKER_SHUTDOWN_GRACE_MS`) plus 5 s. |

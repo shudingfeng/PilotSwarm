@@ -4,8 +4,9 @@
  * the upstream migration it was written against (FORK_CMS_MIGRATION_BASES) and runs upstream's later migrations after
  * it. Database only: no workers, no model.
  *
- *  - Both orders must give the same schema; schemaSnapshot leaves the migration ledger out. Upstream's 0096 to 0102
- *    (workflow outcome retention and the Workflow Decision node's) follow 0095, so an existing deployment runs them
+ *  - Both orders must give the same schema; schemaSnapshot leaves the migration ledger out. Upstream's 0096 to 0105
+ *    (workflow outcome retention, the Workflow Decision node's, child workflows, reruns and the session catalog's event
+ *    wake) follow 0095, so an existing deployment runs them
  *    after 9001 and a new database before it: this is the check that this fork's migrations commute with them. It also
  *    compares column positions, so an upstream column added later to a table that a fork migration extends (9001 adds
  *    one to users) shows up here as a difference in position.
