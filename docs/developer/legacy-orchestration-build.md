@@ -7,8 +7,8 @@
 
 PilotSwarm `main` retains only orchestration versions `1.0.82` through `1.0.86`. Sessions pinned to `1.0.26` through `1.0.81` fail fast with error code `ORCHESTRATION_VERSION_RETIRED` (HTTP `409`). Use this runbook to build a temporary legacy-enabled worker that drains pre-`1.0.82` sessions onto `1.0.86`.
 
-> **In this fork** the supported range ends at the fork's own `1.0.1000` (built on `1.0.86`; see
-> `FORK_ORCHESTRATION_BASES`), so drained sessions land on `1.0.1000`. The fork's `origin` has no archive branch: fetch
+> **In this fork** the supported range ends at the fork's own `1.0.1001` (built on its `1.0.1000`, which is built on
+> `1.0.86`; see `FORK_ORCHESTRATION_BASES`), so drained sessions land on `1.0.1001`. The fork's `origin` has no archive branch: fetch
 > it from the `upstream` remote (`git fetch upstream waldemort/archive-tui-and-legacy-orchestrations`) and pass
 > `--ref upstream/waldemort/archive-tui-and-legacy-orchestrations` to the graft script.
 

@@ -20,6 +20,7 @@ import { startScriptedModel } from "../helpers/scripted-model.mjs";
 import { registerScriptedProvider, FIXTURE_QUALIFIED_MODEL } from "../helpers/scripted-workers.js";
 import { patchSessionStartInput, pinSessionStartVersion, sessionOrchestrationVersion } from "../helpers/pinned-start.mjs";
 import { PilotSwarmClient, PilotSwarmManagementClient, PilotSwarmWorker } from "../../src/index.ts";
+import { DURABLE_SESSION_LATEST_VERSION } from "../../src/orchestration-version.ts";
 import { createSessionManagerProxy, createSessionProxy } from "../../src/session-proxy.ts";
 import { OWNER_CAPACITY_CAPABILITY, workerTagFilter } from "../../src/activity-routing.ts";
 
@@ -565,7 +566,7 @@ describe("owner routing with PilotSwarm workers", () => {
             expect(await instance(lone.sessionId)).toBe("NotFound");
         });
     }, TIMEOUT);
-    it("keeps a session started on 1.0.82 untagged on that version and after its continue-as-new to 1.0.1000", async () => {
+    it("keeps a session started on 1.0.82 untagged on that version and after its continue-as-new to the latest", async () => {
         const env = getEnv();
         const respond = (_body, position) => ({ content: `ok:${position.lastUserText.slice(0, 24)}` });
         await withOwnerCluster(env, { respond }, async ({ startWorker, startClients, client, mgmt, catalog, asked, qualifiedModel }) => {
@@ -590,7 +591,7 @@ describe("owner routing with PilotSwarm workers", () => {
             expect(await sessionOrchestrationVersion(client, sessionId)).toBe("1.0.82");
 
             await mgmt.setSessionModel(sessionId, qualifiedModel);
-            await eventually(async () => (await sessionOrchestrationVersion(client, sessionId)) === "1.0.1000", "the move to 1.0.1000");
+            await eventually(async () => (await sessionOrchestrationVersion(client, sessionId)) === DURABLE_SESSION_LATEST_VERSION, "the move to the latest");
             await eventually(async () => (await turnWorkers(catalog, sessionId)).length >= 2, "the turn after the move");
             const inputs = await executionInputs(client, sessionId);
             // 1.0.82 ignores both fields and carries neither into the next execution.

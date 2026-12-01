@@ -6,7 +6,20 @@ the turn loop and its queue, the commit of a turn across retries, the timers
 delivery of child updates, and the identity of delivered prompts. A TLC pass is
 a bounded check, not a proof. A FAIL is a model counterexample.
 
-## Status: 1.0.1000 is the latest version (this line); 1.0.86, 1.0.85, 1.0.84, 1.0.83 and 1.0.82 are frozen
+## Status: 1.0.1001 is the latest version (this line); 1.0.1000, 1.0.86, 1.0.85, 1.0.84, 1.0.83 and 1.0.82 are frozen
+
+1.0.1001 is this line's 1.0.1000 plus conditional question answers (`FORK_ORCHESTRATION_BASES` names 1.0.1000 as its
+base). 1.0.1000 is frozen in `orchestration_1_0_1000/`, as this line's main had it at its upstream 0.8.21 merge
+(`test/unit/orchestration-freeze-1-0-1000.test.mjs`), and its sessions move to 1.0.1001 at their next continue-as-new.
+1.0.1001 drops none of 1.0.1000's lines: it adds a recorded `ctx.newGuid()` occurrence token when a turn asks a
+question, the answer protocol in each published status, and the `answer_question` command and conditional FIFO items
+with their durable receipts. A session that never asks a question schedules what 1.0.1000 schedules, but for the
+advertised protocol in its status (`test/unit/owner-routing.test.mjs`). The
+[conditional-answer packet](conditional-answers/README.md) models the new boundary; no module, case or settings
+template of this folder changed, so the owner-routing models and their correspondence below describe 1.0.1001 as they
+describe 1.0.1000, and no TLC run of this folder is claimed for 1.0.1001.
+
+## Earlier status: 1.0.1000 was the latest version (this line); 1.0.86, 1.0.85, 1.0.84, 1.0.83 and 1.0.82 were frozen
 
 1.0.1000 is upstream's 1.0.86 (next section) plus owner routing (the Windows worker pool proposal). This line first
 added owner routing as its own 1.0.84 on 1.0.83 (the latest-1.0.84 batch of section 4, bound to `34e73cb1`), which no

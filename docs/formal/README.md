@@ -41,6 +41,14 @@ There are three core areas:
 | Session resurrection (FB-046, CMS 0094) | `workflow/resurrection/` | `SessionResurrection` | migration 0094 (`cms_create_session` overloads, `cms_create_workflow_session`) | `dbfb61a7` | 2026-11-13: rs3 28 of 28 as expected; FB-052 adoption kept as a finding |
 | Session hydration and dehydration | `session-orchestration/` | the existing modules (1.0.82); `RehydrationNotice`, `SnapshotWarmDrop`; `RuntimeLoss` | `session-proxy.ts`, `session-manager.ts`, `session-lifecycle.ts`, `orchestration/lifecycle.ts`, `orchestration/queue.ts` | 1.0.82 as above; `e76a6133` for the two new modules; `f4ef5cd8` for `RuntimeLoss` rl1 and `0b338528` for rl2 (rebased onto main `1f6af957`, 0.8.18) | 2026-11-08, so2: 16 of 16 as expected, one code finding (a queued prompt cancelled at dispatch loses the rehydration notice); the 1.0.83 fix is bound to `bb162ed8` and passes (so5b, `CarriedGiveBack`, which also covers the carried child digest) and the worker shutdown's release sweep (`WorkerShutdown`). The hydration mechanism is unchanged since 1.0.81. In 1.0.82, already on main, a compact timer item keeps `shouldRehydrate` and an unqueued prompt gives back the rehydration notice. This line adds two edits, both modelled: in 1.0.83 a given-up hydration records an intake attempt, and in every session the warm session is dropped before the snapshot commit after an unsettled aborted run. rl1 (2026-11-23, re-run 2026-11-24 at `261ea6c7`, then at `f4ef5cd8` on 0.8.18, issue #329, `RuntimeLoss`): a turn whose Copilot runtime died is not committed and its turn sentinel stays dirty, so the retry hydrates the last commit on a fresh runtime; 15 of 15 as expected. rl2 (2026-11-24 at `dd1029c6`, re-run at `0b338528` on 0.8.18, review M1 of #376): no legacy publish (the eviction sweep, the dehydrate activity, the drain's dehydrate, the safety checkpoint) archives a dir whose turn sentinel is dirty; the sweep deletes such a dir and the store keeps its last commit; 23 of 23 as expected. |
 
+### Conditional question answers (1.0.1001)
+
+The [conditional-answer packet](session-orchestration/conditional-answers/README.md)
+models occurrence identity, serial conditional/legacy competitors, retry-stable
+receipts, FIFO refusal, replayed prompt ownership, receipt capacity and old
+tokenless questions across continue-as-new. Its bounded cases and negative
+controls are separate from the historical session-orchestration corpus.
+
 ### Workflow controller hand-off at continue-as-new (FB-064, 2026-11-13)
 
 [`workflow/handoff/`](workflow/handoff/README.md) models the move of a running

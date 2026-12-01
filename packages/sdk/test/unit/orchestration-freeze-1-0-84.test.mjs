@@ -40,7 +40,7 @@ function importsOf(text) {
         .map(match => match[1] ?? match[2] ?? match[3]);
 }
 
-// The latest version's handler; orchestration-freeze-1-0-86.test.mjs pins the version itself (1.0.1000).
+// The latest version's handler; orchestration-freeze-1-0-1000.test.mjs pins the version itself (1.0.1001).
 const LATEST_HANDLER = `durableSessionOrchestration_${DURABLE_SESSION_LATEST_VERSION.replaceAll(".", "_")}`;
 
 test("the registry keeps 1.0.84 frozen and registers a later version from the live tree", () => {

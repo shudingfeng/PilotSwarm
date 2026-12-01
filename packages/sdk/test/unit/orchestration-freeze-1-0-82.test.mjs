@@ -8,9 +8,10 @@
  * literal) and in-flight 1.0.82 sessions keep replaying on it. The registry
  * registers it, and a later version (orchestration/) is the latest version: new
  * starts and every continue-as-new target it, the frozen copy's included.
- * 1.0.83, 1.0.84, 1.0.85 and 1.0.86 were frozen in turn (orchestration-freeze-1-0-83,
- * -1-0-84, -1-0-85 and -1-0-86.test.mjs); this fork's 1.0.1000 added owner routing,
- * and the frozen 1.0.82 copy keeps 1.0.82's routing and busy policy.
+ * 1.0.83, 1.0.84, 1.0.85, 1.0.86 and this fork's 1.0.1000 were frozen in turn
+ * (orchestration-freeze-1-0-83, -1-0-84, -1-0-85, -1-0-86 and -1-0-1000.test.mjs); this
+ * fork's 1.0.1000 added owner routing, and the frozen 1.0.82 copy keeps 1.0.82's routing
+ * and busy policy.
  *
  * Run: node --test test/unit/orchestration-freeze-1-0-82.test.mjs
  */
@@ -43,7 +44,7 @@ function importsOf(text) {
 
 const LIVE_VERSION_LINE = "export const CURRENT_ORCHESTRATION_VERSION = DURABLE_SESSION_LATEST_VERSION;";
 const FROZEN_VERSION_LINE = 'export const CURRENT_ORCHESTRATION_VERSION = "1.0.82";';
-// The latest version's handler; orchestration-freeze-1-0-86.test.mjs pins the version itself (1.0.1000).
+// The latest version's handler; orchestration-freeze-1-0-1000.test.mjs pins the version itself (1.0.1001).
 const LATEST_HANDLER = `durableSessionOrchestration_${DURABLE_SESSION_LATEST_VERSION.replaceAll(".", "_")}`;
 
 function versionNumbers(version) {

@@ -11,8 +11,10 @@ It does **not** own tool implementations or Copilot SDK session state. Those
 live in worker activities and the session manager.
 
 Primary source: [`packages/sdk/src/orchestration/`](../../../packages/sdk/src/orchestration).
-The current latest version is `1.0.1000`, a number of this fork's own range:
-upstream's 1.0.86 plus owner routing (see
+The current latest version is `1.0.1001`, a number of this fork's own range:
+its `1.0.1000` plus conditional question answers (see
+[Conditional question answers](#conditional-question-answers-101001)).
+1.0.1000, also this fork's, is upstream's 1.0.86 plus owner routing (see
 [Owner routing and capacity requests](#owner-routing-and-capacity-requests-101000)).
 1.0.86 is 1.0.85 plus a spawned child's workspace selection, 1.0.85 is 1.0.84
 plus durable session titles, and 1.0.84 is 1.0.83 plus
@@ -24,9 +26,10 @@ workflow request turns). The intake ships switched off: no worker sets the
 `workflowIntake` capability, so no send creates a durable exchange, and a
 Workflow's messages reach a session through the session queue as before. Frozen prior versions live as siblings (single files
 `packages/sdk/src/orchestration_1_0_47.ts` … `_1_0_51.ts`, then directories
-`orchestration_1_0_52/` … `orchestration_1_0_86/`) and run unchanged for any
+`orchestration_1_0_52/` … `orchestration_1_0_86/`, then this fork's
+`orchestration_1_0_1000/`) and run unchanged for any
 in-flight execution that started against them. The sections below describe
-1.0.82's queue and turn behaviour, which 1.0.83 to 1.0.1000 keep; the intake's
+1.0.82's queue and turn behaviour, which 1.0.83 to 1.0.1001 keep; the intake's
 additions are in the intake design, and tool composition's and the titles' in
 `docs/proposals/workflows/tool-composition.md` and
 `docs/proposals/workflows/controller-1-1-and-admission.md`.
@@ -48,6 +51,72 @@ which the client sets only when it is configured to (see
 [§10](#owner-routing-and-capacity-requests-101000)). Without them, 1.0.1000
 schedules exactly what 1.0.86 schedules. Version 1.0.86 and older ignore both
 inputs.
+
+In 1.0.1001, each new pending question has an immutable occurrence token, and
+an opt-in conditional answer settles through the same FIFO as a legacy answer,
+with a durable, request-stable receipt (see
+[Conditional question answers](#conditional-question-answers-101001)). Legacy
+answers keep their behavior, and a session that asks no question schedules
+what 1.0.1000 schedules, but for the answer protocol each status advertises.
+
+### Conditional question answers (1.0.1001)
+
+Legacy answers retain their text-and-iteration binding and stale-as-ordinary-input
+behavior. Conditional answers are a separate operation: the
+[API contract](../../api/reference.md#conditional-question-answers) describes
+its payload, bounds, statuses and caller verification.
+
+Each new `input_required` result yields `ctx.newGuid()` once. Its immutable
+`occurrenceId` is stored with `pendingInputQuestion` and the response, projected
+into custom status, and carried unchanged through every continue-as-new.
+An inherited tokenless question stays tokenless; the worker does not invent an
+identity for an old occurrence.
+
+`answer_question` commands enter `handleCommand`, then `enqueueQuestionAnswer`.
+They append answer items to the **same FIFO as legacy answers**, after earlier
+stashed work. Queue admission and a `pending` receipt are written together.
+A full FIFO instead retains `refused`, without clearing the question.
+`processAnswer` compares the authoritative pending token and exact question
+text only when that item reaches consumption. A mismatch retains `stale` and
+returns without a prompt. A match synchronously queues one actual answer prompt
+at the FIFO front, clears the question and records `accepted`, without an
+intervening yield. Refusal to fit the formatted prompt leaves the question open
+and retains `refused`. The queued prompt survives even a continue-as-new before
+its next dispatch through the existing durable turn/owned-retry path.
+Acceptance is ownership of that prompt, not successful completion of the model.
+
+Receipts live in instance KV at `question-answer.<requestId>`, survive
+continue-as-new, and are not evicted. Exact retries reuse them; a changed payload
+never replaces the first fingerprint or result. The SDK maps a mismatched POST
+result hash to `conflict`; GET deliberately returns the original for callers to
+verify. The receipt contains no answer text.
+New IDs stop at a conservative total-KV soft limit of 100 keys, checked by both
+the host and the serial worker; no old receipt is evicted and no unadmitted
+answer consumes a question. A concurrent enqueue that loses the capacity race
+can remain unknown, which is uncertainty, not acceptance.
+
+Receipt decisions use **yielded `ctx.getValueFromInstance` self-reads**, not a
+live KV-cache shortcut. Duroxide records the system activity's answer in history.
+On replay, the original read still sees the original pending/unknown result,
+even if the materialized receipt now says accepted; the original prompt's
+schedule is therefore reconstructed rather than skipped. Synchronous FIFO and
+receipt mutations rely on Duroxide's normal atomic history/KV checkpoint
+contract. The pinned PostgreSQL provider's
+[instance-scoped retention](https://github.com/microsoft/duroxide-pg/blob/v0.1.38/migrations/0019_add_kv_last_updated.sql)
+and [KV delta](https://github.com/microsoft/duroxide-pg/blob/v0.1.38/migrations/0020_add_kv_delta.sql)
+contracts supersede the older proposal's execution-owned pruning.
+The local generator tests exercise production command/FIFO/turn code and
+recorded-read replay. They do not substitute for native-runtime crash recovery
+or real-provider checkpoint verification.
+
+These yields change what a session records, so 1.0.1000 is frozen in
+`orchestration_1_0_1000/` the way upstream froze 1.0.85 and 1.0.86: only its
+version and its proxy routing contract are literals, its header says it is
+frozen, and it has no `proxy-contract.ts`; its continue-as-new target remains
+the shared latest constant. Hash tests pin its 12 files
+(`test/unit/orchestration-freeze-1-0-1000.test.mjs`), which also check that
+1.0.1001 drops none of its lines; no prior frozen tree is edited.
+`FORK_ORCHESTRATION_BASES` names 1.0.1000 as 1.0.1001's base.
 
 ---
 
@@ -680,24 +749,28 @@ Run one image per database and leave no old workers in another namespace.
 
 1.0.84 (tool composition) and 1.0.85 (durable titles), released together in
 v0.8.12, 1.0.86 (a spawned child's workspace selection, v0.8.13) and this
-fork's 1.0.1000 (owner routing, on 1.0.86) keep the same version pattern and the
-same stop, deploy, start upgrade. 1.0.83 is frozen in `orchestration_1_0_83/`,
-as v0.8.11 released it but for its version literal; 1.0.84, 1.0.85 and 1.0.86
-are frozen in `orchestration_1_0_84/`, `orchestration_1_0_85/` and
-`orchestration_1_0_86/`, each as it ran but for its version and contract
-literals (1.0.85 as v0.8.12 released it, 1.0.86 as v0.8.13 did). Each stays
-registered beside 1.0.82: in-flight histories of any of them replay on their
-frozen copy, and each such session moves to 1.0.1000 at its next
+fork's 1.0.1000 (owner routing, on 1.0.86) and 1.0.1001 (conditional question
+answers, on 1.0.1000) keep the same version pattern and the same stop, deploy,
+start upgrade. 1.0.83 is frozen in `orchestration_1_0_83/`,
+as v0.8.11 released it but for its version literal; 1.0.84, 1.0.85, 1.0.86 and
+1.0.1000 are frozen in `orchestration_1_0_84/`, `orchestration_1_0_85/`,
+`orchestration_1_0_86/` and `orchestration_1_0_1000/`, each as it ran but for
+its version and contract literals (1.0.85 as v0.8.12 released it, 1.0.86 as
+v0.8.13 did, 1.0.1000 as this fork's main had it at its upstream 0.8.21 merge).
+Each stays registered beside 1.0.82: in-flight histories of any of them replay
+on their frozen copy, and each such session moves to 1.0.1001 at its next
 continue-as-new, with everything its version carries, its intake state
-included.
+included. A pending question that a 1.0.1000 or older session carries keeps no
+occurrence token, so a conditional answer to it is `stale` until the session
+asks again.
 
 For 1.0.1000, deploy the workers before turning on owner routing on the portal.
 An owner-tagged activity runs only on a worker that declares the owner's tag,
 and a capacity request only on a worker with a capacity requester; until such
 a worker exists, the activity waits in the queue. A session started on 1.0.82
 to 1.0.86 keeps its routing: none of them carries `ownerTag` or
-`workspaceBusyFastRelease` across continue-as-new, so after its move to 1.0.1000
-the session stays untagged.
+`workspaceBusyFastRelease` across continue-as-new, so after its move to the
+latest the session stays untagged.
 
 ### processTimer
 
@@ -1190,8 +1263,9 @@ src/orchestration_1_0_82/     │
 src/orchestration_1_0_83/     │
 src/orchestration_1_0_84/     │
 src/orchestration_1_0_85/     │
-src/orchestration_1_0_86/     ┘
-src/orchestration/            ← current latest (1.0.1000, this fork's: upstream's 1.0.86 plus owner routing; 1.0.86 is 1.0.85 plus a spawned child's workspace selection, 1.0.85 is 1.0.84 plus durable titles, 1.0.84 is 1.0.83 plus tool composition, 1.0.83 is 1.0.82 plus the durable workflow intake)
+src/orchestration_1_0_86/     │
+src/orchestration_1_0_1000/   ┘
+src/orchestration/            ← current latest (1.0.1001, this fork's: its 1.0.1000 plus conditional question answers; 1.0.1000 is upstream's 1.0.86 plus owner routing; 1.0.86 is 1.0.85 plus a spawned child's workspace selection, 1.0.85 is 1.0.84 plus durable titles, 1.0.84 is 1.0.83 plus tool composition, 1.0.83 is 1.0.82 plus the durable workflow intake)
 ```
 
 All registered versions are listed in

@@ -1,8 +1,9 @@
 /**
- * Every version gate answers for each of this fork's orchestration versions as it does for the upstream version that
- * fork version is built on (FORK_ORCHESTRATION_BASES), and everything that orders versions puts a fork version (a patch
- * number from 1000 up) after every upstream one: the three numbers are compared as numbers, never as text, so 1.0.1000
- * follows 1.0.86. An upstream sync adds each version gate that upstream's new commits bring (a new *_MIN_VERSION
+ * Every version gate answers for each of this fork's orchestration versions as it does for the version that fork version
+ * is built on (FORK_ORCHESTRATION_BASES: an upstream version, or this fork's version before it), and so as for the
+ * upstream version that its bases end at; and everything that orders versions puts a fork version (a patch number from
+ * 1000 up) after every upstream one: the three numbers are compared as numbers, never as text, so 1.0.1000 follows
+ * 1.0.86. An upstream sync adds each version gate that upstream's new commits bring (a new *_MIN_VERSION
  * constant, a three-number pattern, a read of sourceOrchestrationVersion or of an activity's orchestration version) to
  * GATES below.
  *
@@ -30,6 +31,13 @@ const REGISTERED = DURABLE_SESSION_ORCHESTRATION_REGISTRY.map(entry => entry.ver
 const isFork = version => Number(version.split(".")[2]) >= 1000;
 const FORK = REGISTERED.filter(isFork);
 const UPSTREAM = REGISTERED.filter(version => !isFork(version));
+
+/** The upstream version a fork version's bases end at (fork-migrations.test.mjs checks each step). */
+function upstreamRoot(version) {
+    let current = version;
+    while (isFork(current)) current = FORK_ORCHESTRATION_BASES[current];
+    return current;
+}
 
 /** Whether a call throws: the gates that refuse a version throw, with the versions in their message. */
 function throws(fn) {
@@ -60,11 +68,16 @@ const GATES = [
     ["the retired-version fast-fail (isRetiredSessionOrchestrationVersion, below the 1.0.82 floor): a recorded instance's orchestration version", isRetiredSessionOrchestrationVersion],
 ];
 
-test("the fork's versions are registered after upstream's, each with a registered upstream base", () => {
+test("the fork's versions are registered after upstream's, each with a registered base whose bases end at a registered upstream version", () => {
     assert.ok(FORK.length > 0);
     assert.deepEqual(REGISTERED.slice(-FORK.length), FORK, "the fork's versions come last");
     assert.deepEqual(Object.keys(FORK_ORCHESTRATION_BASES).sort(), [...FORK].sort());
-    for (const version of FORK) assert.ok(UPSTREAM.includes(FORK_ORCHESTRATION_BASES[version]), `${version}'s base is registered`);
+    for (const version of FORK) {
+        const base = FORK_ORCHESTRATION_BASES[version];
+        assert.ok(REGISTERED.includes(base), `${version}'s base is registered`);
+        assert.ok(REGISTERED.indexOf(base) < REGISTERED.indexOf(version), `${version}'s base, ${base}, comes before it`);
+        assert.ok(UPSTREAM.includes(upstreamRoot(version)), `${version}'s bases end at a registered upstream version`);
+    }
 });
 
 for (const [name, gate] of GATES) {
@@ -72,6 +85,7 @@ for (const [name, gate] of GATES) {
         for (const version of FORK) {
             const base = FORK_ORCHESTRATION_BASES[version];
             assert.deepEqual(gate(version), gate(base), `${version} answers as its base ${base}`);
+            assert.deepEqual(gate(version), gate(upstreamRoot(version)), `${version} answers as ${upstreamRoot(version)}`);
         }
     });
 }
@@ -79,7 +93,7 @@ for (const [name, gate] of GATES) {
 test("gate parity: the continue-as-new floor, as the target: a version that may move to a fork version's base may move to it", () => {
     for (const version of FORK) {
         const base = FORK_ORCHESTRATION_BASES[version];
-        for (const source of UPSTREAM) {
+        for (const source of REGISTERED) {
             if (throws(() => assertIntakeContinueAsNewTarget(source, base))) continue;
             assert.equal(throws(() => assertIntakeContinueAsNewTarget(source, version)), false, `${source} to ${version}`);
         }
