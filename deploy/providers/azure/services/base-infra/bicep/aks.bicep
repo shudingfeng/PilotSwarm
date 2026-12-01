@@ -259,7 +259,13 @@ resource aks 'Microsoft.ContainerService/managedClusters@2024-05-01' = {
     apiServerAccessProfile: {
       enablePrivateCluster: false
     }
-  }, entraIdAuthEnabled ? {
+  }, linuxWorkerPoolEnabled && linuxWorkerKedaEnabled ? {
+    workloadAutoScalerProfile: {
+      keda: {
+        enabled: true
+      }
+    }
+  } : {}, entraIdAuthEnabled ? {
     // Callers sign in with Microsoft Entra ID, and Azure role assignments on
     // the cluster decide what they may do. Service accounts inside the
     // cluster keep their Kubernetes roles. AKS cannot turn this off again.
@@ -267,12 +273,6 @@ resource aks 'Microsoft.ContainerService/managedClusters@2024-05-01' = {
       managed: true
       enableAzureRBAC: true
       tenantID: tenant().tenantId
-    }
-  } : {}, linuxWorkerPoolEnabled && linuxWorkerKedaEnabled ? {
-    workloadAutoScalerProfile: {
-      keda: {
-        enabled: true
-      }
     }
   } : {})
 }
