@@ -91,6 +91,11 @@ param horizonDbEnabled bool = false
 @maxValue(10)
 param userPoolMinCount int = 1
 
+param linuxWorkerPoolEnabled bool = false
+param linuxWorkerMinCount int = 3
+param linuxWorkerMaxCount int = 10
+param linuxWorkerKedaEnabled bool = false
+
 @description('Sign-in to the AKS API with Microsoft Entra ID and Azure RBAC for Kubernetes. Follows AKS_ENTRA_ID_AUTH. The deployment principal gets a cluster admin role. AKS cannot turn this off again on a cluster.')
 param aksEntraIdAuthEnabled bool = false
 
@@ -562,6 +567,10 @@ module Aks './aks.bicep' = {
     availabilityZones: availabilityZones
     logAnalyticsWorkspaceResourceId: LogAnalytics.outputs.workspaceId
     userPoolMinCount: userPoolMinCount
+    linuxWorkerPoolEnabled: linuxWorkerPoolEnabled
+    linuxWorkerMinCount: linuxWorkerMinCount
+    linuxWorkerMaxCount: linuxWorkerMaxCount
+    linuxWorkerKedaEnabled: linuxWorkerKedaEnabled
     repoCachePoolEnabled: repoCachePoolEnabled
     entraIdAuthEnabled: aksEntraIdAuthEnabled
     deploymentPrincipalId: localDeploymentPrincipalId

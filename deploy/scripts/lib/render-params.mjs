@@ -18,6 +18,7 @@ import { deploysPostgres } from "./database-env.mjs";
 import { legacyWorkspaceAttacherEnabled, workspacesEnabled } from "./workspaces.mjs";
 import { aksEntraIdAuth, userPoolMinCount } from "./aks-env.mjs";
 import { policyRestrictedParameters, winWorkerParameters } from "../../providers/azure/lib/bicep-parameters.mjs";
+import { linuxWorkerParameters } from "../../providers/azure/lib/elastic-linux-workers.mjs";
 
 // The Windows workers' userData and the pool's parameters, for the modules
 // and tests that import them from here.
@@ -90,7 +91,11 @@ export function renderParams({ module, templatePath, envMap, outDir }) {
   }
 
   let rendered = out;
-  const added = { ...policyRestrictedParameters(module, envMap), ...winWorkerParameters(module, envMap) };
+  const added = {
+    ...linuxWorkerParameters(module, envMap),
+    ...policyRestrictedParameters(module, envMap),
+    ...winWorkerParameters(module, envMap),
+  };
   if (Object.keys(added).length > 0) {
     for (const [name, value] of Object.entries(added)) parsed.parameters[name] = { value };
     rendered = `${JSON.stringify(parsed, null, 2)}\n`;

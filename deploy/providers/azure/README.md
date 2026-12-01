@@ -113,6 +113,50 @@ the app URL, then worker and portal mount the versioned URL. Database
 password authentication is independent of Blob managed identity, which
 remains enabled.
 
+## Dedicated Linux worker pool
+
+The default `LINUX_WORKER_MODE=legacy` leaves the existing worker deployment and
+node pools unchanged. Set `LINUX_WORKER_MODE=fixed` for a dedicated
+`Standard_D8ds_v5` worker pool. It holds the pool and worker Deployment at
+`LINUX_WORKER_MIN_NODES` (default 3), with one worker per node and four activity slots per worker. The existing
+user pool remains available for rollback. Size and qualify the pod and pool
+with representative builds before scaling up. This mode is not used with the
+Windows coordination host.
+
+To scale pods from demand, pre-provision a namespaced PostgreSQL KEDA
+`TriggerAuthentication` and set `LINUX_WORKER_SCALER_AUTH` to its name. Run
+[`linux-worker/demand-view.sql`](linux-worker/demand-view.sql) as the dedicated
+database schema owner after Duroxide initialization. Use it only with the
+supported `ps_duroxide` schema; requalify it on a provider upgrade. Grant the
+scaler identity `USAGE` on `pilotswarm_scaling` and `SELECT` on
+`pilotswarm_scaling.linux_worker_demand`, not access to the underlying runtime
+tables. The credential belongs in the configured KEDA authentication, never
+the worker environment or Git. The view excludes future work, owner-specific
+tags and activities still pinned to another worker from ready demand. It
+counts active activity leases separately and publishes oldest-ready age for
+operators. An error is a missing metric, not zero work.
+
+Set `LINUX_WORKER_MODE=scale-up` to enable AKS managed KEDA and activate one
+`ScaledObject`. Verify KEDA and authentication are ready and no other
+controller manages these replicas. The rendered Deployment omits `replicas`;
+before applying to an existing Deployment, use the [Kubernetes HPA field
+handoff](https://kubernetes.io/docs/concepts/workloads/autoscaling/horizontal-pod-autoscale/#migrating-deployments-and-statefulsets-to-horizontal-autoscaling)
+to keep its replica count while Flux relinquishes the field. Rehearse that
+transition and verify the warm minimum across reconciliation before letting
+traffic use the new capacity. KEDA targets three ready-or-occupied activities per pod. AKS adds D8
+nodes for unschedulable pods. `LINUX_WORKER_MAX_NODES` limits both the
+`ScaledObject` and steady-state pool (default 10); budget quota and subnet IPs
+for the legacy pools and node upgrade surge in addition to that ceiling.
+
+`scale-up` disables HPA scale-down. Switch to `elastic` only after a busy-pod
+drain and node-loss rehearsal; it allows one-pod scale-down with a
+10-minute stabilization window. The existing shutdown path waits up to two
+minutes for in-flight work, then uses ordinary failed-worker recovery. This
+does not guarantee an interrupted shell command ran only once. To roll back,
+remove the scaler and verify its generated HPA is gone before restoring a
+fixed replica owner; verify the old pool can receive the worker before
+switching back to `legacy`. Switching modes does not delete the dedicated pool.
+
 ## Cluster sign-in with Microsoft Entra ID
 
 `AKS_ENTRA_ID_AUTH=true` turns on Microsoft Entra ID sign-in for the cluster's

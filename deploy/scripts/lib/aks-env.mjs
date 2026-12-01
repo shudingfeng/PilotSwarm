@@ -24,6 +24,7 @@ import {
   DISK_CONTROLLER_ENV_DEFAULTS,
   PORTAL_SETTING_DEFAULTS,
 } from "../../providers/azure/lib/settings.mjs";
+import { LINUX_WORKER_ENV_DEFAULTS } from "../../providers/azure/lib/elastic-linux-workers.mjs";
 
 export {
   UNSET_SENTINEL,
@@ -52,6 +53,7 @@ export const AKS_ENV_DEFAULTS = Object.freeze({
   USER_POOL_MIN_COUNT: "1",
   AKS_ENTRA_ID_AUTH: "false",
   AZURE_POLICY_RESTRICTED: "false",
+  ...LINUX_WORKER_ENV_DEFAULTS,
   ...WIN_WORKER_ENV_DEFAULTS,
   ...DISK_CONTROLLER_ENV_DEFAULTS,
   ...PORTAL_SETTING_DEFAULTS,
