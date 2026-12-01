@@ -231,7 +231,7 @@ test("the worker refuses an unknown sessionMessageScope when it is constructed",
 });
 
 const repoRoot = fileURLToPath(new URL("../../../../", import.meta.url));
-for (const entrypoint of ["packages/sdk/examples/worker.js", "packages/app/tui/src/embedded-workers.js"]) {
+for (const entrypoint of ["packages/sdk/examples/worker.js", "packages/app/host/src/embedded-workers.js"]) {
     for (const value of ["owner", undefined]) {
         test(`${entrypoint} passes PILOTSWARM_SESSION_MESSAGE_SCOPE=${value ?? "(unset)"} to the worker`, () => {
             const sdkUrl = new URL("../../dist/index.js", import.meta.url).href;

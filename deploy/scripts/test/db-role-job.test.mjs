@@ -751,6 +751,8 @@ function rolloutWithFakeClis(t, settings) {
     FRONT_DOOR_ID: "fixture", FRONT_DOOR_PROFILE_NAME: "fixture", FRONT_DOOR_PROFILE_RESOURCE_GROUP: "fixture",
     ACME_EMAIL: "operator@example.com", PORTAL_AUTH_ENTRA_CLIENT_ID: "11111111-1111-1111-1111-111111111111",
     PILOTSWARM_USE_MANAGED_IDENTITY: "1", NAMESPACE: "pilotswarm",
+    // The template turns on Entra ID sign-in, which needs kubelogin; the fake az's kubeconfig has none.
+    AKS_ENTRA_ID_AUTH: "false",
     ...settings,
   };
   mkdirSync(local, { recursive: true });

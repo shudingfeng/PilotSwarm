@@ -92,7 +92,7 @@ the design and the reasons behind it; this page describes what the code does.
 flowchart LR
     subgraph OUT["Outside the deployment"]
         direction TB
-        OWN["Owner<br/>(browser or TUI)"]
+        OWN["Owner<br/>(browser)"]
         DSP["Dispatcher<br/>(external service)"]
     end
     subgraph AKS["Control plane: Linux AKS cluster"]
@@ -943,7 +943,7 @@ controller answers `403`.
 
 - **The opt-in.** Each owner turns delegation on or off for themselves only:
   the **Dispatcher Delegation** switch under **Admin Console → Model Providers →
-  My Providers** on the Portal, `g` on the same page of the TUI, or
+  My Providers** on the Portal, or
   `setMyDispatcherDelegation(true)` (`PUT /api/v1/me/dispatcher-delegation`). It
   is off until the owner turns it on, and shows only on deployments that name a
   dispatcher. The [user guide](../../user-guide/security-and-sharing.md#letting-the-deployments-dispatcher-work-for-you)

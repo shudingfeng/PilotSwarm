@@ -7,17 +7,20 @@ import { NativeTaskAccess, NATIVE_SYNCHRONOUS_TOOLS, NATIVE_TASK_NAMES, type Nat
 import { linkSkillFolders, resolveWorkspaceAdoption, RepoAgentAccess, type AdoptionSource } from "./workspace-repo-agents.js";
 import { attachedFoldersOf, resolveWorkspaceLoads } from "./workspace-loads.js";
 import { withWorkspaceLoad } from "./capability-catalog.js";
-import { NATIVE_BUILTIN_AGENTS, NATIVE_EXCLUDED_TOOLS, nativeSubagentGuidance, nativeSubagentDefinitions, nativeSubagentHooks, guardNativeExternalTools, limitNativeAgents, nativeWorkflowToolLimit } from "./native-subagents.js";
+import { NATIVE_BUILTIN_AGENTS, NATIVE_EXCLUDED_TOOLS, UNADOPTED_RUNTIME_TOOLS, nativeSubagentGuidance, nativeSubagentDefinitions, nativeSubagentHooks, guardNativeExternalTools, limitNativeAgents, nativeWorkflowToolLimit } from "./native-subagents.js";
 import type { FeatureFlagCache } from "./feature-flag-cache.js";
 import { createFeatureTools, FEATURE_OPERATION_SPECS } from "./feature-tools.js";
 import { createMotdTools, MOTD_OPERATION_SPECS, type MotdArtifactImage } from "./motd-tools.js";
 import { MotdError, MOTD_IMAGE_MAX_BYTES, type MotdImageInput, type MotdViewer } from "./motd-store.js";
 import { FeatureFlagError, isAlwaysOn, type FeatureOwner } from "./feature-flags.js";
+import { createDecideTool, createDecisionCatalogReader, DECIDE_TOOL_NAME, type DecideToolHost, type DecisionCatalogSnapshot } from "./decision-tools.js";
 import type { FeatureViewer } from "./feature-store.js";
 import { CopilotClient, type CopilotSession, type SectionOverride, type SessionConfig, type SystemMessageConfig, type Tool } from "@github/copilot-sdk";
-import { BYOK_CLIENT_PREFIX, createCopilotClient, needsByokRequestCompatibility, withCliProgramSessionOptions } from "./copilot-client.js";
-import { ManagedSession } from "./managed-session.js";
-import { killProcessTree } from "./process-tree.js";
+import { BYOK_CLIENT_PREFIX, createCopilotClient, needsByokRequestCompatibility, stopCopilotClient, withCliProgramSessionOptions } from "./copilot-client.js";
+import { CopilotRuntimeMonitor, COPILOT_RUNTIME_EXIT_MARKER, describeCopilotRuntimeExit, transportLossMessage, type CopilotRuntimeExit } from "./copilot-runtime-monitor.js";
+import { runtimeMetrics } from "./runtime-metrics.js";
+import { ManagedSession, TASK_CANCEL_WAIT_MS } from "./managed-session.js";
+import { killListedShells, killProcessTree, type ListedShell } from "./process-tree.js";
 import { isPinnedAgentPackageId, pinnedAgentPackageId } from "./agent-package-pins.js";
 import { readWorkflowPackagePins, refuseLostWorkflowTool, retryWorkflowPackageCheck, withoutWorkflowPackageCheck, workflowUnavailableToolMessages, WorkflowPackageCheckError, type WorkflowCapabilitySnapshot, type WorkflowToolLabels } from "./workflow/package-pins.js";
 import type { SessionStateStore } from "./session-store.js";
@@ -26,8 +29,7 @@ import { workspaceReleaseReason, prepareWorkspace, prepareWorkspaceExtras,
     applyWorkspaceDefaults, readWorkflowWorkspace, workflowWorkspaceDefaults, workflowWorkspaceDefaultsSnapshot,
     workflowWorkspaceSnapshot } from "./workspace.js";
 import { SESSION_STATE_MISSING_PREFIX, type AbortTurnResult, type ManagedSessionConfig, type OwnerCapacityRequester, type SerializableSessionConfig, type SessionAdmission, type WorkspaceAdopt, type WorkspaceProvider } from "./types.js";
-import type { ModelProviderRegistry, ToolCatalogCapability } from "./model-providers.js";
-import type { ClusterDecisionCapability } from "./provider-catalog.js";
+import type { ModelDescriptor, ModelProviderRegistry, ToolCatalogCapability } from "./model-providers.js";
 import { applyReasoningEffortToProviderConfig, catalogModelNames, providerTypeUsesWorkloadIdentity } from "./model-providers.js";
 import { clipDescription } from "./skills.js";
 import { createFactTools } from "./facts-tools.js";
@@ -35,7 +37,7 @@ import { createToolFactsAccessor } from "./tool-facts-accessor.js";
 import { createScriptSessionTools } from "./workflow/session-tools.js";
 import { createCanvasOperations } from "./canvas-operations.js";
 import { canonicalJson } from "./workflow/json.js";
-import { WORKFLOW_TOOL_POLICY, WorkflowToolAuthorityError, captureWorkflowTools, isWorkflowCanvasTool, isWorkflowControlTool, readWorkflowToolBinding, workflowAgentStepBinding, workflowParentContextUnavailable, workflowToolPermission, workflowToolAliases, workflowToolGrant,
+import { WORKFLOW_TOOL_POLICY, WorkflowToolAuthorityError, captureWorkflowTools, isWorkflowCanvasTool, isWorkflowControlTool, readWorkflowToolBinding, workflowAgentStepBinding, workflowParentContextUnavailable, workflowToolPermission, workflowToolAliases, workflowToolGrant, workflowToolGrantHashMatches,
     type WorkflowToolBinding, type WorkflowToolGrant, type WorkflowAgentToolContext } from "./workflow/tool-policy.js";
 import { captureWorkflowAgentStepBinding, workflowAgentGrantedToolNames, workflowAgentSelections, workflowAgentToolOffer, type WorkflowAgentToolOffer } from "./workflow/agent-tools.js";
 import { CapabilityGrantError, isCapabilityToolGrant, isToolCeiling } from "./tool-grant.js";
@@ -88,7 +90,7 @@ import { buildPromptLayersEventPayload, type PromptLayerDescriptor } from "./pro
 import { approvePermissionForSession } from "./permissions.js";
 import { workflowTestPermission } from "./workflow/test-agent-tools.js";
 import { createHash, randomUUID } from "node:crypto";
-import { readSnapshotMarker, supportsVersionedSnapshots, writeSnapshotMarker } from "./snapshot-protocol.js";
+import { readSnapshotMarker, readTurnSentinel, supportsVersionedSnapshots, writeSnapshotMarker } from "./snapshot-protocol.js";
 import fs from "node:fs";
 import path from "node:path";
 import os from "node:os";
@@ -99,6 +101,19 @@ const DEHYDRATE_STORE_RETRY_BASE_DELAY_MS = 0;
 const SESSION_LOCK_BACKOFF_MS = [5_000, 10_000, 20_000] as const;
 const SESSION_LOCK_MAX_WAIT_MS = 120_000;
 const COPILOT_CLIENT_SHUTDOWN_TIMEOUT_MS = 10_000;
+// The wait for a dropped handle's disconnect when its local files are not published (its runtime may be gone).
+const UNPUBLISHED_DESTROY_DEADLINE_MS = 5_000;
+/** The once-per-process warning that a stdio client started with no runtime bound to it (review S7). */
+let runtimeUnclaimedWarned = false;
+/**
+ * Idle runtime stop (#331): how long a pooled Copilot runtime may run with no
+ * warm session and no short-lived user before it is stopped. The worker's
+ * default; 0 disables the stop. A SessionManager built without a value never
+ * stops idle runtimes.
+ */
+export const DEFAULT_COPILOT_CLIENT_IDLE_STOP_MS = 30_000;
+/** Bound on listing each warm session's background shells at shutdown, before its runtime stops. */
+const SHUTDOWN_TASK_CANCEL_DEADLINE_MS = 5_000;
 export const SESSION_LOCK_ACQUIRE_TIMEOUT_CODE = "PILOTSWARM_SESSION_LOCK_ACQUIRE_TIMEOUT";
 
 export class SessionLockAcquireTimeoutError extends Error {
@@ -127,6 +142,65 @@ function sleep(ms: number): Promise<void> {
 function normalizeError(error: unknown): Error {
     if (error instanceof Error) return error;
     return new Error(String(error));
+}
+
+/** Runtime 1.0.112 rejects duplicate external tool names on create and resume. */
+export function assertUniqueRuntimeTools<T extends { name: string }>(tools: T[]): T[] {
+    const counts = new Map<string, number>();
+    for (const tool of tools) counts.set(tool.name, (counts.get(tool.name) ?? 0) + 1);
+    const duplicates = [...counts].filter(([, count]) => count > 1).map(([name]) => name).sort();
+    if (duplicates.length > 0) {
+        throw new Error(`Copilot runtime tool declarations contain duplicate names: ${duplicates.join(", ")}`);
+    }
+    return tools;
+}
+
+/** Replace known declaration stubs with live definitions without admitting duplicate names. */
+export function replaceRuntimeToolDeclarations<T extends { name: string }>(declarations: T[], replacements: T[]): T[] {
+    if (replacements.length === 0) return declarations;
+    const replacementNames = new Set(replacements.map(tool => tool.name));
+    return [...declarations.filter(tool => !replacementNames.has(tool.name)), ...replacements];
+}
+
+/** Runtime 1.0.112 leaves tier-less models to their own preferred context tier. */
+export function resolveCopilotContextTier(
+    descriptor?: ModelDescriptor,
+    requested?: string | null,
+): import("./model-providers.js").ContextTier | undefined {
+    const supported = descriptor?.supportedContextTiers ?? [];
+    if (supported.length === 0) return undefined;
+    if (requested && supported.includes(requested as any)) return requested as import("./model-providers.js").ContextTier;
+    return descriptor?.defaultContextTier ?? "default";
+}
+
+/** Clear or retarget stale inherited effort before runtime 1.0.112 validates it. */
+export function resolveCopilotReasoningEffort(
+    descriptor?: ModelDescriptor,
+    requested?: string | null,
+): import("./model-providers.js").ReasoningEffort | undefined {
+    if (!descriptor) return requested == null ? undefined : requested as import("./model-providers.js").ReasoningEffort;
+    const supported = descriptor.supportedReasoningEfforts ?? [];
+    if (supported.length === 0) return undefined;
+    if (requested && supported.includes(requested as any)) return requested as import("./model-providers.js").ReasoningEffort;
+    return descriptor.defaultReasoningEffort;
+}
+
+/** Fail before the stricter 1.0.112 runtime instead of silently discarding invalid catalog options. */
+export function validateCopilotRuntimeSessionInput(
+    input: { workingDirectory?: string; reasoningEffort?: string | null; contextTier?: string | null },
+    descriptor?: ModelDescriptor,
+): void {
+    if (input.workingDirectory !== undefined && !path.isAbsolute(input.workingDirectory)) {
+        throw new Error(`Copilot workingDirectory must be absolute: ${input.workingDirectory}`);
+    }
+    if (input.reasoningEffort != null && descriptor
+        && !(descriptor.supportedReasoningEfforts ?? []).includes(input.reasoningEffort as any)) {
+        throw new Error(`Model ${descriptor.qualifiedName} does not support reasoning effort '${input.reasoningEffort}'`);
+    }
+    if (input.contextTier != null && descriptor
+        && !(descriptor.supportedContextTiers ?? []).includes(input.contextTier as any)) {
+        throw new Error(`Model ${descriptor.qualifiedName} does not support context tier '${input.contextTier}'`);
+    }
 }
 
 function hasInMemoryPermission(config: ManagedSessionConfig | undefined): config is ManagedSessionConfig & Pick<SessionConfig, "onPermissionRequest"> {
@@ -186,6 +260,7 @@ export interface AgentCopyEntry {
     /** Current named-agent declarations; [] explicitly means no additional tools. */
     toolNames?: string[];
     initialRequiredTool?: string;
+    workflows?: string[];
     nativeTaskTools?: NativeTaskTools;
     kind: "app-agent" | "app-system-agent" | "pilotswarm-system-agent";
     descriptor?: import("./prompt-layers.js").PromptLayerDescriptor;
@@ -398,6 +473,12 @@ export interface WorkerDefaults {
      * limit.
      */
     cliAbortTimeoutMs?: number;
+    /**
+     * Stop a pooled Copilot runtime after it has served no warm session and no
+     * short-lived user for this long, in ms. 0 = never; undefined = 0 here (the
+     * worker resolves its own default, DEFAULT_COPILOT_CLIENT_IDLE_STOP_MS).
+     */
+    copilotClientIdleStopMs?: number;
 }
 
 /** Resolve every part of a bound agent using the same authorized package copy. */
@@ -475,7 +556,7 @@ export function workflowAgentToolAllowlist(config: { workflowToolLimit?: string[
 /**
  * FU-17: the PilotSwarm tools (the SDK `tools`) a session under an agent state's limit is declared. The CLI's availableTools
  * cuts only its own tools and MCP tools: a tool registered through the SDK stays offered, and runs, whatever availableTools
- * says (Copilot CLI 1.0.83). So they are cut here, to the ones the allowlist names (as `name` or `custom:name`). A tool the
+ * says (Copilot runtime 1.0.112). So they are cut here, to the ones the allowlist names (as `name` or `custom:name`). A tool the
  * session is not declared is unknown to the CLI, so a call the model guesses anyway never reaches its handler. Every tool
  * without a limit.
  */
@@ -536,7 +617,7 @@ export function isWorkflowSkillDirectory(dir: string): boolean {
 
 /**
  * The skill directories a session's CLI is given. The CLI's built-in `skill` tool serves them, and its declaration lists
- * their skills (an <available_skills> block in its description; Copilot CLI 1.0.83). Every worker loads the Workflow skill
+ * their skills (an <available_skills> block in its description; Copilot runtime 1.0.112). Every worker loads the Workflow skill
  * directories, so they reach the CLI only where Workflows are on in the session, as PilotSwarm's skills indexes list the
  * Workflow skills only there. Off, the session's paragraph names enable_workflows instead; the read-only tuner has none.
  * load_skill and search_capabilities find the Workflow skills in every session (capability sources).
@@ -546,7 +627,7 @@ export function cliSkillDirectories(dirs: readonly string[], workflowContext: Wo
 }
 
 /**
- * The CLI's built-in `skill` tool takes the skill's name as `skill` (Copilot CLI 1.0.83: {"skill": string}, required).
+ * The CLI's built-in `skill` tool takes the skill's name as `skill` (Copilot runtime 1.0.112: {"skill": string}, required).
  * PilotSwarm's load_skill takes `name`, and the Workflow guidance says "call `load_skill` with name `workflow-authoring`":
  * a model that called `skill` with `name` was refused by the CLI ('"skill": Required', a Failed row in the session). The
  * pre-tool hook runs before the CLI checks the arguments, so such a call is given its name as `skill`. A call that has
@@ -763,6 +844,29 @@ export function withWorkspaceChangeDeny(
     };
 }
 
+/** What a tool call of a Workflow agent step's turn hears after the step's result is recorded (withWorkflowVisitDeny). */
+export const WORKFLOW_VISIT_DECIDED_DENIAL = "The result of this workflow step is recorded, so this cycle is over and no more tools run in "
+    + "this turn. Write a short final reply and stop.";
+
+/**
+ * Issue I1: once a Workflow agent step's turn has reported its result (complete_workflow_node), the turn is not stopped; it
+ * goes on to write its reply, so that its snapshot is committed. The Workflow tools and the wrapped user tools already
+ * refuse then; this hook refuses every other call too (the CLI's own tools: shell, file edits, sub-agents), so the turn only
+ * finishes its reply and the next visit's prompt, which waits behind it, is not held up. Installed only for the session of a
+ * Workflow agent step (`decided` null otherwise). A call made in the same model message as the report is not refused: the
+ * CLI runs the pre-tool hooks of a message's calls before any handler.
+ */
+export function withWorkflowVisitDeny(hooks: SessionConfig["hooks"], decided: (() => boolean) | null): SessionConfig["hooks"] {
+    if (!decided) return hooks;
+    return {
+        ...hooks,
+        onPreToolUse: async (input: any, invocation: any) => {
+            if (decided()) return { permissionDecision: "deny" as const, permissionDecisionReason: WORKFLOW_VISIT_DECIDED_DENIAL };
+            return hooks?.onPreToolUse?.(input, invocation);
+        },
+    };
+}
+
 /**
  * Session workspaces (section 4.10): one folder attached on this worker for a
  * session and not released yet. The working folder has no `attachment`.
@@ -828,8 +932,8 @@ const WORKSPACE_ROOT_CLIENT_SEPARATOR = "\0workspace-root:";
  */
 const WORKSPACE_RELEASE_DEADLINE_MS = 20_000;
 
-/** Bound on the task cancel a V4 Stop runs before it waits for the turn to unwind. */
-const STOP_TASK_CANCEL_DEADLINE_MS = 1_500;
+/** Bound on the task cancel a V4 Stop runs before it waits for the turn to unwind (and the one a Workflow report runs). */
+export const STOP_TASK_CANCEL_DEADLINE_MS = 1_500;
 
 /**
  * Bound on the task list that tells whether a session, or the worker, is busy
@@ -838,7 +942,16 @@ const STOP_TASK_CANCEL_DEADLINE_MS = 1_500;
  */
 const TASK_LIST_DEADLINE_MS = 5_000;
 
-function withWorkspaceDeadline<T>(work: Promise<T>, what: string, ms = WORKSPACE_RELEASE_DEADLINE_MS): Promise<T> {
+/** How many sessions an eviction sweep tears down at once. */
+const EVICTION_SWEEP_CONCURRENCY = 8;
+
+/** The longest delay setTimeout honours (2^31 - 1 ms). */
+const MAX_TIMER_DELAY_MS = 2_147_483_647;
+
+/** Bound on the disconnect of a session whose turn a Stop settled by force (issue I1, review R3-3). */
+const FORCED_STOP_DESTROY_DEADLINE_MS = 5_000;
+
+export function withWorkspaceDeadline<T>(work: Promise<T>, what: string, ms = WORKSPACE_RELEASE_DEADLINE_MS): Promise<T> {
     let timer: ReturnType<typeof setTimeout> | undefined;
     const deadline = new Promise<never>((_, reject) => {
         timer = setTimeout(() => reject(new Error(`${what} did not finish within ${ms} ms`)), ms);
@@ -863,6 +976,22 @@ function killCliProcessTree(client: CopilotClient): boolean {
     } catch {
         return false;
     }
+}
+
+/**
+ * cancelBackgroundTasks under the caller's own wait of `ms`: the call gets the same deadline, so it lists, cancels and
+ * kills nothing after the caller gives up. Each round waits at most half the budget for its cancels, which leaves a
+ * cancel that never answers time for the kill after it.
+ */
+export function cancelBackgroundTasksWithin(
+    managed: Pick<ManagedSession, "cancelBackgroundTasks">,
+    what: string,
+    ms: number = WORKSPACE_RELEASE_DEADLINE_MS,
+    options: Omit<NonNullable<Parameters<ManagedSession["cancelBackgroundTasks"]>[0]>, "deadline"> = {},
+): Promise<number> {
+    const deadline = Date.now() + ms;
+    const cancelWaitMs = Math.min(options.cancelWaitMs ?? TASK_CANCEL_WAIT_MS, Math.floor(ms / 2));
+    return withWorkspaceDeadline(managed.cancelBackgroundTasks({ ...options, cancelWaitMs, deadline }), what, ms);
 }
 
 function buildEffectivePromptLayers(
@@ -1118,6 +1247,46 @@ export class SessionManager {
     /** The client each warm handle runs on; recorded only with `cliAbortTimeoutMs`. */
     private handleClients = new WeakMap<ManagedSession, CopilotClient>();
     /**
+     * The runtime process behind each pooled client (issue 329). A runtime
+     * that exits without the manager stopping it takes its client out of the
+     * pool at once, and every turn running on it settles with a
+     * transport-loss error instead of waiting for the inactivity watchdog.
+     */
+    private readonly runtimeMonitor = new CopilotRuntimeMonitor(
+        (client, exit) => this._onRuntimeLost(client as CopilotClient, exit),
+        () => this._onRuntimeUnclaimed(),
+    );
+    /** The client each warm session was created or resumed on, for the runtime-loss log (review S8). */
+    private readonly runtimeClients = new WeakMap<ManagedSession, CopilotClient>();
+    /**
+     * Clients this manager created over the SDK's stdio transport
+     * (`createCopilotClient`), whose start must spawn a runtime the monitor
+     * binds. An injected client (`manager.client = ...`) is never here.
+     */
+    private readonly stdioClients = new WeakSet<CopilotClient>();
+    /**
+     * Idle runtime stop (#331). A pooled client is in use while a warm session
+     * is bound to it (warmSessionClients, counted per client object, so a
+     * client shared by several keys is counted once) or while a short-lived
+     * user holds a lease (model discovery, a reset's deleteSession, a session
+     * being opened). When both reach zero, its idle timer starts. When the
+     * timer fires and the client is still unused, the client leaves the pool
+     * before it is stopped (retiringClients), so no caller can take a client
+     * that is being stopped; the next user creates a fresh one.
+     */
+    private warmSessionClients = new Map<string, CopilotClient>();
+    private clientLeases = new Map<CopilotClient, number>();
+    private clientIdleTimers = new Map<CopilotClient, ReturnType<typeof setTimeout>>();
+    private idleDueClients = new Set<CopilotClient>();
+    private retiringClients = new WeakSet<CopilotClient>();
+    /** Clients installed through the `client` setter: the caller owns them, so they are never stopped when idle. */
+    private pinnedClients = new WeakSet<CopilotClient>();
+    /** Pooled clients whose start succeeded. One that never started holds no session (#331). */
+    private startedClients = new WeakSet<CopilotClient>();
+    /** The idle-stop pass in progress; passes never overlap, and a request during one runs another after it. */
+    private clientRetirement: Promise<void> | null = null;
+    private clientRetirementRequested = false;
+    /**
      * Backward-compat accessor for the default-token CopilotClient.
      *
      * The internal pool is keyed by transport and GitHub Copilot token (so
@@ -1144,6 +1313,7 @@ export class SessionManager {
             if (token) providerTokens.add(token);
         }
         if (value) {
+            this.pinnedClients.add(value);
             this.clients.set("", value);
             this.clients.set(BYOK_CLIENT_PREFIX, value);
             if (this.githubToken) this.clients.set(this.githubToken, value);
@@ -1160,12 +1330,23 @@ export class SessionManager {
         }
     }
     private sessions = new Map<string, ManagedSession>();
+    /** How many times shutdown() has begun; see shutdownCount(). */
+    private shutdownsBegun = 0;
+    /** This manager's runtime generation: one per worker start. See isDraining(). */
+    private generation = 0;
+    /** The generation whose drain has begun, or -1. */
+    private drainingGeneration = -1;
+    /** Sessions whose turn a shutdown or drain cut, with that turn's generation: not released or evicted in that generation. */
+    private cutTurns = new Map<string, number>();
     private workflowBindingRecords = new Map<string, { recordSessionId: string; read: Promise<Record<string, unknown> | null> }>();
     private workflowSnapshots = new Map<string, {
         key: string; epoch?: number; snapshot: WorkflowCapabilitySnapshot | null; loaded: boolean; checked: boolean;
         pending?: Promise<WorkflowCapabilitySnapshot | null>;
     }>();
     private featureFlags: FeatureFlagCache | null = null;
+    /** The worker's Decision host for the agent `decide` tool; null: the tool is never declared. */
+    private decideToolHost: DecideToolHost | null = null;
+    private decideCatalogReader: (() => Promise<DecisionCatalogSnapshot>) | null = null;
     /** Session turn control: the worker's notification hub (null when the worker has no CMS). */
     private turnControlHub: import("./turn-control.js").TurnControlHub | null = null;
     /** Session workspaces: the application's provider, or the built-in one. Null when neither is set. */
@@ -1308,7 +1489,8 @@ export class SessionManager {
     artifactStore: import("./session-store.js").ArtifactStore | null = null;
     /** Whether this worker runs workflow scripts; set by the worker at start. On by default (an opt-out since 2026-11-08T15:45Z). */
     workflowScriptsEnabled = true;
-    private _workflowDecisionCapability: ClusterDecisionCapability | undefined;
+    /** The worker's provider-type catalog; null until the worker loads it. */
+    private modelProviderTypes: import("./model-providers.js").ModelProviderRegistry | null = null;
 
     /** Store full config (with tools/hooks) for a session. Called by PilotSwarmClient. */
     setConfig(sessionId: string, config: ManagedSessionConfig): void {
@@ -1407,20 +1589,28 @@ export class SessionManager {
     resolveModelSwitchConfig(
         model: string,
         reasoningEffort?: import("./model-providers.js").ReasoningEffort | null,
-    ): { model: string; reasoningEffort: import("./model-providers.js").ReasoningEffort | null } {
+        contextTier?: import("./model-providers.js").ContextTier | null,
+    ): {
+        model: string;
+        reasoningEffort: import("./model-providers.js").ReasoningEffort | null;
+        contextTier: import("./model-providers.js").ContextTier | null;
+    } {
         const normalized = this.normalizeModelRef(model, { requireQualified: true });
-        const registry = this.workerDefaults.modelProviders;
-        const descriptor = registry?.getDescriptor(normalized);
-        if (reasoningEffort) {
-            const supported = descriptor?.supportedReasoningEfforts ?? [];
-            if (!supported.includes(reasoningEffort)) {
-                throw new Error(`Model ${normalized} does not support reasoning effort '${reasoningEffort}'`);
-            }
-            return { model: normalized!, reasoningEffort };
+        const descriptor = this.workerDefaults.modelProviders?.getDescriptor(normalized);
+        if (reasoningEffort && !(descriptor?.supportedReasoningEfforts ?? []).includes(reasoningEffort)) {
+            throw new Error(`Model ${normalized} does not support reasoning effort '${reasoningEffort}'`);
+        }
+        if (contextTier && !(descriptor?.supportedContextTiers ?? []).includes(contextTier)) {
+            throw new Error(`Model ${normalized} does not support context tier '${contextTier}'`);
         }
         return {
             model: normalized!,
-            reasoningEffort: descriptor?.defaultReasoningEffort ?? null,
+            reasoningEffort: reasoningEffort === undefined
+                ? (descriptor?.defaultReasoningEffort ?? null)
+                : reasoningEffort,
+            contextTier: contextTier === undefined
+                ? (descriptor?.defaultContextTier ?? null)
+                : contextTier,
         };
     }
 
@@ -1428,19 +1618,52 @@ export class SessionManager {
         sessionId: string,
         model: string,
         reasoningEffort?: import("./model-providers.js").ReasoningEffort | null,
-    ): Promise<{ model: string; reasoningEffort: import("./model-providers.js").ReasoningEffort | null }> {
+        contextTier?: import("./model-providers.js").ContextTier | null,
+    ): Promise<{
+        model: string;
+        reasoningEffort?: import("./model-providers.js").ReasoningEffort | null;
+        contextTier?: import("./model-providers.js").ContextTier | null;
+    }> {
         const normalized = await this.normalizeModelRefForSession(
             sessionId, model, { requireQualified: true },
         );
         const descriptor = this.workerDefaults.modelProviders?.getDescriptor(normalized);
-        if (reasoningEffort) {
-            const supported = descriptor?.supportedReasoningEfforts ?? [];
-            if (!supported.includes(reasoningEffort)) {
-                throw new Error(`Model ${normalized} does not support reasoning effort '${reasoningEffort}'`);
-            }
-            return { model: normalized, reasoningEffort };
+        const supportedEfforts = descriptor?.supportedReasoningEfforts ?? [];
+        const supportedTiers = descriptor?.supportedContextTiers ?? [];
+        if (reasoningEffort && !supportedEfforts.includes(reasoningEffort)) {
+            throw new Error(`Model ${normalized} does not support reasoning effort '${reasoningEffort}'`);
         }
-        return { model: normalized, reasoningEffort: descriptor?.defaultReasoningEffort ?? null };
+        if (contextTier && !supportedTiers.includes(contextTier)) {
+            throw new Error(`Model ${normalized} does not support context tier '${contextTier}'`);
+        }
+        const current = this.sessionCatalog
+            ? await this.sessionCatalog.getSession(sessionId)
+            : null;
+        if (this.sessionCatalog && !current) throw new Error(`Session ${sessionId} was not found.`);
+        const currentEffort = current?.reasoningEffort as import("./model-providers.js").ReasoningEffort | null | undefined;
+        const currentTier = current?.contextTier as import("./model-providers.js").ContextTier | null | undefined;
+        const effortIsCompatible = currentEffort != null && supportedEfforts.includes(currentEffort);
+        const tierIsCompatible = currentTier != null && supportedTiers.includes(currentTier);
+        const result: {
+            model: string;
+            reasoningEffort?: import("./model-providers.js").ReasoningEffort | null;
+            contextTier?: import("./model-providers.js").ContextTier | null;
+        } = { model: normalized };
+        if (reasoningEffort !== undefined) {
+            result.reasoningEffort = reasoningEffort;
+        } else if (currentEffort != null && !effortIsCompatible) {
+            result.reasoningEffort = descriptor?.defaultReasoningEffort ?? null;
+        } else if (!current && descriptor?.defaultReasoningEffort) {
+            result.reasoningEffort = descriptor.defaultReasoningEffort;
+        }
+        if (contextTier !== undefined) {
+            result.contextTier = contextTier;
+        } else if (currentTier != null && !tierIsCompatible) {
+            result.contextTier = descriptor?.defaultContextTier ?? null;
+        } else if (!current && descriptor?.defaultContextTier) {
+            result.contextTier = descriptor.defaultContextTier;
+        }
+        return result;
     }
 
     /**
@@ -1515,15 +1738,24 @@ export class SessionManager {
             };
         }
 
-        // Consult the catalog on the client that will serve this session's
-        // turns. Prefer the recorded binding; on a cold worker the gate runs
-        // before getOrCreate records one, so fall through to the same
-        // per-user/system key resolution getOrCreate itself performs. Only a
-        // session with no per-user key lands on the worker-default client.
+        // Consult the catalog on the client that serves this session's turns:
+        // its warm client, else the client of its recorded key, else the key
+        // getOrCreate itself resolves (on a cold worker the gate runs before
+        // getOrCreate records one). The catalog cache is keyed by that pool
+        // key. A session never falls back to the worker-default client: its
+        // token is the one the image blobs ride out on.
         let client: CopilotClient | undefined;
         let cacheKey = "";
         if (opts?.sessionId) {
             let key = this.sessionClientKeys.get(opts.sessionId);
+            const warm = this.warmSessionClients.get(opts.sessionId);
+            const warmKey = warm && !this.runtimeMonitor.isLost(warm) && !this.retiringClients.has(warm)
+                ? this._poolKeyOf(warm, key)
+                : undefined;
+            if (warmKey !== undefined) {
+                client = warm;
+                key = warmKey;
+            }
             if (key == null) {
                 try {
                     const normalizedRef = this.normalizeModelRef(modelRef || undefined);
@@ -1534,31 +1766,38 @@ export class SessionManager {
                 }
             }
             cacheKey = key;
-            try {
-                client = await this.ensureClientForKey(key);
-            } catch {
-                client = undefined;
+            if (!client) {
+                try {
+                    client = await this.ensureClientForKey(key);
+                    while (this.retiringClients.has(client)) client = await this.ensureClientForKey(key);
+                } catch {
+                    client = undefined;
+                }
             }
-        }
-        // The worker's own client never asks for a model that runs on a key
-        // from the secret store.
-        if (!client && externalSecret) return { modelId: sdkModelName, known: false, vision: false };
-        if (!client) {
+        } else {
+            // The worker's own client never asks for a model that runs on a key
+            // from the secret store.
+            if (externalSecret) return { modelId: sdkModelName, known: false, vision: false };
             client = this.client;
-            cacheKey = "";
         }
         if (!client) return { modelId: sdkModelName, known: false, vision: false };
 
         const now = Date.now();
         let cache = this.modelCatalogCaches.get(cacheKey);
         if (!cache || now - cache.fetchedAt > 5 * 60 * 1000) {
+            // Held while the runtime starts and the catalog is read, so the idle stop cannot stop it (#331).
+            const releaseClient = this._leaseClient(client);
             try {
+                // A pooled client is started by its first use; this lookup may be that use.
+                await this._startClient(client);
                 const models = await client.listModels();
                 cache = { fetchedAt: now, models: models as any[] };
                 this.modelCatalogCaches.set(cacheKey, cache);
             } catch {
                 // Keep a stale cache if we have one; otherwise report unknown.
                 if (!cache) return { modelId: sdkModelName, known: false, vision: false };
+            } finally {
+                releaseClient();
             }
         }
         const entry = cache.models.find((m) => m?.id === sdkModelName)
@@ -1764,6 +2003,15 @@ export class SessionManager {
         return this.turnControlHub;
     }
 
+    /**
+     * The worker's Decision host (provider store, provider-type catalog, provider factory) for the agent `decide` tool.
+     * Without one the tool is never declared.
+     */
+    setDecideToolHost(host: DecideToolHost | null): void {
+        this.decideToolHost = host;
+        this.decideCatalogReader = host ? createDecisionCatalogReader(host) : null;
+    }
+
     setFeatureFlagCache(cache: FeatureFlagCache | null): void {
         this.unsubscribeFeatureFlags?.();
         this.featureFlags = cache;
@@ -1784,12 +2032,18 @@ export class SessionManager {
      * live warm sessions keep their bound client until their next
      * getOrCreate re-resolves.
      */
+    /**
+     * The worker's provider-type catalog (model_providers types, keyed by type id), as the worker loads or reloads it.
+     * The runtime registry (setModelProviders) is keyed by provider instance instead.
+     */
+    setModelProviderTypes(types: import("./model-providers.js").ModelProviderRegistry | null): void {
+        this.modelProviderTypes = types;
+    }
+
     setModelProviders(registry: import("./model-providers.js").ModelProviderRegistry | null,
-        options?: { unavailable?: boolean; decision?: ClusterDecisionCapability }): void {
+        options?: { unavailable?: boolean }): void {
         this.workerDefaults.modelProviders = registry ?? undefined;
         this._modelListUnavailable = options?.unavailable === true;
-        this._workflowDecisionCapability = options?.decision
-            ? { ...options.decision, models: [...options.decision.models] } : undefined;
     }
 
     /**
@@ -1910,7 +2164,8 @@ export class SessionManager {
         const clientKey = (byokOpenAi ? BYOK_CLIENT_PREFIX : "") + (token || "")
             + (workspaceRoot ? WORKSPACE_ROOT_CLIENT_SEPARATOR + workspaceRoot : "");
         const existing = this.clients.get(clientKey);
-        if (existing) return existing;
+        if (existing && !this.runtimeMonitor.isLost(existing)) return existing;
+        if (existing) this._evictClient(existing);
 
         const created = createCopilotClient({
             ...(token ? { gitHubToken: token } : {}),
@@ -1955,6 +2210,10 @@ export class SessionManager {
             }
         } : undefined);
         this.clients.set(clientKey, created);
+        this.stdioClients.add(created);
+        // Its first user leases it before the next turn of the event loop; a
+        // client nobody takes is stopped once idle like any other.
+        this._noteClientMaybeIdle(created);
         return created;
     }
 
@@ -1963,8 +2222,14 @@ export class SessionManager {
      * (see `clientStarts`).
      *
      * - Already connected: `start()` returns at once.
-     * - The CLI exited: the next call restarts it, and concurrent callers
-     *   share that restart too.
+     * - The runtime exited after its start (issue 329): the client left the
+     *   pool when it exited and is never started again, so a caller still
+     *   holding it fails with a transport-loss error and the next lookup
+     *   creates a fresh client. Restarting it in place would leave a runtime
+     *   running outside the pool.
+     * - A client whose runtime the monitor did not see (an injected test
+     *   double) is restarted in place by `start()`, and concurrent callers
+     *   share that restart.
      * - The start failed: the client leaves the pool, so the next call
      *   creates a fresh one.
      *
@@ -1982,10 +2247,30 @@ export class SessionManager {
         const inFlight = this.clientStarts.get(client);
         if (inFlight) return inFlight;
         const starting: Promise<void> = Promise.resolve()
-            .then(() => withoutWorkflowPackageCheck(() => client.start()))
+            .then(() => {
+                if (this.runtimeMonitor.isLost(client)) {
+                    throw new Error(`${COPILOT_RUNTIME_EXIT_MARKER} before this request; its client is not started again: Connection is closed.`);
+                }
+                return this.runtimeMonitor.start(
+                    client,
+                    () => withoutWorkflowPackageCheck(() => client.start()),
+                    { expectRuntime: this.stdioClients.has(client) },
+                );
+            })
+            .then(() => { this.startedClients.add(client); })
             .catch((error: unknown) => {
                 for (const [key, pooled] of this.clients) {
                     if (pooled === client) this.clients.delete(key);
+                }
+                this._clearClientIdle(client);
+                // The start failed because the client's runtime exited (review S6): name it a transport loss, so the
+                // turn takes the orchestration's connection-closed retry on a fresh client, not its generic retry.
+                if (this.runtimeMonitor.isLost(client)) {
+                    const message = error instanceof Error ? error.message : String(error);
+                    const exit = this.runtimeMonitor.watch(client).exit();
+                    throw new Error(transportLossMessage(exit && !message.includes(COPILOT_RUNTIME_EXIT_MARKER)
+                        ? `${COPILOT_RUNTIME_EXIT_MARKER} during startup (${describeCopilotRuntimeExit(exit)}): ${message}`
+                        : message));
                 }
                 throw error;
             })
@@ -1994,6 +2279,60 @@ export class SessionManager {
             });
         this.clientStarts.set(client, starting);
         return starting;
+    }
+
+    /** Take every pool key of this client out of the pool. */
+    private _evictClient(client: CopilotClient): void {
+        for (const [key, pooled] of this.clients) {
+            if (pooled === client) this.clients.delete(key);
+        }
+    }
+
+    /**
+     * The runtime of a pooled client exited without the manager stopping it
+     * (issue 329), for example an OOM kill. The client leaves the pool at
+     * once, so no session or catalog lookup reuses it, and it is force-stopped
+     * so any request still waiting on its closed connection is rejected.
+     * Sessions warm on it see `runtimeLost` and are dropped at their next use;
+     * a turn running on it settles through its runtime watch.
+     */
+    private _onRuntimeLost(client: CopilotClient, exit: CopilotRuntimeExit): void {
+        const keys = [...this.clients].filter(([, pooled]) => pooled === client).length;
+        const warm = [...this.sessions].filter(([, managed]) => this.runtimeClients.get(managed) === client);
+        const inFlight = warm.filter(([, managed]) => managed.getActiveTurn() !== null).map(([id]) => id);
+        const idle = warm.filter(([, managed]) => managed.getActiveTurn() === null).map(([id]) => id);
+        console.warn(`[SessionManager] Copilot runtime exited ${exit.duringStartup ? "during startup" : "after startup"} `
+            + `(${describeCopilotRuntimeExit(exit)}); its client leaves the pool (${keys} key(s)) and is not reused. `
+            + `In-flight turns: [${inFlight.join(", ")}]; idle warm sessions: [${idle.join(", ")}].`);
+        runtimeMetrics().copilotRuntime(exit.duringStartup ? "during_startup" : "after_startup");
+        this._evictClient(client);
+        // Out of the pool, it is never stopped for idleness: it is force-stopped here.
+        this._clearClientIdle(client);
+        if (typeof client.forceStop === "function") {
+            void Promise.resolve().then(() => client.forceStop()).catch(() => {});
+        }
+    }
+
+    /**
+     * A stdio client started but the monitor bound no runtime to it (review
+     * S7): Node's `child_process` diagnostics channel (experimental) or the
+     * SDK's runtime arguments changed. Its runtime runs unwatched, so a death
+     * waits for the inactivity watchdog as before issue 329. Warned once per
+     * process and counted on every such client.
+     */
+    private _onRuntimeUnclaimed(): void {
+        runtimeMetrics().copilotRuntime("unclaimed");
+        if (runtimeUnclaimedWarned) return;
+        runtimeUnclaimedWarned = true;
+        console.warn("[SessionManager] A Copilot client started over stdio, but no runtime process was bound to it: "
+            + "an unexpected runtime exit will not be detected until the turn inactivity watchdog. Check the Node "
+            + "child_process diagnostics channel and the SDK's runtime spawn arguments (copilot-runtime-monitor.ts).");
+    }
+
+    /** Bind a warm session to the runtime of the client it was created or resumed on. */
+    private _bindRuntimeWatch(managed: ManagedSession, client: CopilotClient): void {
+        managed.bindRuntimeWatch(this.runtimeMonitor.watch(client));
+        this.runtimeClients.set(managed, client);
     }
 
     /** `client.createSession`, after the client's shared start. */
@@ -2014,6 +2353,169 @@ export class SessionManager {
         return starting
             ? starting.then(() => client.resumeSession(sessionId, options))
             : client.resumeSession(sessionId, options);
+    }
+
+    // ─── Idle runtime stop (#331) ────────────────────────────
+
+    /** The idle period before an unused pooled runtime is stopped; 0 when the stop is off. At most a timer's limit. */
+    private get clientIdleStopMs(): number {
+        const ms = this.workerDefaults.copilotClientIdleStopMs;
+        // Node runs a longer timer after 1 ms (TimeoutOverflowWarning), which would stop every runtime once idle.
+        return typeof ms === "number" && Number.isFinite(ms) && ms > 0 ? Math.min(ms, MAX_TIMER_DELAY_MS) : 0;
+    }
+
+    /** Hold `client` in use until the returned release runs. The release is idempotent. */
+    private _leaseClient(client: CopilotClient): () => void {
+        this.clientLeases.set(client, (this.clientLeases.get(client) ?? 0) + 1);
+        this._clearClientIdle(client);
+        let released = false;
+        return () => {
+            if (released) return;
+            released = true;
+            const left = (this.clientLeases.get(client) ?? 1) - 1;
+            if (left > 0) this.clientLeases.set(client, left);
+            else this.clientLeases.delete(client);
+            this._noteClientMaybeIdle(client);
+        };
+    }
+
+    /** Record a warm session and the client it runs on. A client it leaves may become idle. */
+    private _setWarmSession(sessionId: string, managed: ManagedSession, client: CopilotClient): void {
+        const previous = this.warmSessionClients.get(sessionId);
+        this.sessions.set(sessionId, managed);
+        this.warmSessionClients.set(sessionId, client);
+        this._clearClientIdle(client);
+        if (previous && previous !== client) this._noteClientMaybeIdle(previous);
+    }
+
+    /** True while a warm session runs on `client` or a short-lived user holds a lease on it. */
+    private _clientInUse(client: CopilotClient): boolean {
+        if ((this.clientLeases.get(client) ?? 0) > 0) return true;
+        for (const bound of this.warmSessionClients.values()) {
+            if (bound === client) return true;
+        }
+        return false;
+    }
+
+    private _clearClientIdle(client: CopilotClient): void {
+        const timer = this.clientIdleTimers.get(client);
+        if (timer) clearTimeout(timer);
+        this.clientIdleTimers.delete(client);
+        this.idleDueClients.delete(client);
+    }
+
+    private _isPooled(client: CopilotClient): boolean {
+        for (const pooled of this.clients.values()) {
+            if (pooled === client) return true;
+        }
+        return false;
+    }
+
+    /** A pool key of `client`, `preferred` when it maps to it; undefined when the client left the pool. */
+    private _poolKeyOf(client: CopilotClient, preferred?: string): string | undefined {
+        if (preferred !== undefined && this.clients.get(preferred) === client) return preferred;
+        for (const [key, pooled] of this.clients) {
+            if (pooled === client) return key;
+        }
+        return undefined;
+    }
+
+    /** Start `client`'s idle timer when it is pooled, stoppable, not caller-owned and unused. */
+    private _noteClientMaybeIdle(client: CopilotClient | undefined): void {
+        const ms = this.clientIdleStopMs;
+        if (!ms || !client || typeof client.stop !== "function") return;
+        if (this.pinnedClients.has(client) || this.retiringClients.has(client)) return;
+        if (this.clientIdleTimers.has(client) || this.idleDueClients.has(client)) return;
+        if (this._clientInUse(client) || !this._isPooled(client)) return;
+        const timer = setTimeout(() => {
+            if (this.clientIdleTimers.get(client) !== timer) return;
+            this.clientIdleTimers.delete(client);
+            this.idleDueClients.add(client);
+            void this.stopIdleClients();
+        }, ms);
+        timer.unref?.();
+        this.clientIdleTimers.set(client, timer);
+    }
+
+    /**
+     * @internal Stop every pooled runtime whose idle period has passed and
+     * that is still unused. Passes never overlap; a call during a pass runs
+     * one more pass after it. Never rejects.
+     */
+    stopIdleClients(): Promise<void> {
+        if (this.clientRetirement) {
+            this.clientRetirementRequested = true;
+            return this.clientRetirement;
+        }
+        const pass: Promise<void> = (async () => {
+            do {
+                this.clientRetirementRequested = false;
+                await this._stopIdleClientsOnce();
+            } while (this.clientRetirementRequested);
+        })()
+            .catch((error: unknown) => {
+                console.warn(`[SessionManager] idle Copilot runtime stop failed: ${error instanceof Error ? error.message : String(error)}`);
+            })
+            .finally(() => {
+                if (this.clientRetirement === pass) this.clientRetirement = null;
+            });
+        this.clientRetirement = pass;
+        return pass;
+    }
+
+    private async _stopIdleClientsOnce(): Promise<void> {
+        const stopping: CopilotClient[] = [];
+        for (const client of [...this.idleDueClients]) {
+            this.idleDueClients.delete(client);
+            if (this.retiringClients.has(client) || this.pinnedClients.has(client) || this._clientInUse(client)) continue;
+            if (this.clientStarts.has(client)) {
+                // Still starting for a user that has not leased it yet: look again after another idle period.
+                this._noteClientMaybeIdle(client);
+                continue;
+            }
+            // Leave the pool first, in this synchronous step: from here on no
+            // caller can take this client, and the next user of its key starts
+            // a fresh one. Model catalog caches stay; they are only caches.
+            let pooled = false;
+            for (const [key, value] of this.clients) {
+                if (value !== client) continue;
+                this.clients.delete(key);
+                pooled = true;
+            }
+            if (!pooled) continue;
+            this.retiringClients.add(client);
+            stopping.push(client);
+        }
+        if (stopping.length === 0) return;
+        console.log(`[SessionManager] stopping ${stopping.length} idle Copilot runtime(s) after ${this.clientIdleStopMs} ms with no sessions`);
+        await Promise.all(stopping.map(client => this._stopClient(client)));
+    }
+
+    /**
+     * Stop a client, forcing its local process to stop when stop() fails or is late. Never throws. Its runtime's exit
+     * is expected, so the runtime monitor does not report it as a lost runtime (issue 329).
+     */
+    private _stopClient(client: CopilotClient): Promise<void> {
+        this.runtimeMonitor.markStopping(client);
+        return stopCopilotClient(client, COPILOT_CLIENT_SHUTDOWN_TIMEOUT_MS, "[SessionManager]");
+    }
+
+    /** The client for `sessionId`'s key, leased so the idle stop cannot stop it while the caller uses it. */
+    private async _leasedClientForSession(sessionId: string): Promise<{ client: CopilotClient; release: () => void }> {
+        let client = await this._ensureClientForSession(sessionId);
+        while (this.retiringClients.has(client)) client = await this._ensureClientForSession(sessionId);
+        return { client, release: this._leaseClient(client) };
+    }
+
+    /**
+     * Whether `client`'s runtime is running, after any start in progress. A
+     * pooled client that never started (a fresh one after an idle stop) holds
+     * no session, so a reset skips its delete; the files go regardless.
+     */
+    private async _clientStarted(client: CopilotClient): Promise<boolean> {
+        if (typeof client.start !== "function" || this.pinnedClients.has(client)) return true;
+        await this.clientStarts.get(client)?.catch(() => {});
+        return this.startedClients.has(client) && !this.runtimeMonitor.isLost(client);
     }
 
     /**
@@ -2109,7 +2611,8 @@ export class SessionManager {
      */
     private async ensureClientForKey(key: string): Promise<CopilotClient> {
         const cached = this.clients.get(key);
-        if (cached) return cached;
+        if (cached && !this.runtimeMonitor.isLost(cached)) return cached;
+        if (cached) this._evictClient(cached);
         const rootAt = key.indexOf(WORKSPACE_ROOT_CLIENT_SEPARATOR);
         const workspaceRoot = rootAt >= 0 ? key.slice(rootAt + WORKSPACE_ROOT_CLIENT_SEPARATOR.length) || undefined : undefined;
         const base = rootAt >= 0 ? key.slice(0, rootAt) : key;
@@ -2134,7 +2637,7 @@ export class SessionManager {
     private async _resetSessionState(sessionId: string): Promise<void> {
         const existing = this.sessions.get(sessionId);
         if (existing) {
-            await this._cancelWorkspaceShells(sessionId, existing, "a state reset");
+            await this._cancelSessionShells(sessionId, existing, "a state reset");
             try {
                 await existing.destroy();
             } catch {}
@@ -2142,8 +2645,12 @@ export class SessionManager {
         }
 
         try {
-            const client = await this._ensureClientForSession(sessionId);
-            await client.deleteSession(sessionId);
+            const { client, release } = await this._leasedClientForSession(sessionId);
+            try {
+                if (await this._clientStarted(client)) await client.deleteSession(sessionId);
+            } finally {
+                release();
+            }
         } catch {}
 
         // After we drop the session state we no longer remember which
@@ -2173,7 +2680,7 @@ export class SessionManager {
     private async _resetSessionStateForEpoch(sessionId: string, epoch: number): Promise<void> {
         const existing = this.sessions.get(sessionId);
         if (existing) {
-            await this._cancelWorkspaceShells(sessionId, existing, "an epoch reset");
+            await this._cancelSessionShells(sessionId, existing, "an epoch reset");
             try {
                 await existing.destroy();
             } catch {}
@@ -2181,8 +2688,12 @@ export class SessionManager {
         }
 
         try {
-            const client = await this._ensureClientForSession(sessionId);
-            await client.deleteSession(sessionId);
+            const { client, release } = await this._leasedClientForSession(sessionId);
+            try {
+                if (await this._clientStarted(client)) await client.deleteSession(sessionId);
+            } finally {
+                release();
+            }
         } catch {}
 
         this.sessionClientKeys.delete(sessionId);
@@ -2293,11 +2804,14 @@ export class SessionManager {
         ]);
 
         let reclaimed = 0;
-        for (const sessionId of candidates) {
-            if (this.sessionLocks.has(sessionId)) continue; // busy — never race a turn
+        // Teardowns run side by side, a few at a time (review 377 SF-6): one hung CLI holds back only its own session.
+        // Each still runs under its session lock, and a session another pass holds is skipped.
+        const sweepOne = async (sessionId: string): Promise<void> => {
+            if (this.sessionLocks.has(sessionId)) return; // busy — never race a turn
+            if (this.isTurnCut(sessionId)) return; // a cut turn: the next worker must see this worker as a dead holder
             const sessionDir = path.join(this.sessionStateDir, sessionId);
             const lastTouched = this.sessionLastTouchedAt.get(sessionId);
-            if (lastTouched == null || now - lastTouched < evictAfterMs) continue;
+            if (lastTouched == null || now - lastTouched < evictAfterMs) return;
 
             try {
                 await this._withSessionLock(sessionId, "eviction", async () => {
@@ -2312,7 +2826,7 @@ export class SessionManager {
                         // for a release that never ran (section 4.5).
                         await this.releaseWorkspace(sessionId, { reason: "eviction", workerNodeId: this.workspaceWorkerNodeId ?? os.hostname(), lockHeld: true });
                     } else if (existing) {
-                        try { await existing.destroy(); } catch {}
+                        await this._cancelAndDisconnect(sessionId, existing, "an eviction");
                         this._forgetWarmSession(sessionId);
                     }
                     if (!dirExists) {
@@ -2337,6 +2851,12 @@ export class SessionManager {
                         if (versioned?.exists && !versioned.legacy) {
                             fs.rmSync(sessionDir, { recursive: true, force: true });
                             emitSessionManagerTrace(sessionId, `evicted (store versioned at v${versioned.version}); stale unmarked cache reclaimed`);
+                        } else if (this._legacyPublishBlocker(sessionId)) {
+                            // Review M1 (#376): the dir holds a turn that never committed (a dirty turn sentinel), for
+                            // example a first turn whose runtime died. It is not the only copy of anything: the store
+                            // keeps the last commit (or nothing), so the dir is deleted, never archived over it.
+                            fs.rmSync(sessionDir, { recursive: true, force: true });
+                            emitSessionManagerTrace(sessionId, "evicted a dirty uncommitted turn dir; the store keeps its last commit", { level: "warn" });
                         } else {
                             // Legacy session: its local files may be the only copy.
                             await this._dehydrateUnlocked(sessionId, "eviction");
@@ -2354,7 +2874,11 @@ export class SessionManager {
                 const message = error instanceof Error ? error.message : String(error);
                 console.warn(`[SessionManager] eviction sweep skipped ${sessionId}: ${message}`);
             }
-        }
+        };
+        const queue = [...candidates];
+        await Promise.all(Array.from({ length: Math.min(EVICTION_SWEEP_CONCURRENCY, queue.length) }, async () => {
+            for (let sessionId = queue.shift(); sessionId !== undefined; sessionId = queue.shift()) await sweepOne(sessionId);
+        }));
 
         // Reap crash-orphaned hydrate temp roots (finally blocks don't run
         // on SIGKILL). They are dot-prefixed and never legitimate sessions.
@@ -2426,37 +2950,42 @@ export class SessionManager {
         // kept. Bounded and never throws: the grace wait below is the backstop.
         if (opts.cancelTurnTasks) {
             try {
-                const cancelled = await withWorkspaceDeadline(
-                    // From the stopped turn's start to the Stop: never a later turn's tasks.
-                    managed.cancelBackgroundTasks({ rounds: 3, pauseMs: 100, startedWithin: { since: active.startedAt, until: Date.now() } }),
-                    "stop task cancel",
-                    STOP_TASK_CANCEL_DEADLINE_MS,
-                );
+                // From the stopped turn's start to the Stop: never a later turn's tasks.
+                const cancelled = await cancelBackgroundTasksWithin(managed, "stop task cancel", STOP_TASK_CANCEL_DEADLINE_MS,
+                    { rounds: 3, pauseMs: 100, startedWithin: { since: active.startedAt, until: Date.now() } });
                 if (cancelled > 0) emitSessionManagerTrace(sessionId, `stop cancelled ${cancelled} background task(s) of turn ${active.turnIndex}`);
             } catch (error: unknown) {
                 emitSessionManagerTrace(sessionId, `stop could not cancel the turn's background tasks: ${normalizeError(error).message}`, { level: "warn" });
             }
         }
 
+        // Review R2-2 (issue I1): from here on, only this turn's own run on this handle is settled or dropped. The turn may
+        // end during an await above or below, and the next turn may then run on the same warm handle (the session lock is
+        // free once the stopped turn's activity ends); that next turn is never settled by force or invalidated by this Stop.
+        const stillRunning = () => this.sessions.get(sessionId) === managed && managed.getActiveTurn() === active;
         const graceMs = opts.unwindGraceMs ?? 8_000;
         const deadline = Date.now() + graceMs;
-        while (managed.getActiveTurn() && Date.now() < deadline) {
+        while (stillRunning() && Date.now() < deadline) {
             await sleep(200);
         }
-        if (!managed.getActiveTurn()) {
+        if (!stillRunning()) {
             return { outcome: "stopped", turnIndex: active.turnIndex };
         }
 
         // Escalation: the SDK never fired session.idle. Settle the turn promise
         // ourselves, then drop the warm session so the next turn recreates it.
-        // invalidateWarmSession takes the session lock, so fire-and-forget: the
-        // lock serializes it behind the (now settling) turn's unwind.
+        // The turn's own activity drops it before it releases the session lock
+        // (the unsettled run); the invalidation below is the backstop, and
+        // drops the handle only if no later run started on it.
+        const run = managed.getRunGeneration();
         managed.forceSettleTurn(opts.reason);
+        managed.markRunUnsettled();
         const settleDeadline = Date.now() + 2_000;
-        while (managed.getActiveTurn() && Date.now() < settleDeadline) {
+        while (managed.getActiveTurn() === active && Date.now() < settleDeadline) {
             await sleep(100);
         }
-        void this.invalidateWarmSession(sessionId).catch(() => {});
+        // Review R3-3: bounded, so a disconnect the CLI never answers does not hold the session lock.
+        void this.invalidateWarmSession(sessionId, { onlyRun: { session: managed, run }, destroyDeadlineMs: FORCED_STOP_DESTROY_DEADLINE_MS }).catch(() => {});
         return { outcome: "stop_forced", turnIndex: active.turnIndex };
     }
 
@@ -2485,11 +3014,15 @@ export class SessionManager {
             workflowAgentTools?: WorkflowAgentToolContext },
     ): Promise<ManagedSession> {
         const open = async () => {
+            // Leases on the client being opened, released once it is warm (or the open failed).
+            const leases: Array<() => void> = [];
             try {
-                return await this._getOrCreateUnlocked(sessionId, serializableConfig, options);
+                return await this._getOrCreateUnlocked(sessionId, serializableConfig, options, leases);
             } catch (error) {
                 if (!this.sessions.has(sessionId)) this._forgetWarmSession(sessionId);
                 throw error;
+            } finally {
+                for (const release of leases) release();
             }
         };
         if (!options?.lockHeld) {
@@ -2508,6 +3041,7 @@ export class SessionManager {
         serializableConfig: SerializableSessionConfig,
         options?: { turnIndex?: number; trace?: SessionTraceWriter; lockHeld?: boolean; transcriptEpoch?: number; epochStart?: boolean; workflowTools?: WorkflowToolBinding;
             workflowAgentTools?: WorkflowAgentToolContext },
+        leases?: Array<() => void>,
     ): Promise<ManagedSession> {
         this.sessionLastTouchedAt.set(sessionId, Date.now());
         // The warm handle's CLI was stopped after it left an abort
@@ -2612,6 +3146,7 @@ export class SessionManager {
             if (boundAgentCopy) boundAgentCopy = {
                 ...boundAgentCopy,
                 ...(boundAgentCopy.toolNames ? { toolNames: [...boundAgentCopy.toolNames] } : {}),
+                ...(boundAgentCopy.workflows ? { workflows: [...boundAgentCopy.workflows] } : {}),
                 ...(boundAgentCopy.nativeTaskTools ? { nativeTaskTools: structuredClone(boundAgentCopy.nativeTaskTools) } : {}),
                 ...(boundAgentCopy.descriptor ? { descriptor: { ...boundAgentCopy.descriptor } } : {}),
             };
@@ -2809,6 +3344,15 @@ export class SessionManager {
         const modelDescriptor = registry && effectiveModel
             ? registry.getDescriptor(effectiveModel)
             : undefined;
+        const resolvedReasoningEffort = resolveCopilotReasoningEffort(modelDescriptor, config.reasoningEffort);
+        const resolvedContextTier = resolveCopilotContextTier(modelDescriptor, config.contextTier);
+        validateCopilotRuntimeSessionInput({
+            workingDirectory: workspaceAttach?.path ?? config.workingDirectory,
+            reasoningEffort: resolvedReasoningEffort,
+            contextTier: resolvedContextTier,
+        }, modelDescriptor);
+        config.reasoningEffort = resolvedReasoningEffort;
+        config.contextTier = resolvedContextTier;
 
         // `config.reasoningEffort` is passed to the SDK on its own below, and
         // for provider `type: github` that is what works. For a provider
@@ -2837,17 +3381,9 @@ export class SessionManager {
             .update(JSON.stringify(baseProviderConfig.provider ?? {}))
             .digest("hex");
 
-        // Context-window tier: only models whose catalog entry declares
-        // supportedContextTiers get the field at all. An explicit valid tier
-        // wins; otherwise fall back to the catalog default ("default" — the
-        // smaller window — per registry normalization). A stale/invalid tier
-        // on a tier-less model is dropped rather than forwarded.
-        const supportedTiers = modelDescriptor?.supportedContextTiers ?? [];
-        config.contextTier = supportedTiers.length > 0
-            ? (config.contextTier && supportedTiers.includes(config.contextTier)
-                ? config.contextTier
-                : (modelDescriptor?.defaultContextTier ?? "default"))
-            : undefined;
+        // The tier and effort were normalized above before validation so stale
+        // persisted values cannot reach runtime 1.0.112. Tier-less entries stay
+        // absent and let the runtime select the model's preferred settings.
 
         // Built from the deployment's own catalog — the only place that knows
         // anything about a BYOK model. Deliberately AFTER the tier resolution
@@ -2890,12 +3426,16 @@ export class SessionManager {
                     `copilot credential or provider transport changed; recycling warm session onto new client`,
                     { trace },
                 );
-                await this._cancelWorkspaceShells(sessionId, existingWarm, "a client change");
+                await this._cancelSessionShells(sessionId, existingWarm, "a client change");
                 try { await existingWarm.destroy(); } catch {}
                 this._forgetWarmSession(sessionId);
             }
         }
-        const client = await this.ensureClient(userGithubToken, byokOpenAi, workspaceAttach?.root);
+        let client = await this.ensureClient(userGithubToken, byokOpenAi, workspaceAttach?.root);
+        // A client taken from the pool cannot be retiring, but one stopped
+        // between that and this point must not be used: take a fresh one.
+        while (this.retiringClients.has(client)) client = await this.ensureClient(userGithubToken, byokOpenAi, workspaceAttach?.root);
+        leases?.push(this._leaseClient(client));
         this.sessionClientKeys.set(sessionId, desiredClientKey);
         const sessionDir = path.join(this.sessionStateDir, sessionId);
 
@@ -2938,6 +3478,7 @@ export class SessionManager {
             workflowTools: Boolean(options?.workflowTools),
             ownsCheck: workflowContextOwnsCheck,
         };
+        if ((boundAgentCopy?.workflows?.length ?? 0) > 0) config.workflowContextTrigger = "lasting";
         // Review LOCK-1: the fixed cases are decided without an await (the no-catalog path above keeps its one microtask).
         const workflowDecision = this._workflowContextModeFixed(config, workflowFlags)
             ?? await this._workflowContextMode(sessionId, config, desiredCapabilities, workflowFlags);
@@ -3061,6 +3602,8 @@ export class SessionManager {
                         .find((group) => group.providerId === typeId)
                         ?.type === "github",
                 } : {}),
+                // The provider-type catalog, for the Cluster Decision Default's exact-model check (read per call).
+                providerTypes: () => this.modelProviderTypes,
             })
             : [];
         // Service sessions (tree-scoped machinery, e.g. the regen distiller)
@@ -3099,9 +3642,23 @@ export class SessionManager {
         config.nativeSubagents = nativeEnabled ? "sync" : "off";
         config.baseAgentPolicy = resolveBaseAgentPolicy(this.featureFlags, nativeOwnerKnown ? nativeOwner : null, nativeEnabled);
         const unlessService = <T,>(tools: T[]): T[] => (isServiceSession ? [] : tools);
+        // The agent decide tool (docs/proposals/agent-decide-tool.md): every session with the system tool layer, on a worker
+        // with a Decision host. Service sessions get none; tool ceilings and Workflow tool limits cut it like any tool.
+        const decideHost = this.decideToolHost;
+        const decideReader = this.decideCatalogReader;
+        const decideTools = decideHost && decideReader && !isServiceSession
+            ? [createDecideTool({
+                sessionId,
+                agentId: effectiveSerializableConfig.agentIdentity ?? catalogRow?.agentId ?? null,
+                host: decideHost,
+                readCatalog: decideReader,
+                warn: (message: string) => console.warn(`[SessionManager] decide session=${sessionId}: ${message}`),
+            })]
+            : [];
         const SYSTEM_TOOL_NAMES = new Set([
-            ...systemTools, ...subAgentTools, ...factTools, ...inspectTools, ...graphTools,
-        ].map((t: any) => t.name).concat(FEATURE_OPERATION_SPECS.map(spec => spec.name), MOTD_OPERATION_SPECS.map(spec => spec.name)));
+            ...systemTools, ...subAgentTools, ...factTools, ...inspectTools, ...graphTools, ...providerTools,
+        ].map((t: any) => t.name).concat(FEATURE_OPERATION_SPECS.map(spec => spec.name), MOTD_OPERATION_SPECS.map(spec => spec.name),
+            DECIDE_TOOL_NAME));
         const memorySource = spawnBinding ? this.inMemoryCapabilitySource(spawnBinding) : null;
         const getSources = () => [...this.workflowSources(workflowSnapshot),
             ...(memorySource ? [memorySource] : [])];
@@ -3129,7 +3686,8 @@ export class SessionManager {
             effectiveMcpServers[server] = { ...serverConfig };
         }
         const originalMcp = { ...effectiveMcpServers };
-        const originalTools = [...userTools, ...systemTools, ...subAgentTools, ...factTools, ...inspectTools, ...graphTools, ...providerTools, ...featureTools, ...motdTools];
+        const originalTools = [...userTools, ...systemTools, ...subAgentTools, ...factTools, ...inspectTools, ...graphTools, ...providerTools, ...featureTools, ...motdTools,
+            ...decideTools];
         const getOwner = async () => this.sessionCatalog
             ? resolveEffectiveSpawnOwner(id => this.sessionCatalog!.getSession(id), sessionId)
             : null;
@@ -3306,22 +3864,28 @@ export class SessionManager {
             ...unlessService(providerTools),
             ...unlessService(featureTools),
             ...unlessService(motdTools),
+            ...unlessService(decideTools),
         ];
-        const allTools = [
+        // ManagedSession.systemToolDefs declares provider stubs for sessions
+        // whose handlers are registered per turn. Replace those stubs with the
+        // catalog-backed tools, while retaining every other system tool group.
+        const systemDeclarations = replaceRuntimeToolDeclarations(systemTools, providerTools);
+        const allTools = assertUniqueRuntimeTools([
             ...persistentSessionTools.filter((t: any) => !SYSTEM_TOOL_NAMES.has(t.name)),
-            ...unlessService(systemTools),
+            ...unlessService(systemDeclarations),
             ...unlessService(subAgentTools),
             ...unlessService(factTools),
             ...unlessService(inspectTools),
             ...unlessService(graphTools),
-            ...unlessService(providerTools),
             ...unlessService(featureTools),
             ...unlessService(motdTools),
-        ].filter(tool => !options?.workflowTools || !isWorkflowControlTool(tool.name));
+            ...unlessService(decideTools),
+        ].filter(tool => !options?.workflowTools || !isWorkflowControlTool(tool.name)));
         config.tools = persistentSessionTools;
         const nativeTaskAccess = nativeEnabled && boundAgentCopy?.nativeTaskTools
             ? new NativeTaskAccess(boundAgentCopy.nativeTaskTools, allTools,
-                new Set([...systemTools, ...subAgentTools, ...factTools, ...inspectTools, ...graphTools, ...providerTools, ...featureTools, ...motdTools].map(t => t.name)),
+                new Set([...systemTools, ...subAgentTools, ...factTools, ...inspectTools, ...graphTools, ...providerTools, ...featureTools, ...motdTools,
+                    ...decideTools].map(t => t.name).concat(DECIDE_TOOL_NAME)),
                 effectiveMcpServers)
             : undefined;
         config.nativeTaskAccess = nativeTaskAccess;
@@ -3351,7 +3915,7 @@ export class SessionManager {
         // changes need a fresh CLI handle at this turn boundary. Do not include
         // per-turn runtime context or newly allocated handler function identity.
         const excludedTools = [...new Set([
-            ...(nativeEnabled ? NATIVE_EXCLUDED_TOOLS : ["task"]),
+            ...(nativeEnabled ? NATIVE_EXCLUDED_TOOLS : ["task", ...UNADOPTED_RUNTIME_TOOLS]),
             ...(config.excludedTools ?? []),
             // A1 for every registry (review SF-2): inside a Workflow, no MCP server's spawn_workflow or update_workflow.
             ...(config.workflowInsideWorkflow === true ? workflowDefinitionMcpToolFilters(Object.keys(effectiveMcpServers)) : []),
@@ -3497,14 +4061,14 @@ export class SessionManager {
                 skipCustomInstructions: workspaceAttach.adopt?.instructions !== true,
             } : config.workspaceCleared ? { enableFileHooks: false } : {}),
             // The CLI's `skill` tool called with `name` is given it as `skill` (withSkillNameArgument).
-            hooks: withSkillNameArgument(withWorkspaceChangeDeny(
+            hooks: withSkillNameArgument(withWorkflowVisitDeny(withWorkspaceChangeDeny(
                 nativeEnabled ? nativeSubagentHooks(sdkModelName, config.hooks,
                     () => this.sessions.get(sessionId)?.canAdmitNativeTask() ?? false, nativeTaskAccess, repoAgentAccess, nativeLimit) : config.hooks,
                 workspaceTools ? {
                     state: () => this.sessions.get(sessionId)?.workspaceChangeState() ?? "none",
                     noteRequested: () => this.sessions.get(sessionId)?.noteWorkspaceChangeRequested(),
                 } : null,
-            )),
+            ), config.workflowAgentChild === true ? () => this.sessions.get(sessionId)?.workflowVisitIsDecided() === true : null)),
             // Workflow real-agent test runs: a session whose turn ran
             // under such a test refuses MCP tools, which cannot be intercepted; its other requests go to its handler unchanged.
             // Every other session gets its handler as it is.
@@ -3602,10 +4166,14 @@ export class SessionManager {
             } : {}),
             // Custom LLM provider — resolve from registry or legacy single provider
             ...resolvedProviderConfig,
-            // Pass loaded skills and agents from worker defaults; MCP servers
+            // Pass loaded skills from worker defaults; MCP servers
             // are the bound agent's own resolved map (see above).
             ...(sessionSkillDirectories.length && { skillDirectories: sessionSkillDirectories }),
-            ...(!nativeEnabled && this.workerDefaults.customAgents?.length && { customAgents: this.workerDefaults.customAgents }),
+            // A session without native tasks gets no custom agents. `task` is excluded for it (excludedTools
+            // above), so the runtime never uses the list, and PilotSwarm starts its agents with its own tools.
+            // The worker's list must not be passed: it holds every copy of a name (a deployment agent, a shared
+            // package, each user's private package), and the runtime refuses a list that repeats a name.
+            ...(!nativeEnabled && { customAgents: [] }),
             ...(Object.keys(effectiveMcpServers).length > 0 && { mcpServers: effectiveMcpServers }),
             ...(options?.workflowTools ? {
                 availableTools: options.workflowTools.tools.map(tool => tool.namespacedName ?? tool.name),
@@ -3649,7 +4217,19 @@ export class SessionManager {
         // 1. Check if already in memory (warm) — update config in case
         //    tools were registered after the session was first created.
         const existing = this.sessions.get(sessionId);
-        if (existing) {
+        if (existing?.runtimeLost && turnIndex !== 0) {
+            // Issue 329: the runtime this warm session ran on exited. The
+            // handle can never run again: drop it and resume below on a fresh
+            // client, from the local files or the last committed snapshot.
+            // (Turn 0 discards any warm handle through the reset below.)
+            console.warn(
+                `[SessionManager] the Copilot runtime of warm session ${sessionId} exited; ` +
+                `dropping the warm session and resuming it on a fresh runtime.`,
+            );
+            await this._cancelSessionShells(sessionId, existing, "a runtime loss");
+            try { await existing.destroy(); } catch {}
+            this._forgetWarmSession(sessionId);
+        } else if (existing) {
             const inheritedPolicyChanged = spawnBinding?.inMemory?.policy === true
                 && existing.requiresInheritedPolicyRebind(config);
             if (turnIndex === 0) {
@@ -3658,12 +4238,14 @@ export class SessionManager {
                     `discarding it and creating a fresh session.`,
                 );
                 await this._resetSessionState(sessionId);
+                // The reset forgets the client binding; this turn still runs on `client`.
+                this.sessionClientKeys.set(sessionId, desiredClientKey);
             } else if (epochStart) {
                 console.warn(
                     `[SessionManager] epoch-start for ${sessionId} (epoch ${transcriptEpoch}); ` +
                     `discarding the warm Copilot session of the previous epoch.`,
                 );
-                await this._cancelWorkspaceShells(sessionId, existing, "an epoch start");
+                await this._cancelSessionShells(sessionId, existing, "an epoch start");
                 await existing.destroy();
                 this._forgetWarmSession(sessionId);
             } else if (bindingChanged || inheritedPolicyChanged || existing.requiresModelRebind(config)) {
@@ -3671,15 +4253,16 @@ export class SessionManager {
                     `[SessionManager] model or agent configuration changed for ${sessionId}; ` +
                     `disconnecting warm Copilot session so it can resume with the updated configuration.`,
                 );
-                await this._cancelWorkspaceShells(sessionId, existing, "a rebind");
+                await this._cancelSessionShells(sessionId, existing, "a rebind");
                 await existing.destroy();
                 this._forgetWarmSession(sessionId);
             } else {
                 this.sessionAgentCopies.set(sessionId, boundAgentCopy);
                 config.nativeTaskAccess = existing.getNativeTaskAccess();
                 existing.updateConfig(config);
+                // A new turn: an earlier turn's decided visit no longer closes its tools (issue I1).
+                existing.resetWorkflowToolsOpen();
                 if (agentBindingRefusal) existing.closeWorkflowTools();
-                else existing.resetWorkflowToolsOpen();
                 existing.setWorkflowDelegationRefusal(agentBindingRefusal);
                 existing.setWorkflowUnavailableTools(workflowUnavailableToolMessages(workflowSnapshot));
                 existing.setLoadedSkillCatalog(resolvedLoads.skillCatalog);
@@ -3717,6 +4300,7 @@ export class SessionManager {
                     `discarding it and creating a fresh session.`,
                 );
                 await this._resetSessionState(sessionId);
+                this.sessionClientKeys.set(sessionId, desiredClientKey);
             }
 
             copilotSession = await this._createCopilotSession(client, sessionConfig);
@@ -3731,6 +4315,7 @@ export class SessionManager {
                 { trace },
             );
             await this._resetSessionStateForEpoch(sessionId, transcriptEpoch);
+            this.sessionClientKeys.set(sessionId, desiredClientKey);
             copilotSession = await this._createCopilotSession(client, sessionConfig);
             // Birth marker: the preamble's epoch invariant refuses to trust a
             // markerless dir under epoch >= 1, so stamp the incarnation the
@@ -3797,6 +4382,7 @@ export class SessionManager {
         if (nativeTaskAccess) copilotSession.on(event => nativeTaskAccess.observe(event));
         if (repoAgentAccess) copilotSession.on(event => repoAgentAccess.observe(event));
         const managed = new ManagedSession(sessionId, copilotSession, config);
+        this._bindRuntimeWatch(managed, client);
         const abortTimeoutMs = this.workerDefaults.cliAbortTimeoutMs;
         if (abortTimeoutMs) {
             this.handleClients.set(managed, client);
@@ -3823,7 +4409,7 @@ export class SessionManager {
             rootSessionId: catalogRow?.rootSessionId ?? null,
             agentId: effectiveSerializableConfig.agentIdentity ?? null,
         }));
-        this.sessions.set(sessionId, managed);
+        this._setWarmSession(sessionId, managed, client);
         if (bindingRecord) this.workflowBindingRecords.set(sessionId, bindingRecord);
         if (snapshotRecord) this.workflowSnapshots.set(sessionId, snapshotRecord);
         this.workflowParentConfigs.set(sessionId, workflowParentConfig);
@@ -3846,6 +4432,16 @@ export class SessionManager {
         return this.sessions.get(sessionId) ?? null;
     }
 
+    /**
+     * Issue 329 (review S9): the warm session a caller may run RPCs on. A handle whose Copilot runtime exited stays in
+     * the map until its next turn drops it, but it can never run again, so it counts as absent: the caller resumes the
+     * session on a fresh runtime (getOrCreate drops the dead handle) or reports the session unavailable.
+     */
+    private usableWarmSession(sessionId: string): ManagedSession | undefined {
+        const managed = this.sessions.get(sessionId);
+        return managed && !managed.runtimeLost ? managed : undefined;
+    }
+
     /** Root directory holding per-session state dirs. */
     getSessionStateDir(): string {
         return this.sessionStateDir;
@@ -3855,6 +4451,11 @@ export class SessionManager {
     private _forgetWarmSession(sessionId: string): void {
         this.sessions.get(sessionId)?.closeWorkflowTools();
         this.sessions.delete(sessionId);
+        // Releases the session's client: when it was the client's last user
+        // (or the session moved to another key), its idle timer starts.
+        const boundClient = this.warmSessionClients.get(sessionId);
+        this.warmSessionClients.delete(sessionId);
+        this._noteClientMaybeIdle(boundClient);
         this.workflowBindingRecords.delete(sessionId);
         this.workflowSnapshots.delete(sessionId);
         this.workflowParentConfigs.delete(sessionId);
@@ -3875,7 +4476,7 @@ export class SessionManager {
     async dropWarmSession(sessionId: string): Promise<void> {
         const existing = this.sessions.get(sessionId);
         if (existing) {
-            await this._cancelWorkspaceShells(sessionId, existing, "a hydrate");
+            await this._cancelSessionShells(sessionId, existing, "a hydrate");
             try { await existing.destroy(); } catch {}
         }
         this._forgetWarmSession(sessionId);
@@ -3888,15 +4489,19 @@ export class SessionManager {
      * tree, then force-stop the client, the fallback shutdown() uses when
      * stop() hangs. The turn settles as a lost connection. Its retry, and the
      * next turn of any other session that ran on this client, resume on a
-     * fresh CLI (see the check at the top of _getOrCreateUnlocked).
+     * fresh CLI (see the check at the top of _getOrCreateUnlocked). The
+     * runtime monitor takes the exit as a stop of the manager's own, not a
+     * lost runtime; a turn still running on the client settles through its
+     * runtime watch.
      */
     private async _stopUnansweredClient(sessionId: string, client: CopilotClient, timeoutMs: number): Promise<void> {
         this._forgetWarmSession(sessionId);
         if (this.stoppedClients.has(client)) return;
         this.stoppedClients.add(client);
-        for (const [key, pooled] of this.clients) {
-            if (pooled === client) this.clients.delete(key);
-        }
+        this._evictClient(client);
+        // Out of the pool, it is never stopped for idleness: it is force-stopped here.
+        this._clearClientIdle(client);
+        this.runtimeMonitor.markStopping(client);
         emitSessionManagerTrace(
             sessionId,
             `Copilot CLI did not answer an abort within ${timeoutMs} ms; force-stopping its client`,
@@ -3916,22 +4521,69 @@ export class SessionManager {
     }
 
     /**
-     * Session workspaces: stop the background shells of a warm workspace
-     * session before its handle is dropped. A resumed handle does not see
-     * them (CLI 1.0.83: tasks.list() is empty after disconnect and resume),
-     * so no later release could find them, and they would keep writing into
-     * the checkout (review R2). One deadline covers the cancel: a CLI frozen
-     * by a hung mount must not hold the caller (review R9). Never throws.
+     * Stop a warm session's background shells and agent tasks before its
+     * handle is dropped (dehydrate, eviction, destroy, invalidation, reset,
+     * rebind, hydrate, client change; a shutdown lists and kills them around
+     * the stop instead, _listSessionShells). disconnect() and the
+     * client's stop() leave them running: a tool shell runs in its own
+     * session (setsid) and outlives the runtime. A resumed handle does not
+     * see them either (CLI 1.0.83: tasks.list() is empty after disconnect and
+     * resume), so no later teardown could find them (review R2; #331). One
+     * deadline covers the cancel: a CLI frozen by a hung mount must not hold
+     * the caller (review R9), and a cancel still running after it signals
+     * nothing more. Never throws.
      */
-    private async _cancelWorkspaceShells(sessionId: string, managed: ManagedSession | undefined, reason: string): Promise<number> {
-        if (!managed?.getWorkspaceState().workspace) return 0;
+    private async _cancelSessionShells(
+        sessionId: string,
+        managed: ManagedSession | undefined,
+        reason: string,
+        deadlineMs = WORKSPACE_RELEASE_DEADLINE_MS,
+    ): Promise<number> {
+        if (!managed || typeof managed.cancelBackgroundTasks !== "function") return 0;
         try {
-            const cancelled = await withWorkspaceDeadline(managed.cancelBackgroundTasks(), "task cancel");
+            const cancelled = await cancelBackgroundTasksWithin(managed, "task cancel", deadlineMs);
             if (cancelled > 0) emitSessionManagerTrace(sessionId, `cancelled ${cancelled} background task(s) before ${reason}`);
             return cancelled;
         } catch (error: unknown) {
             emitSessionManagerTrace(sessionId, `background tasks not cancelled before ${reason}: ${normalizeError(error).message}`, { level: "warn" });
             return 0;
+        }
+    }
+
+    /**
+     * _cancelSessionShells, then the handle's disconnect, under one deadline (review 377 SF-6): a CLI that is live but
+     * hung costs the caller that deadline once, not once for the cancel and again for the disconnect. Past it, the
+     * disconnect settles in the background and the caller drops the handle anyway. Never throws.
+     */
+    private async _cancelAndDisconnect(
+        sessionId: string,
+        managed: ManagedSession,
+        reason: string,
+        deadlineMs = WORKSPACE_RELEASE_DEADLINE_MS,
+    ): Promise<void> {
+        const deadline = Date.now() + deadlineMs;
+        await this._cancelSessionShells(sessionId, managed, reason, deadlineMs);
+        const disconnecting = Promise.resolve().then(() => managed.destroy());
+        try {
+            await withWorkspaceDeadline(disconnecting, "disconnect", Math.max(0, deadline - Date.now()));
+        } catch (error: unknown) {
+            disconnecting.catch(() => {});
+            emitSessionManagerTrace(sessionId, `disconnect before ${reason} not confirmed: ${normalizeError(error).message}`, { level: "warn" });
+        }
+    }
+
+    /**
+     * A worker shutdown's half of _cancelSessionShells: list a warm session's running shells without stopping them, so
+     * that CopilotClient.stop stays the first thing to end a running model turn (shutdown). The caller kills them once
+     * the runtime has stopped (killListedShells). Never throws: an error or the deadline gives an empty list.
+     */
+    private async _listSessionShells(sessionId: string, managed: ManagedSession, reason: string, deadlineMs: number): Promise<ListedShell[]> {
+        if (typeof managed.listBackgroundShells !== "function") return [];
+        try {
+            return await withWorkspaceDeadline(managed.listBackgroundShells(), "task list", deadlineMs);
+        } catch (error: unknown) {
+            emitSessionManagerTrace(sessionId, `background shells not listed before ${reason}: ${normalizeError(error).message}`, { level: "warn" });
+            return [];
         }
     }
 
@@ -3950,7 +4602,7 @@ export class SessionManager {
      *   4. If the post-disconnect snapshot is missing (which would indicate
      *      a future SDK regression), fall back to the pre-destroy checkpoint.
      */
-    async dehydrate(sessionId: string, reason: string, options?: { trace?: SessionTraceWriter; lockHeld?: boolean; onCheckpointFallback?: () => void }): Promise<void> {
+    async dehydrate(sessionId: string, reason: string, options?: { trace?: SessionTraceWriter; lockHeld?: boolean; onCheckpointFallback?: () => void }): Promise<{ unpublished: string } | void> {
         if (!options?.lockHeld) {
             return this._withSessionLock(
                 sessionId,
@@ -3962,7 +4614,18 @@ export class SessionManager {
         return this._dehydrateUnlocked(sessionId, reason, options);
     }
 
-    private async _dehydrateUnlocked(sessionId: string, reason: string, options?: { trace?: SessionTraceWriter; onCheckpointFallback?: () => void }): Promise<void> {
+    /**
+     * Review M1 (#376): why the legacy paths (dehydrate, the safety checkpoint, the eviction sweep) must not write
+     * this session's local files to the store, or null when they may. A dirty turn sentinel means the files hold a
+     * turn that never committed: its runtime died, or it was cut. Publishing them would put a torn conversation over
+     * the last commit (or create one where nothing was committed). A versioned commit is never refused here: it
+     * clears the sentinel itself. Called under the session lock, before any archive is built.
+     */
+    private _legacyPublishBlocker(sessionId: string): "dirty_turn" | null {
+        return readTurnSentinel(path.join(this.sessionStateDir, sessionId)) ? "dirty_turn" : null;
+    }
+
+    private async _dehydrateUnlocked(sessionId: string, reason: string, options?: { trace?: SessionTraceWriter; onCheckpointFallback?: () => void }): Promise<{ unpublished: string } | void> {
         const DESTROY_MAX_RETRIES = 3;
         const trace = options?.trace;
         let lastDestroyError: Error | undefined;
@@ -3975,6 +4638,28 @@ export class SessionManager {
         const sessionDirExistedPreDestroy = fs.existsSync(sessionDir);
 
         emitSessionManagerTrace(sessionId, `dehydrate start reason=${reason}`, { trace });
+
+        // Review M1 (#376): files holding an uncommitted turn are not published, neither by the safety checkpoint nor
+        // by the archive below. The last committed snapshot (or none) stays authoritative. The warm handle is dropped
+        // with a bounded wait (its runtime may be gone) and the local dir is kept: the next turn's lifecycle preamble
+        // discards the uncommitted turn, and the eviction sweep deletes the dir if no turn comes. This is not an error:
+        // the caller gets `{ unpublished }` and reports it as an unpublished snapshot, as after the lost turn itself.
+        const publishBlocker = this.sessionStore ? this._legacyPublishBlocker(sessionId) : null;
+        if (publishBlocker) {
+            await this.invalidateWarmSession(sessionId, { lockHeld: true, destroyDeadlineMs: UNPUBLISHED_DESTROY_DEADLINE_MS })
+                .catch(() => {});
+            emitSessionManagerTrace(
+                sessionId,
+                `dehydrate did not publish (${publishBlocker}): the local files hold an uncommitted turn; the store keeps its last commit`,
+                { trace, level: "warn" },
+            );
+            console.warn(
+                `[SessionManager] dehydrate of ${sessionId} (reason=${reason}) did not publish its local files: ` +
+                `they hold an uncommitted turn (${publishBlocker}); the store keeps its last commit.`,
+            );
+            this._forgetTurnState(sessionId);
+            return { unpublished: publishBlocker };
+        }
 
         if (this.sessionStore && sessionDirExistedPreDestroy) {
             try {
@@ -3995,7 +4680,9 @@ export class SessionManager {
             }
         }
 
-        // Phase 1: Destroy the in-memory session (with retries)
+        // Phase 1: Destroy the in-memory session (with retries). Its background
+        // shells outlive disconnect() and the runtime, so stop them first (#331).
+        await this._cancelSessionShells(sessionId, this.sessions.get(sessionId), "a dehydrate");
         for (let attempt = 1; attempt <= DESTROY_MAX_RETRIES; attempt++) {
             const session = this.sessions.get(sessionId);
             if (!session) break; // No in-memory session — nothing to destroy
@@ -4018,8 +4705,11 @@ export class SessionManager {
                 if (attempt < DESTROY_MAX_RETRIES) {
                     // Re-create the session from local files so we can try destroy again.
                     if (fs.existsSync(sessionDir)) {
+                        let releaseClient: (() => void) | undefined;
                         try {
-                            const client = await this._ensureClientForSession(sessionId);
+                            const leased = await this._leasedClientForSession(sessionId);
+                            releaseClient = leased.release;
+                            const client = leased.client;
                             const config = this.sessionConfigs.get(sessionId) ?? {};
                             let limitsRow: SystemSessionRow | null | undefined = null;
                             let limitsRowUnreadable = false;
@@ -4036,6 +4726,7 @@ export class SessionManager {
                                 ...systemSessionLimits,
                             });
                             const managed = new ManagedSession(sessionId, copilotSession, config);
+                            this._bindRuntimeWatch(managed, client);
         // The `load_skill` catalog (progressive discovery) — held on the
         // managed session, NEVER in the CLI's session config. Shared skills
         // plus this session owner's own private ones.
@@ -4049,12 +4740,14 @@ export class SessionManager {
                                     agentId: config.agentIdentity ?? null,
                                 }));
                             }
-                            this.sessions.set(sessionId, managed);
+                            this._setWarmSession(sessionId, managed, client);
                             // Brief pause before retry
                             await sleep(500 * attempt);
                         } catch {
                             // Can't resume — session files may be corrupt. Fall through.
                             break;
+                        } finally {
+                            releaseClient?.();
                         }
                     } else {
                         break; // No local files — can't retry
@@ -4270,14 +4963,19 @@ export class SessionManager {
             // hung mount never answers, and the caller holds the session lock
             // (review R9). The handle is dropped either way.
             try {
+                const deadlineMs = opts.deadlineMs ?? WORKSPACE_RELEASE_DEADLINE_MS;
+                const deadline = Date.now() + deadlineMs;
                 await withWorkspaceDeadline((async () => {
                     try {
-                        cancelled = await managed.cancelBackgroundTasks();
+                        cancelled = await managed.cancelBackgroundTasks({ deadline });
                     } catch (error: unknown) {
-                        detail = `task cancel: ${normalizeError(error).message}`;
+                        // The cancel gives up at the deadline itself (review 377 SF-6).
+                        detail = Date.now() >= deadline
+                            ? `task cancel did not finish within ${deadlineMs} ms`
+                            : `task cancel: ${normalizeError(error).message}`;
                     }
                     try { await managed.destroy(); } catch { /* the handle is dropped either way */ }
-                })(), "task cancel and disconnect", opts.deadlineMs);
+                })(), "task cancel and disconnect", deadlineMs);
             } catch (error: unknown) {
                 detail = [detail, normalizeError(error).message].filter(Boolean).join("; ");
             }
@@ -4464,7 +5162,7 @@ export class SessionManager {
             ...this.workspaceHeld.keys(),
         ]);
         const results = await Promise.all([...ids]
-            .filter((sessionId) => !this.sessionLocks.has(sessionId))
+            .filter((sessionId) => !this.sessionLocks.has(sessionId) && !this.isTurnCut(sessionId))
             .map((sessionId) => this.releaseWorkspace(sessionId, opts).catch(() => null)));
         return results.filter((result) => result?.released).length;
     }
@@ -4474,7 +5172,10 @@ export class SessionManager {
             return this._withSessionLock(sessionId, "destroySession", () => this.destroySession(sessionId, { lockHeld: true }));
         }
         try {
-            await this.sessions.get(sessionId)?.destroy();
+            const existing = this.sessions.get(sessionId);
+            // Tool shells outlive disconnect() and the runtime (#331).
+            await this._cancelSessionShells(sessionId, existing, "a destroy");
+            await existing?.destroy();
         } finally {
             this._forgetWarmSession(sessionId);
             this.sessionApplicationTools.delete(sessionId);
@@ -4504,19 +5205,32 @@ export class SessionManager {
      * Drop the warm in-memory session handle without deleting any persisted
      * local/session-store state. Used when the underlying Copilot session
      * becomes invalid and we want the next getOrCreate() to resume/hydrate it.
+     *
+     * `destroyDeadlineMs` bounds the shell cancel and the wait for the
+     * handle's disconnect together: past it the handle is forgotten anyway
+     * and its disconnect settles in the background (issue 329: its runtime
+     * connection is gone).
      */
-    async invalidateWarmSession(sessionId: string, options?: { lockHeld?: boolean }): Promise<void> {
+    async invalidateWarmSession(sessionId: string, options?: { lockHeld?: boolean; destroyDeadlineMs?: number;
+        /** Only that handle, and only while its newest run is `run` (no later turn ran on it). */
+        onlyRun?: { session: ManagedSession; run: number } }): Promise<void> {
         if (!options?.lockHeld) {
-            return this._withSessionLock(sessionId, "invalidateWarmSession", () => this.invalidateWarmSession(sessionId, { lockHeld: true }));
+            return this._withSessionLock(sessionId, "invalidateWarmSession", () => this.invalidateWarmSession(sessionId, { ...options, lockHeld: true }));
         }
         const session = this.sessions.get(sessionId);
         if (!session) return;
+        if (options?.onlyRun && (session !== options.onlyRun.session || session.getRunGeneration() !== options.onlyRun.run)) return;
         // Review RT-F1-L1: an invalidated handle is forgotten whatever fails on the way, so it is never reused.
         try {
-            await this._cancelWorkspaceShells(sessionId, session, "an invalidation");
-            try {
-                await session.destroy();
-            } catch {}
+            // A runtime that is gone answers the cancel at once ("Session is disconnected"); the deadline bounds the rest.
+            // One deadline covers the cancel and the disconnect together (review 377 C-4).
+            const deadlineMs = options?.destroyDeadlineMs;
+            if (deadlineMs && deadlineMs > 0) {
+                await this._cancelAndDisconnect(sessionId, session, "an invalidation", deadlineMs);
+            } else {
+                await this._cancelSessionShells(sessionId, session, "an invalidation");
+                await session.destroy().catch(() => {});
+            }
         } finally {
             this._forgetWarmSession(sessionId);
         }
@@ -4538,11 +5252,18 @@ export class SessionManager {
      * Checkpoint session state without destroying the session or
      * releasing affinity. Used for crash resilience — session stays warm.
      */
-    async checkpoint(sessionId: string, options?: { lockHeld?: boolean }): Promise<void> {
+    async checkpoint(sessionId: string, options?: { lockHeld?: boolean }): Promise<{ unpublished: string } | void> {
         if (!options?.lockHeld) {
             return this._withSessionLock(sessionId, "checkpoint", () => this.checkpoint(sessionId, { lockHeld: true }));
         }
         if (this.sessionStore) {
+            // Review M1 (#376): a checkpoint of files that hold an uncommitted turn is not written; the store keeps
+            // its last commit.
+            const publishBlocker = this._legacyPublishBlocker(sessionId);
+            if (publishBlocker) {
+                emitSessionManagerTrace(sessionId, `checkpoint did not publish (${publishBlocker}): the local files hold an uncommitted turn`, { level: "warn" });
+                return { unpublished: publishBlocker };
+            }
             await this.sessionStore.checkpoint(sessionId);
         }
     }
@@ -4568,8 +5289,56 @@ export class SessionManager {
         }
     }
 
+    /**
+     * How many times this manager's final shutdown has begun. runTurn reads it when its attempt starts and again when
+     * the model run returns: a different count means the run returned during a shutdown, so its result is not saved.
+     */
+    shutdownCount(): number {
+        return this.shutdownsBegun;
+    }
+
+    /** A start of the worker: a new runtime generation, which is not draining and has no cut turn. */
+    startGeneration(): void {
+        this.generation += 1;
+        // Older generations' markers no longer apply; an old attempt cannot add one (markTurnCut).
+        this.cutTurns.clear();
+    }
+
+    /** The current runtime generation; a runTurn attempt reads it when it starts. */
+    currentGeneration(): number {
+        return this.generation;
+    }
+
+    /** The worker's drain (stop or graceful shutdown) has begun: the runtime may now cancel the running turns of this generation. */
+    beginDrain(): void {
+        this.drainingGeneration = this.generation;
+    }
+
+    /**
+     * Whether the drain of `generation` has begun, whenever the attempt started: a cancellation of its turns is then a cut.
+     * A retired generation stays draining, so a later start or drain never makes an old attempt look uncancelled.
+     */
+    isDraining(generation: number): boolean {
+        return generation <= this.drainingGeneration || generation < this.generation;
+    }
+
+    /**
+     * A turn of this session was cut by a shutdown or drain: its workspace stays held and the session is not evicted here, so
+     * the next worker sees this one as a dead holder. A late attempt of an older generation changes nothing in this one.
+     */
+    markTurnCut(sessionId: string, generation: number): void {
+        if (generation === this.generation) this.cutTurns.set(sessionId, generation);
+    }
+
+    private isTurnCut(sessionId: string): boolean {
+        return this.cutTurns.get(sessionId) === this.generation;
+    }
+
     /** Final worker cleanup, after the durable runtime has drained. */
     async shutdown(): Promise<void> {
+        // First, before anything below can end a running model turn: CopilotClient.stop aborts each session before it
+        // detaches (SDK 1.0.34), and the aborted run then returns as if the turn had finished. runTurn saves no such run.
+        this.shutdownsBegun += 1;
         // An opening, waiting or setting up, takes nothing after this (M-08, E1-R4). The open executors are closed as this
         // generation's, so their teardowns still release their folders; then a new generation begins (E1b-R1), and any
         // work of this one that ends later touches only its own handles.
@@ -4594,6 +5363,16 @@ export class SessionManager {
         const clients = [...new Set(this.clients.values())];
         this.clients.clear();
         this.clientStarts = new WeakMap();
+        // Idle stop (#331): no timer outlives this pool; a stop pass already
+        // running is awaited below with the rest.
+        for (const timer of this.clientIdleTimers.values()) clearTimeout(timer);
+        this.clientIdleTimers.clear();
+        this.idleDueClients.clear();
+        const warmClients = new Map(this.warmSessionClients);
+        this.warmSessionClients.clear();
+        this.clientLeases.clear();
+        const retiring = this.clientRetirement;
+        const warmSessions = [...this.sessions];
         for (const session of this.sessions.values()) session.closeWorkflowTools();
         this.sessions.clear();
         this.workflowParentAgentTools.clear();
@@ -4608,27 +5387,39 @@ export class SessionManager {
         this.sessionClientKeys.clear();
         this.personalCredentials.clear();
         this.sessionPersonalCredentialKeys.clear();
-        // Each process gets the same deadline concurrently; one stuck client
-        // cannot block another or multiply the worker's termination budget.
-        // This is final cleanup only, not the individual-session eviction path.
-        await Promise.all(clients.map(async (client) => {
-            let timer: ReturnType<typeof setTimeout> | undefined;
-            try {
-                const errors = await Promise.race([
-                    client.stop(),
-                    new Promise<never>((_, reject) => {
-                        timer = setTimeout(() => reject(new Error("Copilot shutdown timed out")), COPILOT_CLIENT_SHUTDOWN_TIMEOUT_MS);
-                    }),
-                ]);
-                if (errors?.length) throw errors[0];
-            } catch {
-                console.warn("[SessionManager] Copilot did not shut down cleanly; forcing its local process to stop.");
-                try { await client.forceStop(); }
-                catch { console.warn("[SessionManager] Copilot force-stop failed."); }
-            } finally {
-                if (timer) clearTimeout(timer);
-            }
-        }));
+        // Tool shells run in their own session and outlive client.stop() (#331). A cancel here would end a running
+        // turn's tool call before the stop does, and its model run would go on to another step (M3b). So shutdown
+        // only lists each warm session's shells here, with one short deadline, and kills them after the stop.
+        // Each client runs its own list, stop and kill, so one stuck or slow stop never delays the kills of another
+        // client's shells (review 377 SF-7); every stop has the same deadline. A session not bound to a client of
+        // this pool is listed before any stop and killed after all of them, as before. This is final cleanup only,
+        // not the individual-session eviction path.
+        const sessionsOf = new Map<CopilotClient | undefined, Array<[string, ManagedSession]>>();
+        for (const [sessionId, managed] of warmSessions) {
+            const bound = warmClients.get(sessionId);
+            const owner = bound && clients.includes(bound) ? bound : undefined;
+            sessionsOf.set(owner, [...(sessionsOf.get(owner) ?? []), [sessionId, managed]]);
+        }
+        const listShells = (own: Array<[string, ManagedSession]>) => Promise.all(own.map(([sessionId, managed]) =>
+            this._listSessionShells(sessionId, managed, "a worker shutdown", SHUTDOWN_TASK_CANCEL_DEADLINE_MS)));
+        const killShells = (own: Array<[string, ManagedSession]>, shells: ListedShell[][]) => own.forEach(([sessionId, managed], index) => {
+            const ended = killListedShells(shells[index], { host: managed.processHost });
+            if (ended > 0) emitSessionManagerTrace(sessionId, `ended ${ended} background shell(s) after a worker shutdown`);
+        });
+        const unbound = sessionsOf.get(undefined) ?? [];
+        const unboundShells = listShells(unbound);
+        const stops = clients.map(async (client) => {
+            const own = sessionsOf.get(client) ?? [];
+            const [shells] = await Promise.all([listShells(own), unboundShells]);
+            await this._stopClient(client);
+            killShells(own, shells);
+        });
+        const unboundKill = (async () => {
+            const shells = await unboundShells;
+            await Promise.all(stops);
+            killShells(unbound, shells);
+        })();
+        await Promise.all([...stops, unboundKill, retiring]);
     }
 
     /**
@@ -4646,7 +5437,7 @@ export class SessionManager {
 
     async captureWorkflowToolBinding(parentSessionId: string, forSpawn = false,
         captured?: SpawnToolAuthority): Promise<WorkflowToolBinding> {
-        const managed = this.sessions.get(parentSessionId);
+        const managed = this.usableWarmSession(parentSessionId);
         const config = this.workflowParentConfigs.get(parentSessionId);
         const fullConfig = this.sessionConfigs.get(parentSessionId);
         if (!managed || !config || !this.sessionCatalog) throw workflowParentContextUnavailable();
@@ -4740,7 +5531,7 @@ export class SessionManager {
                 const authority = await this.readSpawnToolAuthority(parentSessionId);
                 const { parent, owner } = authority;
                 if (parent && !parent.isSystem && owner
-                    && (!this.sessions.has(parentSessionId) || !this.workflowParentConfigs.has(parentSessionId)
+                    && (!this.usableWarmSession(parentSessionId) || !this.workflowParentConfigs.has(parentSessionId)
                         || !this.sessionConfigs.has(parentSessionId))) {
                     await prepareParent();
                 }
@@ -4922,8 +5713,9 @@ export class SessionManager {
             const tool = this.sessionApplicationTools.get(ancestor)?.find(candidate => candidate.name === grant.name);
             if (!tool) throw new WorkflowToolAuthorityError(
                 `In-memory tool '${grant.name}' from session '${ancestor}' is unavailable on this worker.`);
-            if (workflowToolGrant({ name: tool.name, input_schema: toolDeclarationForFingerprint(tool).parameters
-                ?? { type: "object", properties: {} } }).schemaHash !== grant.schemaHash) {
+            const currentGrant = workflowToolGrant({ name: tool.name,
+                input_schema: toolDeclarationForFingerprint(tool).parameters ?? { type: "object", properties: {} } });
+            if (!workflowToolGrantHashMatches(grant, currentGrant.schemaHash)) {
                 throw new WorkflowToolAuthorityError(`In-memory tool '${grant.name}' contract changed since spawn admission.`);
             }
             if (!tool.handler) throw new WorkflowToolAuthorityError(`In-memory tool '${grant.name}' handler is unavailable.`);
@@ -5052,18 +5844,20 @@ export class SessionManager {
         // Preserve the static namesake check even when a published source owns this grant.
         const namesake = sources.filter(candidate => candidate.source === "static")
             .map(candidate => candidate.tools.get(name)).find(Boolean);
-        if (namesake && workflowToolGrant({ name, input_schema: toolDeclarationForFingerprint(namesake).parameters
-            ?? { type: "object", properties: {} } }).schemaHash !== grant.schemaHash) {
+        const namesakeHash = namesake ? workflowToolGrant({ name,
+            input_schema: toolDeclarationForFingerprint(namesake).parameters ?? { type: "object", properties: {} } }).schemaHash : null;
+        if (namesakeHash && !workflowToolGrantHashMatches(grant, namesakeHash)) {
             throw new WorkflowToolAuthorityError(`Tool '${name}' is unavailable or its contract changed since workflow admission.`);
         }
         const source = provider ? sources.find(candidate => candidate.id === provider)
             : sources.find(candidate => candidate.source === "static" && candidate.tools.has(name));
         const current = source?.tools.get(name);
+        const currentHash = current ? workflowToolGrant({ name,
+            input_schema: toolDeclarationForFingerprint(current).parameters ?? { type: "object", properties: {} } }).schemaHash : null;
         if ((source && !grant.mcpServerName && !visibleCapabilitySource(source, binding.owner))
             || (provider && !source && !grant.mcpServerName)
             || (!grant.mcpServerName && ((provider && !current)
-                || (current && workflowToolGrant({ name, input_schema: toolDeclarationForFingerprint(current).parameters
-                    ?? { type: "object", properties: {} } }).schemaHash !== grant.schemaHash)))) {
+                || (currentHash && !workflowToolGrantHashMatches(grant, currentHash))))) {
             throw new WorkflowToolAuthorityError(`Tool '${name}' is unavailable or its contract changed since workflow admission.`);
         }
     }
@@ -5269,7 +6063,7 @@ export class SessionManager {
                 // E1c-R2: a task assigned to an owner that was already disposed is cancelled at once.
                 if (released && mine.size > 0) {
                     try {
-                        await withWorkspaceDeadline(ready.managed.cancelBackgroundTasks({ select: task => mine.has(task.id) }), "workflow task cancel");
+                        await cancelBackgroundTasksWithin(ready.managed, "workflow task cancel", undefined, { select: task => mine.has(task.id) });
                     } catch (error) {
                         this.raiseWorkflowBarrier(sessionId, owned.lease, normalizeError(error));
                     }
@@ -5295,7 +6089,7 @@ export class SessionManager {
                 // While others hold the share, stop only the background tasks this owner's calls started (VR-3).
                 if (owned.owners > 1 && windows.length > 0) {
                     try {
-                        await withWorkspaceDeadline(ready.managed.cancelBackgroundTasks({ select: startedByMe }), "workflow task cancel");
+                        await cancelBackgroundTasksWithin(ready.managed, "workflow task cancel", undefined, { select: startedByMe });
                     } catch (error) {
                         const failure = normalizeError(error);
                         this.raiseWorkflowBarrier(sessionId, owned.lease, failure);
@@ -5489,7 +6283,7 @@ export class SessionManager {
             const own = managed !== undefined && (this.holdsWorkflowTools(sessionId, lease) || this.sessions.get(sessionId) !== managed) ? managed : undefined;
             const errors: unknown[] = [];
             if (own) {
-                try { await withWorkspaceDeadline(own.cancelBackgroundTasks(), "workflow task cancel"); }
+                try { await cancelBackgroundTasksWithin(own, "workflow task cancel"); }
                 catch (error) { errors.push(error); }
                 try { await withWorkspaceDeadline(own.destroy(), "workflow disconnect"); }
                 catch (error) { errors.push(error); }
@@ -6242,7 +7036,7 @@ export class SessionManager {
         const workflowContext = config.workflowContext ?? "on";
         const workflowText = workflowContext === "on"
             ? workflowSessionGuidance(testMode, { scripts: this.workflowScriptsEnabled, clockWaits: requestTurn, requests: requestTurn,
-                insideWorkflow: config.workflowInsideWorkflow === true, decision: this._workflowDecisionCapability })
+                insideWorkflow: config.workflowInsideWorkflow === true })
             : workflowContext === "off" ? WORKFLOW_CONTEXT_STUB : null;
         const frameworkBase = [base, workflowText].filter(Boolean).join("\n\n");
         const boundAgentName = config.boundAgentName;

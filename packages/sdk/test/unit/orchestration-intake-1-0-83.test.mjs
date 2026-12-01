@@ -168,6 +168,22 @@ function linesOnly(a, b) {
 }
 
 /**
+ * The credential hint's console line (AUTH_FAILURE_USER_HINT). Upstream's removal of its terminal client (#425) dropped that
+ * client's key from the line in the live tree only; the frozen copies keep theirs. It is the one line where the live
+ * utils.ts differs from them.
+ */
+const LIVE_AUTH_HINT_LINE = `    "Open the Admin Console (portal toolbar 'Admin' button) " +`;
+const authHintLines = text => text.split("\n").filter(line => line.includes("Open the Admin Console ("));
+
+/** The live utils.ts with its credential hint line replaced by the frozen copy's, after checking that line is the only one. */
+function withFrozenAuthHint(live, frozen) {
+    assert.deepEqual(authHintLines(live), [LIVE_AUTH_HINT_LINE]);
+    const [frozenLine] = authHintLines(frozen);
+    assert.ok(frozenLine && frozenLine !== LIVE_AUTH_HINT_LINE && authHintLines(frozen).length === 1);
+    return live.replace(LIVE_AUTH_HINT_LINE, frozenLine);
+}
+
+/**
  * The lines of the frozen 1.0.82 queue.ts that 1.0.83 changes: one, so that a due intake write is raced, never blocked on;
  * the pre-dispatch sweep of a popped prompt, which decide now runs before it takes the prompt (formal finding so4b F2);
  * and drain's same-pass give-back, which now leaves to a later prompt what that one carries (so4b same-pass order).
@@ -515,7 +531,8 @@ test("1.0.1000 keeps 1.0.83's intake whole: 1.0.86's files plus the contract mod
     assert.deepEqual(tsFilesLive("orchestration"), [...tsFilesLive(V86), "proxy-contract.ts"].sort());
     assert.equal(readLive("orchestration/proxy-contract.ts"), 'export const LIVE_SESSION_PROXY_CONTRACT = "tool-composition-v1";\n');
     for (const name of ["intake-machine.ts", "intake-state.ts", "intake-wiring.ts", "workflow-turn-failure.ts", "queue.ts", "utils.ts"]) {
-        assert.equal(readLive(`orchestration/${name}`), readLive(`${V83}/${name}`), name);
+        const live = name === "utils.ts" ? withFrozenAuthHint(readLive(`orchestration/${name}`), readLive(`${V83}/${name}`)) : readLive(`orchestration/${name}`);
+        assert.equal(live, readLive(`${V83}/${name}`), name);
         assert.equal(readLive(`${V86}/${name}`), readLive(`${V83}/${name}`), name);
     }
     for (const name of tsFilesLive(V86)) {
@@ -526,7 +543,8 @@ test("1.0.1000 keeps 1.0.83's intake whole: 1.0.86's files plus the contract mod
             assert.ok(dropped.every(line => /^ \* |^export function\* durableSessionOrchestration_1_0_86\($/.test(line)), dropped.join("\n"));
             continue;
         }
-        assert.deepEqual(dropped, DROPPED_FROM_86[name] ?? [], name);
+        const expected = name === "utils.ts" ? authHintLines(readLive(`${V86}/${name}`)) : DROPPED_FROM_86[name] ?? [];
+        assert.deepEqual(dropped, expected, name);
     }
     // The intake's continue-as-new guard, its due-write race and the failed-turn report stay in the live loop.
     const runtime = readLive("orchestration/runtime.ts");

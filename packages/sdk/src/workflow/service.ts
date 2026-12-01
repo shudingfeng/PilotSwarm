@@ -9,12 +9,12 @@ import { CapabilityGrantError } from "../tool-grant.js";
 import type { WorkflowToolBinding } from "./tool-policy.js";
 import { requireWorkflowToolRequirements } from "./tool-requirements.js";
 import {
-    compileWorkflow, declaredSemver, WORKFLOW_API_VERSION, WORKFLOW_MAX_YAML_BYTES,
+    compileWorkflow, declaredSemver, WORKFLOW_API_VERSION, WORKFLOW_ENDED_CONTRACT, WORKFLOW_MAX_YAML_BYTES,
     type WorkflowCompileResult, type WorkflowIR, type WorkflowIRAgent,
 } from "./compiler.js";
 import type { WorkflowAgentDefinition } from "./agent-host.js";
 import { workflowAgentToolOffer, type WorkflowAgentToolOffer } from "./agent-tools.js";
-import { boundedCanonicalJson, canonicalJson, isJsonObject, isStorableText, jsonbSafeText, jsonSha256, WorkflowJsonError, type JsonValue } from "./json.js";
+import { boundedCanonicalJson, canonicalJson, isJsonObject, isStorableText, jsonbSafeText, jsonSha256, sha256Hex, WorkflowJsonError, type JsonValue } from "./json.js";
 import { TYPED_INPUT_REFUSALS, typedInputAuthority } from "./authority.js";
 import { redactThenClip, redactWorkflowSecrets } from "./redact.js";
 import { schemaSetFor, WorkflowSchemaError, type WorkflowSchemaSet } from "./schema.js";
@@ -54,8 +54,9 @@ import {
     parseSessionCommandReceipt,
     runNotBegun,
     typedInputRequestSha256,
-    WORKFLOW_INPUT_TTL_SECONDS,
+    WORKFLOW_INBOX_LIMITS, WORKFLOW_INPUT_TTL_SECONDS,
     WorkflowStoreError,
+    type RerunAdmissionSpec,
     type RunAdmission,
     type StoredOperation,
     type WorkflowActor,
@@ -73,6 +74,7 @@ import {
     type WorkflowTestInterception,
     requirePublishable,
 } from "./store.js";
+import type { WorkflowRerunMode } from "./rerun.js";
 
 export { WORKFLOW_INPUT_TTL_SECONDS } from "./store.js";
 
@@ -87,7 +89,7 @@ export { WORKFLOW_INPUT_TTL_SECONDS } from "./store.js";
 export interface WorkflowHost {
     readPackagePins?: (workflowSessionId: string) => Promise<import("./package-pins.js").WorkflowPackagePin[]>;
     catalog: Pick<SessionCatalog, "getSession" | "getSessionCreationConfig" | "createWorkflowSession">
-        & Partial<Pick<SessionCatalog, "getChildOutcome">>;
+        & Partial<Pick<SessionCatalog, "getChildOutcome" | "softDeleteSession" | "getSessionCapabilities">>;
     store: WorkflowStore;
     duroxideClient: {
         startOrchestrationVersioned(instanceId: string, name: string, input: unknown, version: string): Promise<void>;
@@ -324,6 +326,17 @@ function requireRunsController(run: Pick<WorkflowRunRow, "runId" | "controllerVe
         { runId: run.runId, controllerVersion: run.controllerVersion, hostControllerVersion: WORKFLOW_CONTROLLER_VERSION });
 }
 
+export interface RerunClaimPin {
+    sourceWorkflowId: string;
+    sourceRunId: string;
+    fromExecutionId: string;
+    mode: WorkflowRerunMode;
+    revision: number;
+    reusedCount: number;
+    grant?: "inherited";
+    supplied?: { outcome: string; outputSha256: string; noteSha256: string; note: string; decisionQuestionType?: "choice" | "noul" | "score" };
+}
+
 export interface CreateWorkflowRequest {
     workflowSessionId: string;
     parentSessionId: string | null;
@@ -342,7 +355,13 @@ export interface CreateWorkflowRequest {
         /** Internal: choices read from a previous run for Run again may name every node. */
         agentModelsFromRunAgain?: boolean;
         /** Hashed raw model-request semantics for a Decision Workflow's keyed replay (not a persisted column). */
-        modelRequest?: string } | null;
+        modelRequest?: string;
+        /** Phase 3 I7: pre-allocated runId matching mapped rerun execution IDs. */
+        runId?: string;
+        /** Phase 3 I7: atomic rerun copy + cut admission spec (null/undefined for ordinary Starts). */
+        rerun?: RerunAdmissionSpec | null } | null;
+    /** Phase 3 I7: claim-crash recovery pin written into creation_config.workflow.rerunPin. */
+    rerunPin?: RerunClaimPin | null;
     notifyParent?: boolean;
     /** Host-captured tool grant for scripts; never from YAML or a public payload. */
     binding?: WorkflowToolBinding | null;
@@ -366,6 +385,8 @@ export interface CreateWorkflowRequest {
      * transaction that admits the run (requireSessionStartLocked).
      */
     sessionPin?: { ownerSessionId: string; definitionId: string; revision: number } | null;
+    /** Internal spawn mode: passes the spawning nodeExecutionId to lock the exact parent run and verify the visit. */
+    spawn?: { nodeExecutionId: string } | null;
     /**
      * Stage 2.2: the Workflow is an agent's test bench for this revision of a session's definition (definition-test.ts): a service
      * session (service_kind workflow-test; its definition and revision in its creation config) that no list shows, never a Workflow of the definition.
@@ -375,7 +396,7 @@ export interface CreateWorkflowRequest {
 }
 
 /** Operation ids are stored as TEXT and compared exactly; refuse text PostgreSQL would reject or rewrite. */
-function requireOperationId(operationId: string): void {
+export function requireOperationId(operationId: string): void {
     if (typeof operationId !== "string" || !operationId.trim() || operationId.length > 256 || !isStorableText(operationId)) {
         throw new WorkflowStoreError("WORKFLOW_COMMAND_INVALID",
             "operation_id must be 1-256 characters of valid Unicode text without NUL characters.");
@@ -425,11 +446,12 @@ export function workflowRunPayloadTexts(inputs: JsonValue, vars: { [key: string]
 /** A live run's admission, at the controller version (stored with the run), with the agent nodes' models chosen at start, when any. */
 function liveAdmission(workflowSessionId: string, inputs: JsonValue, vars: { [key: string]: JsonValue } | null,
     agentModels: WorkflowAgentModels | null = null,
-    decisionProviderBindings: WorkflowDecisionProviderBindings | null = null): RunAdmission {
+    decisionProviderBindings: WorkflowDecisionProviderBindings | null = null,
+    runId: string = randomUUID()): RunAdmission {
     const agentModelsText = workflowAgentModelsText(agentModels);
     const decisionProviderBindingsText = workflowDecisionProviderBindingsText(decisionProviderBindings);
     return {
-        runId: randomUUID(), mode: "live", controllerInstanceId: workflowLiveControllerInstanceId(workflowSessionId),
+        runId, mode: "live", controllerInstanceId: workflowLiveControllerInstanceId(workflowSessionId),
         ...workflowRunPayloadTexts(inputs, vars), testAgentMode: null,
         controllerVersion: WORKFLOW_CONTROLLER_VERSION,
         ...(agentModelsText ? { agentModelsText } : {}),
@@ -656,7 +678,8 @@ async function notifyRecoveredRun(host: Pick<WorkflowHost, "store" | "duroxideCl
     const definition = await host.store.readDefinition(run.workflowSessionId);
     // With notifications off the notifier records that the parent was not told (batch 7, n-2).
     if (!definition?.parentSessionId) return;
-    if (workflowRunEndRequester(run) === definition.parentSessionId) return;
+    const parentLink = await host.store.readSessionLink(definition.parentSessionId);
+    if (parentLink?.sessionKind !== "workflow" && workflowRunEndRequester(run) === definition.parentSessionId) return;
     if (await host.store.runNoticeRecorded(run.workflowSessionId, run.runId)) return;
     // A controller still running reports its run's end itself.
     const controller = await host.duroxideClient.getStatus(run.controllerInstanceId);
@@ -726,7 +749,8 @@ async function notifyCancelledBeforeBegin(host: { store: WorkflowStore; duroxide
     const definition = await host.store.readDefinition(run.workflowSessionId);
     // With notifications off the notifier records that the parent was not told (batch 7, n-2).
     if (!definition?.parentSessionId) return;
-    if (details.requestedBy === definition.parentSessionId || callerSessionId === definition.parentSessionId) return;
+    const parentLink = await host.store.readSessionLink(definition.parentSessionId);
+    if (parentLink?.sessionKind !== "workflow" && (details.requestedBy === definition.parentSessionId || callerSessionId === definition.parentSessionId)) return;
     await host.duroxideClient.startOrchestrationVersioned(workflowNotifyInstanceId(run.runId), WORKFLOW_NOTIFY_NAME,
         { runId: run.runId }, WORKFLOW_NOTIFY_VERSION);
 }
@@ -858,9 +882,24 @@ export function workflowCreateRequestSha256(request: CreateWorkflowRequest, yaml
     const modelPart = !request.start
         ? {}
         : modelRequestDigestPart(request.start.agentModels, request.start.modelRequest);
+    const rerunPart = request.start?.rerun ? {
+        rerun: {
+            workflowId: request.start.rerun.sourceWorkflowSessionId,
+            runId: request.start.rerun.sourceRunId,
+            executionId: request.start.rerun.fromExecutionId,
+            mode: request.start.rerun.mode,
+            ...(request.start.rerun.supplied ? {
+                supplied: {
+                    outcome: request.start.rerun.supplied.outcome,
+                    outputSha256: sha256Hex(request.start.rerun.supplied.outputText),
+                    noteSha256: sha256Hex(request.start.rerun.supplied.note),
+                },
+            } : {}),
+        },
+    } : {};
     const content = {
         kind: "create", yamlSha256, publish,
-        start: request.start ? { inputs: startInputs, ...varsDigestPart(request.start.vars), ...modelPart } : null,
+        start: request.start ? { inputs: startInputs, ...varsDigestPart(request.start.vars), ...modelPart, ...rerunPart } : null,
         parentSessionId: request.parentSessionId, notifyParent: request.notifyParent !== false,
         ...(request.workspace !== undefined ? { workspace: request.workspace } : {}),
     };
@@ -946,8 +985,9 @@ export async function createWorkflow(host: WorkflowHost, request: CreateWorkflow
         if (prior) {
             if (structuralCompiled.ir) requireAgentModelsForRevision(requestedModels, structuralCompiled.ir, "this Workflow");
             const pin = request.sessionPin;
+            const expectedPinParent = request.spawn ? request.parentSessionId : pin?.ownerSessionId ?? null;
             if (pin ? pin.definitionId !== tombstone.sessionDefinitionId || pin.revision !== tombstone.sessionRevision
-                || pin.ownerSessionId !== tombstone.parentSessionId : tombstone.sessionDefinitionId !== null) {
+                || expectedPinParent !== tombstone.parentSessionId : tombstone.sessionDefinitionId !== null) {
                 throw new WorkflowStoreError("WORKFLOW_EXISTS",
                     `Workflow ${request.workflowSessionId} was created by a different request; use another key for another workflow.`);
             }
@@ -976,13 +1016,14 @@ export async function createWorkflow(host: WorkflowHost, request: CreateWorkflow
     // Built before anything is written: inputs or vars over their limits refuse the request without a claim.
     const admission = request.start
         ? liveAdmission(request.workflowSessionId, request.start.inputs, request.start.vars ?? null,
-            agentModels, decisionProviderBindings) : null;
+            agentModels, decisionProviderBindings, request.start.runId) : null;
     // A definition published at creation pins its named agents first: one that cannot be resolved refuses the request
     // before anything is written.
+    const definitionOwnerId = request.sessionPin?.ownerSessionId ?? request.parentSessionId ?? request.workflowSessionId;
     const agentPinsText = publish && compiled.valid && tombstone === null
-        ? await publicationAgentPins(host, compiled.ir, request.parentSessionId ?? request.workflowSessionId) : null;
+        ? await publicationAgentPins(host, compiled.ir, definitionOwnerId) : null;
     const delegationOffers = request.start
-        ? await workflowAgentOffers(host, compiled.ir, request.binding ?? null, request.parentSessionId ?? request.workflowSessionId) : {};
+        ? await workflowAgentOffers(host, compiled.ir, request.binding ?? null, definitionOwnerId) : {};
     if (request.start && request.binding?.agentStepTools === "selections") {
         requireWorkflowToolRequirements(compiled.ir, request.binding, compiled.name ?? "this Workflow", delegationOffers);
     }
@@ -1019,7 +1060,9 @@ export async function createWorkflow(host: WorkflowHost, request: CreateWorkflow
                 ...(compiled.name ? { name: compiled.name } : {}), ...(compiled.version ? { version: compiled.version } : {}),
                 yamlSha256: compiled.yamlSha256, ...(compiled.irSha256 ? { irSha256: compiled.irSha256 } : {}),
                 // S2RT-F5: a session Start's pin is part of its creation's identity: a replay continues only with this pin.
-                ...(request.sessionPin ? { sessionPin: { definitionId: request.sessionPin.definitionId, revision: request.sessionPin.revision } } : {}) },
+                ...(request.sessionPin ? { sessionPin: { ownerSessionId: request.sessionPin.ownerSessionId,
+                    definitionId: request.sessionPin.definitionId, revision: request.sessionPin.revision } } : {}),
+                ...(request.rerunPin ? { rerunPin: request.rerunPin } : {}) },
             ...(request.binding ? { workflowToolBinding: request.binding } : {}),
             ...(request.workspace ? { workflowWorkspace: request.workspace } : {}),
             ...(request.testBench ? { agentTest: { definitionId: request.testBench.definitionId, revision: request.testBench.revision,
@@ -1045,6 +1088,10 @@ export async function createWorkflow(host: WorkflowHost, request: CreateWorkflow
             host.catalog.getSessionCreationConfig?.(request.workflowSessionId) ?? null,
         ]);
         const marker = creation?.workflow;
+        if ((!row || row.deletedAt) && (request.start?.rerun || request.rerunPin)) {
+            throw new WorkflowStoreError("WORKFLOW_DELETED",
+                "The Workflow for this key was deleted before it started. Use a new key or operationId for another attempt.");
+        }
         if (!row || row.deletedAt || row.sessionKind !== "workflow" || (row.parentSessionId ?? null) !== request.parentSessionId
             || !isJsonObject(marker)) {
             throw new WorkflowStoreError("SESSION_EXISTS",
@@ -1076,25 +1123,45 @@ export async function createWorkflow(host: WorkflowHost, request: CreateWorkflow
                 + "expect) under this operation; nothing was tested. Start another test for another expectation.");
         }
     }
-    const stored = await host.store.createDefinition({
-        workflowSessionId: request.workflowSessionId,
-        parentSessionId: request.parentSessionId,
-        notifyParent: request.notifyParent !== false,
-        yaml: request.yaml,
-        compiled,
-        actor: request.actor,
-        operationId: request.operationId,
-        requestSha256,
-        publish,
-        start: admission,
-        title: `Workflow: ${compiled.name ?? "draft"}`,
-        ...(request.start ? { delegatedTools: Object.values(delegationOffers).map(offer => offer.delegated) } : {}),
-        ...(agentPinsText !== null ? { agentPinsText } : {}),
-        // Review SDK3-F3: a resumed claim (this request found its row) was not checked when it was made, or was made by an
-        // earlier build that records no version: its definition is checked when it is stored.
-        ...(versionGuard && !claim.created ? { versionGuard: { ...versionGuard, nothingSaved: "Nothing was saved: the claim stays without a definition." } } : {}),
-        ...(request.sessionPin ? { sessionPin: request.sessionPin } : {}),
-    });
+    let stored;
+    try {
+        stored = await host.store.createDefinition({
+            workflowSessionId: request.workflowSessionId,
+            parentSessionId: request.parentSessionId,
+            notifyParent: request.notifyParent !== false,
+            yaml: request.yaml,
+            compiled,
+            actor: request.actor,
+            operationId: request.operationId,
+            requestSha256,
+            publish,
+            start: admission,
+            title: `Workflow: ${compiled.name ?? "draft"}`,
+            ...(request.start ? { delegatedTools: Object.values(delegationOffers).map(offer => offer.delegated) } : {}),
+            ...(agentPinsText !== null ? { agentPinsText } : {}),
+            // Review SDK3-F3: a resumed claim (this request found its row) was not checked when it was made, or was made by an
+            // earlier build that records no version: its definition is checked when it is stored.
+            ...(versionGuard && !claim.created ? { versionGuard: { ...versionGuard, nothingSaved: "Nothing was saved: the claim stays without a definition." } } : {}),
+            ...(request.sessionPin ? { sessionPin: request.sessionPin } : {}),
+            ...(request.spawn ? { spawn: request.spawn } : {}),
+            ...(request.start?.rerun ? { rerun: request.start.rerun } : {}),
+        });
+    } catch (error) {
+        // RR-4 (S5): a refused admission rolled back; this request's claim shell is removed in a transaction of its own, and
+        // only while it is still bare (an admitted Workflow of a concurrent delivery, or another request's claim, is kept). A
+        // re-run Start removes it after any refusal, whether it made the claim or resumed one; other creations after the
+        // refusals that end their request. An error that is not a refusal (or a lost cleanup) leaves it to the retry or the Sweeper.
+        const rerunStart = Boolean(request.start?.rerun || request.rerunPin);
+        if (error instanceof WorkflowStoreError
+            && (rerunStart || (claim.created && (error.code === "RUN_ENDED" || error.code.startsWith("RERUN_"))))) {
+            try {
+                await host.store.softDeleteRefusedClaimShell({ workflowSessionId: request.workflowSessionId, operationId: request.operationId, requestSha256 });
+            } catch {
+                // The refusal is the answer; a shell this could not remove is collected by the Sweeper after its grace period.
+            }
+        }
+        throw error;
+    }
     await dispatchWorkflowRun(host, stored.receipt);
     return stored;
 }
@@ -1313,7 +1380,8 @@ export async function controlWorkflowRun(
     host: Pick<WorkflowHost, "store" | "duroxideClient">,
     workflowSessionId: string,
     command: WorkflowRunCommand,
-    context: { actor: WorkflowActor; operationId: string },
+    /** `aboveParent`: the agent caller is a session above the Workflow's parent (I2); its default cancel reason says so. */
+    context: { actor: WorkflowActor; operationId: string; aboveParent?: boolean },
 ): Promise<StoredOperation<WorkflowRunCommandReceipt>> {
     requireOperationId(context.operationId);
     const run = await commandRun(host, workflowSessionId, command.runId);
@@ -1346,9 +1414,11 @@ export async function controlWorkflowRun(
     }
     const requestSha256 = jsonSha256({ kind: command.operation, runId: run.runId, reason: command.reason });
     if (command.operation === "cancel") {
-        // Without a reason, the run's end names who cancelled it: its parent agent, a person (updateWorkflow, R26), or an
-        // operator's own client (a management client without a principal).
-        const reason = command.reason ?? (context.actor.kind === "agent" ? "Cancelled by its parent"
+        // Without a reason, the run's end names who cancelled it: its parent agent, a session above the parent (I2), a person
+        // (updateWorkflow, R26), or an operator's own client (a management client without a principal). Chosen after the
+        // request hash, so a retry of the same operation is a replay whoever cancelled.
+        const reason = command.reason ?? (context.actor.kind === "agent"
+            ? (context.aboveParent ? "Cancelled by a session above it" : "Cancelled by its parent")
             : context.actor.kind === "user" ? "Cancelled by a person" : "Cancelled by an operator");
         const requestedBy = context.actor.kind === "agent" ? context.actor.sessionId : null;
         const stored = await host.store.recordRunCancelRequest({ workflowSessionId, runId: run.runId, operationId: context.operationId, requestSha256,
@@ -1546,7 +1616,7 @@ async function applyLifecycleCommandToWorkflow(
  * holds, of them from one sender, and one sender's inputs to one workflow in
  * the rate window.
  */
-export const WORKFLOW_INBOX_LIMITS: WorkflowInboxLimits = { maxUnconsumed: 100, maxUnconsumedPerSender: 20, maxPerSenderPerWindow: 60, windowSeconds: 600 };
+export { WORKFLOW_INBOX_LIMITS } from "./store.js";
 
 /**
  * send_workflow_input: give a run of a workflow one typed input (R07,
@@ -1572,6 +1642,19 @@ export const WORKFLOW_INBOX_LIMITS: WorkflowInboxLimits = { maxUnconsumed: 100, 
  */
 export async function sendTypedWorkflowInput(host: TypedInputHost, request: TypedInputRequest): Promise<StoredOperation<WorkflowInputReceipt>> {
     return acceptTypedInput(host, request, null);
+}
+
+/**
+ * A person (or host-system) caller giving a Workflow run typed input over SDK, Web API, or MCP.
+ * Skips session-to-session typedInputAuthority (the caller was authorized by the host/portal as owner/admin),
+ * hides test runs when test mode is off, and refuses contracts accepted only by `from:`-bound receive steps.
+ */
+export async function sendTypedWorkflowInputForPerson(
+    host: TypedInputHost,
+    request: TypedInputRequest,
+    options: { hideTestRuns?: boolean } = {},
+): Promise<StoredOperation<WorkflowInputReceipt>> {
+    return acceptTypedInput(host, request, null, { trustedPersonSender: true, hideTestRuns: options.hideTestRuns === true });
 }
 
 /**
@@ -1604,27 +1687,55 @@ interface TypedInputRequest {
     operationId: string;
 }
 
-async function acceptTypedInput(host: TypedInputHost, request: TypedInputRequest, sendExchangeId: string | null)
-    : Promise<StoredOperation<WorkflowInputReceipt>> {
+async function acceptTypedInput(
+    host: TypedInputHost,
+    request: TypedInputRequest,
+    sendExchangeId: string | null,
+    options: { trustedPersonSender?: boolean; hideTestRuns?: boolean } = {},
+): Promise<StoredOperation<WorkflowInputReceipt>> {
     requireOperationId(request.operationId);
     const { workflowSessionId, senderSessionId } = request;
+    const trustedPersonSender = options.trustedPersonSender === true;
+    if (trustedPersonSender && !senderSessionId.startsWith("person:")) {
+        throw new WorkflowStoreError("WORKFLOW_STORE_CORRUPT", "trustedPersonSender requires a person: senderSessionId.");
+    }
     const definition = await host.store.readDefinition(workflowSessionId);
     if (!definition) throw new WorkflowStoreError("WORKFLOW_NOT_FOUND", `Session ${workflowSessionId} is not a durable Workflow.`);
     if (definition.state === "deleted") throw new WorkflowStoreError("WORKFLOW_DELETED", "This workflow was deleted.");
     // An earlier refusal on the catalog's rows; a fresh input is decided again
     // when it is accepted, under the session locks (store.acceptInput).
-    const authority = await typedInputAuthority(host.catalog, host.store, workflowSessionId, senderSessionId);
-    if (authority !== "allowed") throw new WorkflowStoreError("FORBIDDEN", TYPED_INPUT_REFUSALS[authority]);
-    const runs = await host.store.listRuns(workflowSessionId);
+    if (!trustedPersonSender) {
+        const authority = await typedInputAuthority(host.catalog, host.store, workflowSessionId, senderSessionId);
+        if (authority !== "allowed") throw new WorkflowStoreError("FORBIDDEN", TYPED_INPUT_REFUSALS[authority]);
+    }
+    const allRuns = await host.store.listRuns(workflowSessionId);
+    const runs = options.hideTestRuns === true ? allRuns.filter(item => item.mode !== "test") : allRuns;
     const run = request.runId ? runs.find(item => item.runId === request.runId) : runs.find(item => item.mode === "live");
     if (!run) throw new WorkflowStoreError("RUN_NOT_FOUND", request.runId ? `Run ${request.runId} is not a run of this workflow.` : "This workflow has no live run to give input to.");
     if (typeof request.contract !== "string") throw new WorkflowStoreError("WORKFLOW_COMMAND_INVALID", "contract must name a contract, such as BuildEvent@1.");
     // Reading the contracts runs nothing: a run of request or agent states takes input as any run.
     const ir = await host.store.readRevisionIr(workflowSessionId, run.revision, run.irSha256);
     const contract = ir.contracts[request.contract];
-    const received = new Set(Object.values(ir.nodes).flatMap(node => node.type === "messaging" && node.mode === "receive" ? [node.contract] : []));
-    if (!contract || !received.has(request.contract)) {
-        throw new WorkflowStoreError("UNSUPPORTED_CONTRACT", `This workflow does not receive contract '${request.contract}'.`, { receives: [...received].sort() });
+    const received = new Set(Object.values(ir.nodes).flatMap(node => node.type === "messaging" && node.mode === "receive" ? (Array.isArray(node.contract) ? node.contract : [node.contract]) : []));
+    const openReceived = trustedPersonSender
+        ? new Set(Object.values(ir.nodes).flatMap(node => node.type === "messaging" && node.mode === "receive" && node.from === null
+            ? (Array.isArray(node.contract) ? node.contract : [node.contract]) : []))
+        : received;
+    const advertisedReceives = [...openReceived].filter(c => run.mode === "test" || c !== WORKFLOW_ENDED_CONTRACT).sort();
+    const listReceived = new Set(Object.values(ir.nodes).flatMap(node => node.type === "messaging" && node.mode === "receive" && Array.isArray(node.contract) ? node.contract : []));
+    if (request.contract === WORKFLOW_ENDED_CONTRACT && run.mode !== "test") {
+        throw new WorkflowStoreError("UNSUPPORTED_CONTRACT", `Contract '${WORKFLOW_ENDED_CONTRACT}' is reserved for the runtime and cannot be sent directly.`,
+            { receives: advertisedReceives });
+    }
+    const builtInEndedInTest = run.mode === "test" && request.contract === WORKFLOW_ENDED_CONTRACT && received.has(WORKFLOW_ENDED_CONTRACT);
+    if ((!contract && !builtInEndedInTest) || !received.has(request.contract)) {
+        throw new WorkflowStoreError("UNSUPPORTED_CONTRACT", `This workflow does not receive contract '${request.contract}'.`,
+            { receives: trustedPersonSender ? advertisedReceives : [...received].sort() });
+    }
+    if (trustedPersonSender && !openReceived.has(request.contract)) {
+        throw new WorkflowStoreError("UNSUPPORTED_CONTRACT",
+            `Contract '${request.contract}' is only received from a bound session ('from:'), so a person cannot send it.`,
+            { receives: advertisedReceives });
     }
     let payloadText: string;
     try { payloadText = boundedCanonicalJson(request.payload, "The input payload"); }
@@ -1632,7 +1743,21 @@ async function acceptTypedInput(host: TypedInputHost, request: TypedInputRequest
         if (error instanceof WorkflowJsonError) throw new WorkflowStoreError("INPUT_INVALID", error.message);
         throw error;
     }
-    const problems = schemaSetFor(run.irSha256, ir.schemaDefs).validate(contract.schema, request.payload);
+    if (listReceived.has(request.contract)) {
+        try {
+            boundedCanonicalJson({ contract: request.contract, from: senderSessionId, payload: request.payload }, "The input payload");
+        } catch (error) {
+            if (error instanceof WorkflowJsonError) {
+                const reason = /nesting exceeds/i.test(error.message) ? "too deep" : "too large";
+                throw new WorkflowStoreError("INPUT_INVALID",
+                    `The input payload is ${reason} for a list receive: ${error.message}`);
+            }
+            throw error;
+        }
+    }
+    const problems = builtInEndedInTest
+        ? (isJsonObject(request.payload) ? [] : [{ path: "/", message: "WorkflowEnded@1 payload must be a JSON object." }])
+        : schemaSetFor(run.irSha256, ir.schemaDefs).validate(contract!.schema, request.payload);
     if (problems.length) {
         throw new WorkflowStoreError("INPUT_INVALID", `The payload does not match contract ${request.contract}.`,
             problems.map(problem => ({ path: problem.path, message: problem.message })));
@@ -1650,6 +1775,7 @@ async function acceptTypedInput(host: TypedInputHost, request: TypedInputRequest
         workflowSessionId, runId: run.runId, messageId: randomUUID(), senderSessionId, operationId: request.operationId, requestSha256,
         contract: request.contract, correlationText, payloadText, ttlSeconds, limits: WORKFLOW_INBOX_LIMITS,
         ...(sendExchangeId !== null ? { sendExchangeId } : {}),
+        ...(trustedPersonSender ? { trustedPersonSender: true } : {}),
     });
     if (stored.receipt.claimedBy && ACTIVE_RUN_STATUSES.includes(stored.run.status)) {
         await host.duroxideClient.enqueueEvent(stored.run.controllerInstanceId, WORKFLOW_COMMAND_QUEUE,
@@ -1682,8 +1808,8 @@ async function wakeRun(host: Pick<WorkflowHost, "duroxideClient">, run: Pick<Wor
 }
 
 export async function respondWorkflowApproval(host: WorkflowHost, workflowSessionId: string,
-    command: import("./approval.js").ApprovalCommand, actor: WorkflowActor): Promise<{ [key: string]: JsonValue }> {
-    const receipt = await host.store.approvals.respond(workflowSessionId, command, actor);
+    command: import("./approval.js").ApprovalCommand, actor: WorkflowActor, viaSessionId: string | null = null): Promise<{ [key: string]: JsonValue }> {
+    const receipt = await host.store.approvals.respond(workflowSessionId, command, actor, viaSessionId);
     const run = await host.store.readRun(command.runId);
     if (run && ACTIVE_RUN_STATUSES.includes(run.status) && run.stop === null) await wakeRun(host, run, "approval");
     return receipt;

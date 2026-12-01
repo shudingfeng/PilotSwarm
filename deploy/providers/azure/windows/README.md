@@ -712,7 +712,7 @@ It runs `npm ci` and `npm run build`, packs `packages/sdk`,
 `packages/horizon-store` and `packages/app` with `npm pack --ignore-scripts`,
 prunes devDependencies, replaces the three workspace links in `node_modules` by
 the extracted tarballs, copies `packages/sdk/examples/` and
-`packages/app/tui/plugins/`, writes a stub `packages/sdk/package.json` holding
+`packages/app/host/plugins/`, writes a stub `packages/sdk/package.json` holding
 only `{"type":"module"}`, and unpacks the Copilot CLI program into
 `copilot-pkg\` (`copilot.exe --no-auto-update --version` with
 `COPILOT_PKG_CACHE_HOME`, every other `COPILOT_*` variable removed). It fails

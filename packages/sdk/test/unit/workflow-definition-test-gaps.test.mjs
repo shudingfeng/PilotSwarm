@@ -30,6 +30,7 @@ import { WORKFLOW_TEST_BENCH_KIND } from "../../dist/workflow/test-bench.js";
 import { WORKFLOW_TOOL_POLICY } from "../../dist/workflow/tool-policy.js";
 import { createWorkflow, previewWorkflowAgentVersions, sendTypedWorkflowInput } from "../../dist/workflow/service.js";
 import { workflowSessionGuidance, WORKFLOW_SESSION_GUIDANCE } from "../../dist/workflow/guidance.js";
+import { normalizeDecisionResponse } from "../../dist/decision-provider.js";
 import fs from "node:fs";
 
 const sha = text => createHash("sha256").update(text).digest("hex");
@@ -608,6 +609,22 @@ test("G5: an unanswered call's fixture skeleton is exact: parsed and matched, it
         { response: "<the answer, as its contract's response schema says>" });
 });
 
+test("a Decision call's fixture skeleton is an answer the parser takes; noul carries only noul, as the live service sends it", () => {
+    const questions = {
+        choice: { type: "choice", instructions: "Which team?", criteria: { engineering: "Bugs", billing: "Invoices" } },
+        noul: { type: "noul", instructions: "Does it need production access?" },
+        score: { type: "score", instructions: "How severe?", criteria: ["Minor", "Major", "Critical"] },
+    };
+    const values = {};
+    for (const [type, question] of Object.entries(questions)) {
+        const skeleton = definitionTestFixtureSkeleton({ operation: "decision" }, { nodeId: "decide", ordinal: 1, input: null },
+            { type: "decision", question });
+        values[type] = skeleton.response.value;
+        assert.equal(normalizeDecisionResponse(question, values[type]).answer.questionType, type, type);
+    }
+    assert.deepEqual(values.noul, { answers: { decision: { type: "noul", noul: 1 } } });
+});
+
 // ─── What the session reads: the tool, the guidance, the skills, the service's words ───
 
 // As the skill loader reads it (skills.ts: a Windows checkout's CRLF line ends are LF).
@@ -621,8 +638,8 @@ test("the test's fixtures declaration names the load_skill call; the guidance sa
     const sentence = "A test's `expect` names its end; receive fixtures give its messages.";
     assert.ok(WORKFLOW_SESSION_GUIDANCE.includes(sentence));
     const usual = workflowSessionGuidance(false, { scripts: true, clockWaits: true, requests: true });
-    assert.ok(usual.includes(sentence) && usual.length <= 2550, `${usual.length}`);
-    assert.ok(WORKFLOW_SESSION_GUIDANCE.length <= 2400, `${WORKFLOW_SESSION_GUIDANCE.length}`);
+    assert.ok(usual.includes(sentence) && usual.length <= 2560, `${usual.length}`);
+    assert.ok(WORKFLOW_SESSION_GUIDANCE.length <= 2410, `${WORKFLOW_SESSION_GUIDANCE.length}`);
     // G-4: every turn runs a test (a frozen 1.0.82 turn's host too), so the test line stays; inside a Workflow, where no
     // definition is written, it gives way with the definition paragraphs.
     assert.ok(workflowSessionGuidance(false, { requests: false }).includes(sentence));

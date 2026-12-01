@@ -189,12 +189,39 @@ type TurnResultVariant =
     | ({ type: "set_workspace_extra"; extra: Record<string, SessionWorkspaceExtra | null>; path?: string | null; extraPaths?: Record<string, string>; events?: CapturedEvent[] } & QueuedTurnActionCarrier)
     | { type: "cancelled" }
     | { type: "stopped"; reason?: string; events?: CapturedEvent[] }
-    | { type: "error"; message: string; retryable?: boolean; events?: CapturedEvent[] };
+    // `transportLoss` (issue 329): the turn ended because its Copilot runtime connection was lost (the runtime
+    // exited, or the SDK reported the connection gone when the turn's error was raised). Only ManagedSession sets it,
+    // from typed evidence; the activity then drops the warm session and does not commit. The orchestration never
+    // reads it: the message names the connection as closed, which selects the retry.
+    | { type: "error"; message: string; retryable?: boolean; transportLoss?: true; events?: CapturedEvent[] };
 
 /** A raw event captured from CopilotSession.on() during a turn. */
 export interface CapturedEvent {
     eventType: string;
     data: unknown;
+}
+
+// ─── Tool invocation ─────────────────────────────────────────────
+
+/**
+ * What PilotSwarm adds to the Copilot SDK's invocation (the handler's second argument) for a worker-registered tool.
+ * The SDK's own fields (`sessionId`, `toolCallId`, `signal`, ...) are still there.
+ */
+export interface PilotSwarmToolInvocationContext {
+    /** The calling PilotSwarm session (the SDK's `sessionId` is its internal session id). */
+    durableSessionId: string;
+    /** Tool-private facts of the calling session, when the worker has a facts store. */
+    facts?: import("./tool-facts-accessor.js").ToolFactsAccessor;
+    /**
+     * Aborted when the turn that called the tool ends: its normal end, a Stop, an abort, a forced settle, or the loss
+     * of its Copilot runtime. The SDK does not wait for a handler after that, and a turn whose runtime was lost is not
+     * committed: the retry runs it again from the last committed turn, so the model may ask for the same call again.
+     * A handler with external effects should check this signal before each effect; effects it completes before the
+     * loss are delivered at least once.
+     */
+    turnSignal?: AbortSignal;
+    /** Counts this call against the tool's per-turn calls and returns the count so far. */
+    countTurnCall?: () => number;
 }
 
 // ─── Turn Options ────────────────────────────────────────────────
@@ -212,6 +239,11 @@ export interface TurnOptions {
     liveTurn?: boolean;
     /** Orchestration turn index for this turn — used by stop-turn targeting. */
     turnIndex?: number;
+    /**
+     * Calls per tool name in this turn (the `decide` per-turn cap). The runTurn activity passes one map to every run it
+     * makes, so a run on a recovered handle keeps counting the same turn; without one, the run counts on its own.
+     */
+    toolCallCounts?: Map<string, number>;
     /**
      * Session turn control (runTurnV4): the running turn's live control loop.
      * Enables the send gate; controls that arrive before the initial prompt
@@ -346,6 +378,8 @@ export interface TurnOptions {
          *. Returns JSON.
          */
         completeWorkflowNode?(args: Record<string, unknown>): Promise<string>;
+        /** Direct agent step only: list, read, stop, or cancel child Workflows owned by this step's Workflow. */
+        childWorkflows?(args: Record<string, unknown>): Promise<string>;
         /**
          * Workflow agent states: this session is in an agent state's
          * subtree (its stored lineage), so ask_user is refused with guidance
@@ -392,7 +426,7 @@ export interface TurnOptions {
             /** Internal: the tool omitted workspace and inherited the turn's current record/defaults. */
             workspaceInherited?: boolean;
         }): Promise<string>;
-        setSessionModel(args: { model?: string; title?: string; reasoning_effort?: ReasoningEffort | null }): Promise<string>;
+        setSessionModel(args: { model?: string; title?: string; reasoning_effort?: ReasoningEffort | null; context_tier?: ContextTier | null }): Promise<string>;
         /** Session regeneration: enqueue the durable regenerate cmd for THIS session (sender-stamped server-side). */
         regenerateContext?(args: { handoff?: string }): Promise<string>;
         /** Session regeneration: enqueue the durable regenerate cmd for a DIRECT child (requestedBy-stamped). */
@@ -1847,6 +1881,16 @@ export interface PilotSwarmWorkerOptions {
     turnInactivityTimeoutMs?: number;
 
     /**
+     * How long a pooled Copilot runtime (one `copilot` process per credential,
+     * transport and workspace root) may sit with no warm session and no
+     * short-lived user (a model list, a session delete) before the worker
+     * stops it, in milliseconds. The next session for that key starts a fresh
+     * runtime and resumes from its saved state. 0 = never stop idle runtimes;
+     * undefined = PILOTSWARM_COPILOT_CLIENT_IDLE_STOP_MS or 30 seconds.
+     */
+    copilotClientIdleStopMs?: number;
+
+    /**
      * Base directory for local session state files.
      * Default: `~/.copilot/session-state`.
      */
@@ -1979,8 +2023,10 @@ export interface PilotSwarmWorkerOptions {
      *   - `.mcp.json` file with MCP server configs
      *   - `plugin.json` manifest (optional metadata)
      *
-     * The worker reads these at startup. Skills and agents pass through
-     * the SDK's `skillDirectories` / `customAgents` session config fields.
+     * The worker reads these at startup. Skills pass through the SDK's
+     * `skillDirectories` session config field. Agents are PilotSwarm agents:
+     * the worker binds sessions to them and starts them with its own tools.
+     * They are not passed to the SDK's `customAgents`.
      * `.mcp.json` servers form the deployment MCP CATALOG: a session
      * receives a server only via its bound agent's `mcpServers:` /
      * `inheritDefaultMcpServers:` frontmatter (or a base-agent opt-in) —
@@ -1997,7 +2043,7 @@ export interface PilotSwarmWorkerOptions {
 
     /**
      * Additional custom agents (beyond plugins).
-     * Passed directly to the SDK's `customAgents` config.
+     * Loaded like plugin agents; not passed to the SDK's `customAgents`.
      */
     customAgents?: Array<{
         name: string;

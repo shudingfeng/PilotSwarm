@@ -222,8 +222,11 @@ function kindProperties(node, current) {
         if (current?.deadline) rows.push(["Deadline", workflowEventTime(current.deadline) ?? current.deadline]);
     }
     if (node.kind === "receive") {
-        rows.push(["Message type", node.contract], ["From", node.from === null ? "Any permitted sender" : node.from === "parent" ? "Parent session" : String(node.from)]);
+        const multi = Array.isArray(node.contract);
+        rows.push([multi ? "Message types" : "Message type", multi ? node.contract.join(", ") : node.contract],
+            ["From", node.from === null ? "Any permitted sender" : node.from === "parent" ? "Parent session" : String(node.from)]);
         if (node.waitSeconds !== undefined) rows.push(["Wait limit", formatSeconds(node.waitSeconds)]);
+        if (node.waitTotalSeconds !== undefined) rows.push(["Total wait limit", formatSeconds(node.waitTotalSeconds)]);
     }
     if (node.kind === "send" || node.kind === "request") {
         rows.push(["Message type", node.contract], ["Recipient", node.recipient === "parent" ? "Parent session" : String(node.recipient)]);
@@ -240,6 +243,7 @@ function kindProperties(node, current) {
     // A parallel step's own rows are its For each section (ParallelSections; owner batch 7, H2).
     if (node.parallel) rows.push(["Parallel step", String(node.parallel)]);
     if (current?.branch && Number.isSafeInteger(current.branch.index)) rows.push(["Branch", node.branchName ?? String(workflowBranchNumber(current.branch.index))]);
+    if (Number.isSafeInteger(node.maxVisits)) rows.push(["Max visits", String(node.maxVisits)]);
     return rows;
 }
 
@@ -540,33 +544,43 @@ export function WorkflowAgentLog({ log, failed = null, onMore = null, nodeId = n
             : null);
 }
 
+export function workflowNodeDetailsVisit(node, { runId, selection, branch, replay } = {}) {
+    const current = branch ? branch.execution : node.current ?? null;
+    const chosen = !replay && selection ? workflowShownExecution(node, runId, selection, branch) : null;
+    return workflowDetailsVisit(node, { current: chosen?.chosen && chosen.execution ? chosen.execution : current,
+        frame: replay?.frame ?? null, picked: replay?.picked === true });
+}
+
 /**
  * A Workflow's Node panel (Workflow Simplified; owner feedback 2026-11-06, finding 7): one view, no tabs inside the tab.
  * What the node does in one sentence; Now and Runs in one line each; its last result as readable text (Read the whole
  * value when the preview was cut short); for an agent node how its session works, what its agent is told (folded) and Open
  * the agent session; a parallel node's For each and branches; and Next, one line per outcome in words, each selecting the
  * node it names, then what happens when it fails. Its visits, one by one, are in the Log. From the shared model
- * (workflowNodeSummary), as the TUI says it.
+ * (workflowNodeSummary), as the host says it.
  *
  * Owner 2026-11-20: the visit shown, with its Input and Output (WorkflowVisitSection): live, the visit chosen for exactly
- * this run and node (`selection`, the view's selectedExecution, as the TUI's [ ] choose it), else the node's current visit
+ * this run and node (`selection`, the view's selectedExecution, as the host's [ ] choose it), else the node's current visit
  * (a chosen branch's); while the timeline shows a moment (`replay`: { frame, picked }, picked when a branch was chosen
  * then), the replayed visit itself on its own node, else the node's latest visit by then. `visits`: every loaded visit as
  * recorded, for the output a visit recorded after the moment shown. Its output is the node's result; only live, while
- * the visit shown runs, is an earlier visit's result shown apart, said as that visit's.
+ * the visit shown runs, is an earlier visit's result shown apart, said as that visit's. Phase 3 I7: `rerun` ({ numberOf,
+ * workflowNumber }) numbers the Workflows a reused or supplied visit came from (owner 2026-11-30T04:30Z: Re-run from here… is
+ * the header's Step re-run, not a button here).
  */
 export function WorkflowNodeSummary({ selected, nodes, select, openSession = null, runId = null, executionValues = null, onReadWholeValue = null,
-    branchIndex = null, onBranch = null, onLog = null, sections = null, replay = null, visits = null, selection = null }) {
+    branchIndex = null, onBranch = null, onLog = null, sections = null, replay = null, visits = null, selection = null, sessionName = null, rerun = null }) {
     const branch = workflowBranchChoice(selected.branches, branchIndex);
     const current = branch ? branch.execution : selected.current ?? null;
     // Review UI-3: a chosen item shows its own result (its latest ended visit in that item), never another item's.
     const summary = workflowNodeSummary(selected, { execution: current, ...(branch ? { ended: branch.ended ?? null } : {}) });
     const fact = (label, value, extra = {}) => value ? h("div", { className: "ps-wf-fact", key: label, ...extra, title: extra.title ?? undefined },
         h("span", null, label), h("strong", null, value)) : null;
-    const chosen = !replay && selection ? workflowShownExecution(selected, runId, selection, branch) : null;
-    const visit = workflowDetailsVisit(selected, { current: chosen?.chosen && chosen.execution ? chosen.execution : current,
-        frame: replay?.frame ?? null, picked: replay?.picked === true });
-    const io = visit ? workflowVisitIo(selected, visit, { recorded: workflowRecordedVisit(visits, visit), atMs: replay?.frame?.atMs ?? null }) : null;
+    const visit = workflowNodeDetailsVisit(selected, { runId, selection, branch, replay });
+    const visitReceive = selected.kind === "receive"
+        ? workflowNodeSummary(selected, { execution: visit ?? current, sessionName }).receive : null;
+    const io = visit ? workflowVisitIo(selected, visit, { recorded: workflowRecordedVisit(visits, visit), atMs: replay?.frame?.atMs ?? null,
+        numberOf: rerun?.numberOf ?? null, workflowNumber: rerun?.workflowNumber ?? null }) : null;
     const apart = summary.result && (!io || (!replay && io.output.kind === "pending" && summary.result.executionId !== io.id)) ? summary.result : null;
     const apartVisit = apart && io ? (selected.executions ?? []).find(item => item?.id === apart.executionId) : null;
     const result = apart ? { ...apart, label: `${apart.label}${Number.isSafeInteger(apartVisit?.ordinal) ? ` · visit ${apartVisit.ordinal}` : ""}` } : null;
@@ -586,6 +600,16 @@ export function WorkflowNodeSummary({ selected, nodes, select, openSession = nul
             summary.agent?.tools ? fact("Tools", summary.agent.tools, { "data-fact": "tools", title: summary.agent.toolsTitle }) : null,
             // OF-S2-7: the model it uses, chosen at start or from the session.
             summary.agent?.model ? fact("Model", summary.agent.model, { "data-fact": "model" }) : null,
+            summary.spawn ? fact("Type", "Spawn", { "data-fact": "spawn-type" }) : null,
+            summary.spawn?.definition ? fact("Child definition", summary.spawn.definition, { "data-fact": "spawn-definition" }) : null,
+            summary.spawn?.revision ? fact("Pinned revision", String(summary.spawn.revision), { "data-fact": "spawn-revision" }) : null,
+            visitReceive?.contracts?.length ? fact(visitReceive.contracts.length > 1 ? "Message types" : "Message type",
+                visitReceive.contracts.join(", "), { "data-fact": "receive-contracts" }) : null,
+            visitReceive?.taken?.contract ? fact("Message taken",
+                visitReceive.taken.senderName
+                    ? `${visitReceive.taken.contract} from ${visitReceive.taken.senderName}`
+                    : visitReceive.taken.contract,
+                { "data-fact": "receive-taken" }) : null,
             summary.decision ? fact("Type", "Decision", { "data-fact": "decision-type" }) : null,
             summary.decision?.model ? fact("Model", summary.decision.model, { "data-fact": "decision-model" }) : null,
             summary.decision?.questionType ? fact("Question", summary.decision.questionType === "noul" ? "Yes or no"
@@ -606,7 +630,7 @@ export function WorkflowNodeSummary({ selected, nodes, select, openSession = nul
                     .map(item => `${item.label} ${workflowDecisionPercentage(item.probability)}`).join(" · "), { "data-fact": "decision-levels" }) : null,
             summary.decision?.latency ? fact("Latency", summary.decision.latency, { "data-fact": "decision-latency" }) : null),
         summary.decision?.warning ? h("p", { className: "ps-wf-muted", role: "status", "data-field": "decision-warning" }, summary.decision.warning) : null,
-        io ? h(WorkflowVisitSection, { key: io.id, io, result: !result, runId, executionValues, onReadWholeValue }) : null,
+        io ? h(WorkflowVisitSection, { key: io.id, io, result: !result, runId, executionValues, onReadWholeValue, onOpenOrigin: openSession }) : null,
         result ? h("div", { className: `ps-wf-result${result.error ? " is-error" : ""}`, "data-fact": "result" },
             h("h3", null, result.label),
             h(CodeBlock, { text: result.text, language: "auto" }),
@@ -625,6 +649,18 @@ export function WorkflowNodeSummary({ selected, nodes, select, openSession = nul
         selected.kind === "parallel" ? h(ParallelSections, { selected, current, nodes, select, openSession }) : null,
         // Owner 2026-11-20: a Decision node's whole question and criteria, closed until opened, as in the Definition view.
         selected.kind === "decision" ? h(DecisionQuestionSection, { node: selected }) : null,
+        summary.spawn ? h("div", { className: "ps-wf-spawn-children", "data-section": "spawn-children" },
+            h("div", { className: "ps-wf-section-title" }, `Children (${summary.spawn.children.length})`),
+            summary.spawn.children.length === 0
+                ? h("p", { className: "ps-wf-muted" }, "No child Workflows started yet.")
+                : h("ul", { className: "ps-wf-list" }, summary.spawn.children.map(child =>
+                    h("li", { key: child.workflowId, className: "ps-wf-list-item", "data-child-workflow": child.workflowId },
+                        openSession
+                            ? h("button", { type: "button", className: "ps-mini-button", "data-action": "open-child-workflow",
+                                "data-session": child.workflowId, onClick: () => openSession(child.workflowId) },
+                                `${child.definition || "child"} #${child.visit ?? "?"}`)
+                            : h("span", null, `${child.definition || "child"} #${child.visit ?? "?"}`),
+                        h("span", { className: "ps-wf-muted" }, ` · ${child.status || "unknown"}${child.outcome ? ` (${child.outcome})` : ""}`))))) : null,
         // OF-S2-8: the script and sample input and output (NodeCodeSections), before where it goes next.
         sections,
         summary.next.lines.length || summary.next.failure ? h("div", { className: "ps-wf-next", "aria-label": "Next" },
@@ -675,7 +711,7 @@ export function WorkflowNodeContent({ tab, selected, nodes, select, runOutput, r
                 decision.model ? property("Model", decision.model) : null,
                 decision.questionType ? property("Question", decision.questionType === "noul" ? "Yes or no" : decision.questionType) : null,
                 decision.threshold !== null ? property("Threshold", workflowDecisionPercentage(decision.threshold)) : null,
-                property("Decision outcome", decision.outcome),
+                property("Decision outcome", decision.supplied ? decision.text : decision.outcome),
                 decision.uncertain !== null ? property("Uncertain", decision.uncertain ? "Yes" : "No") : null,
                 decision.confidence ? property("Confidence", decision.confidence) : null,
                 decision.probabilities.length ? property("Probabilities", decision.probabilities
@@ -699,7 +735,8 @@ export function WorkflowNodeContent({ tab, selected, nodes, select, runOutput, r
             current?.agent ? h(AgentChild, { agent: current.agent, openSession, subtree: workflowSessionSubtree(sessionsById, current.agent.childSessionId) }) : null,
             kv ? h(KvApplied, { execution: current, runId, kv }) : null,
             current?.inbox ? h(React.Fragment, null, h("h3", null, "Message taken"),
-                property("Message type", current.inbox.contract), property("From", current.inbox.senderSessionId),
+                property("Message type", current.inbox.contract),
+                property("From", current.inbox.sender?.name ?? current.inbox.sender?.by ?? current.inbox.senderSessionId),
                 h(Value, { value: current.inbox.payloadPreview })) : null,
             current?.outbox ? h(React.Fragment, null, h("h3", null, "Delivery"),
                 property("Delivery status", current.outbox.state),
@@ -812,7 +849,7 @@ export function WorkflowNodeContent({ tab, selected, nodes, select, runOutput, r
 // `ui.workflowViews[sessionId].selectedRunId`, where null is the live run. Nothing here fetches: the controller's
 // ensureWorkflowReadModel reads the selected run, and the projection overlays only that run's own model.
 
-// The options, labels and notes are the shared run picker model (ui-core), so the portal and the TUI show the same runs.
+// The options, labels and notes are the shared run picker model (ui-core), so the portal show the same runs.
 export { workflowRunPickerModel };
 
 /** Select a run (null for the live run). Only the selection changes; the controller reads that run's model for it. */
@@ -1438,7 +1475,7 @@ export function WorkflowRevisionCompare({ controller, sessionId, latest, reads }
     const compared = workflowRevisionCompare(reads, from, to);
     const options = Array.from({ length: latest }, (_, index) => index + 1);
     const pick = (label, value, onChange, field) => h("label", { style: { display: "inline-flex", alignItems: "center", gap: 4 } }, label,
-        h("select", { className: "ps-workflow-input", value, "data-field": field, onChange: event => onChange(Number(event.target.value)) },
+        h("select", { className: "ps-workflow-input ps-wf-compare-select", value, "data-field": field, onChange: event => onChange(Number(event.target.value)) },
             options.map(revision => h("option", { key: revision, value: revision }, `Revision ${revision}${revision === latest ? " (latest)" : ""}`))));
     return h(CompareView, { label: "Compare versions", from, to, compared, pickers: [pick("From", from, setFrom, "compare-from"), pick("To", to, setTo, "compare-to")],
         unparsed: " A revision that does not parse is shown as saved." });
@@ -1468,7 +1505,7 @@ export function WorkflowVersionCompare({ controller, versions, chosen }) {
     }, [controller, before?.sessionId, before?.revision, after?.sessionId, after?.revision]);
     const compared = workflowVersionCompare({ version: before?.label ?? null, read: before?.read ?? null }, { version: after?.label ?? null, read: after?.read ?? null });
     const pick = (label, value, onChange, field) => h("label", { style: { display: "inline-flex", alignItems: "center", gap: 4 } }, label,
-        h("select", { className: "ps-workflow-input", value: value ?? "", "data-field": field, onChange: event => onChange(event.target.value) },
+        h("select", { className: "ps-workflow-input ps-wf-compare-select", value: value ?? "", "data-field": field, onChange: event => onChange(event.target.value) },
             list.map(item => h("option", { key: item.key, value: item.key }, `Version ${item.label ?? item.version}`))));
     return h(CompareView, { label: "Compare two versions", from: before?.label ?? "", to: after?.label ?? "", compared, kind: "versions",
         pickers: [pick("From", from, setFrom, "compare-from-version"), pick("To", to, setTo, "compare-to-version")],

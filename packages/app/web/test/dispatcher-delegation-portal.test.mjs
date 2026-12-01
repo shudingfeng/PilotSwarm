@@ -59,7 +59,7 @@ async function bootServer({ dispatcher, ownerRouting = false }) {
         PILOTSWARM_FACTS_SCHEMA: SCHEMAS[2],
         SESSION_STATE_DIR: stateDir,
         WORKERS: "0",
-        PORTAL_TUI_MODE: "local",
+        PORTAL_MODE: "local",
         PORTAL_AUTH_PROVIDER: "dev",
         PORTAL_AUTH_DEV_ALLOW: "true",
         PORTAL_AUTH_DEV_USERS: "ada:admin,alice:user,bob:user,dispatcher:user",

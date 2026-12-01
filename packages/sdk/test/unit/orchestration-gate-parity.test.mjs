@@ -13,8 +13,12 @@ import assert from "node:assert/strict";
 import { createRequire } from "node:module";
 import {
     DURABLE_SESSION_LATEST_VERSION, DURABLE_SESSION_ORCHESTRATION_NAME, DURABLE_SESSION_ORCHESTRATION_REGISTRY,
+    DURABLE_SESSION_RETIRED_ORCHESTRATION_SENTINELS,
 } from "../../dist/orchestration-registry.js";
-import { FORK_ORCHESTRATION_BASES } from "../../dist/orchestration-version.js";
+import {
+    DURABLE_SESSION_COMPATIBILITY_FLOOR_VERSION, FORK_ORCHESTRATION_BASES, isRetiredSessionOrchestrationVersion,
+    parseSessionOrchestrationPatch, retiredSessionOrchestrationError,
+} from "../../dist/orchestration-version.js";
 import { orchestrationSupportsWorkspaces } from "../../dist/workspace.js";
 import { intakeCapableVersion } from "../../dist/workflow/runtime.js";
 import { assertIntakeContinueAsNewTarget } from "../../dist/orchestration/intake-state.js";
@@ -53,6 +57,7 @@ const GATES = [
     ["the Workflow intake's recipient (intakeCapableVersion, from 1.0.83)", intakeCapableVersion],
     ["a carried retry (writtenWithOwnedRetry, from 1.0.83): an input's sourceOrchestrationVersion", ownedRetryOfSource],
     ["the continue-as-new floor (assertIntakeContinueAsNewTarget), as the source", version => throws(() => assertIntakeContinueAsNewTarget(version, DURABLE_SESSION_LATEST_VERSION))],
+    ["the retired-version fast-fail (isRetiredSessionOrchestrationVersion, below the 1.0.82 floor): a recorded instance's orchestration version", isRetiredSessionOrchestrationVersion],
 ];
 
 test("the fork's versions are registered after upstream's, each with a registered upstream base", () => {
@@ -90,10 +95,22 @@ test("the gates order a fork version after every upstream version, as numbers", 
         }
         assert.equal(orchestrationSupportsWorkspaces(version), true);
         assert.equal(intakeCapableVersion(version), true);
+        assert.ok(parseSessionOrchestrationPatch(version) >= 1000, `${version} parses as a number`);
+        assert.equal(isRetiredSessionOrchestrationVersion(version), false);
     }
     // As text, "1.0.1000" sorts before "1.0.86": a gate that compared strings would fail here.
     assert.ok("1.0.1000" < "1.0.86");
     assert.equal(throws(() => assertIntakeContinueAsNewTarget("1.0.86", "1.0.1000")), false);
+});
+
+test("the retirement covers only upstream versions below the floor and names the fork's latest as supported", () => {
+    const retired = DURABLE_SESSION_RETIRED_ORCHESTRATION_SENTINELS.map(entry => entry.version);
+    for (const version of FORK) assert.equal(retired.includes(version), false, `${version} is not retired`);
+    for (const version of retired) {
+        assert.ok(parseSessionOrchestrationPatch(version) < parseSessionOrchestrationPatch(DURABLE_SESSION_COMPATIBILITY_FLOOR_VERSION), `${version} is below the floor`);
+        assert.equal(REGISTERED.includes(version), false, `${version} has no handler`);
+    }
+    assert.equal(retiredSessionOrchestrationError("1.0.64").supportedRange, `${DURABLE_SESSION_COMPATIBILITY_FLOOR_VERSION}..${DURABLE_SESSION_LATEST_VERSION}`);
 });
 
 test("duroxide orders the registry's versions as numbers: it registers them in order and starts an unversioned run at the latest", async () => {

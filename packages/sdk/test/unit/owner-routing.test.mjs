@@ -66,9 +66,6 @@ function sessionScopedTasks(proxy) {
         proxy.runTurn("work", false, 1),
         proxy.runTurn("work", true, 0, { epochStart: true }),
         proxy.hydrate(),
-        proxy.dehydrate("idle"),
-        proxy.needsHydration(),
-        proxy.checkpoint(),
         proxy.abortTurn("stop", 1),
         proxy.checkWorkspace({ workspace: WORKSPACE, revision: 2, turnIndex: 1 }),
         proxy.releaseWorkspace({ reason: "idle", revision: 1, turnIndex: 1 }),
@@ -87,8 +84,7 @@ test("with an owner tag every session-scoped activity carries it, and without on
     ]) {
         const tagged = sessionScopedTasks(createSessionProxy(ctx, "s-1", "affinity-1", { workspace: WORKSPACE }, contract, { ownerTag: OWNER }));
         assert.deepEqual(tagged.map((t) => t.name), [
-            ...turnNames, "hydrateSession", "dehydrateSession", "needsHydrationSession",
-            "checkpointSession", "abortTurn", "checkWorkspace", "releaseWorkspace", "destroySession",
+            ...turnNames, "hydrateSession", "abortTurn", "checkWorkspace", "releaseWorkspace", "destroySession",
         ], contract);
         for (const task of tagged) {
             assert.equal(task.tag, OWNER, `${contract} ${task.name}`);
@@ -96,8 +92,7 @@ test("with an owner tag every session-scoped activity carries it, and without on
         }
         const plain = sessionScopedTasks(createSessionProxy(ctx, "s-1", "affinity-1", { workspace: WORKSPACE }, contract));
         assert.deepEqual(plain.map((t) => t.tag), [
-            turnTag, turnTag, undefined, undefined, undefined,
-            undefined, undefined, WORKSPACE_CAPABILITY, WORKSPACE_CAPABILITY, undefined,
+            turnTag, turnTag, undefined, undefined, WORKSPACE_CAPABILITY, WORKSPACE_CAPABILITY, undefined,
         ], contract);
         // Same names and inputs: only the tag differs.
         assert.deepEqual(plain.map((t) => [t.name, t.input, t.sessionId]), tagged.map((t) => [t.name, t.input, t.sessionId]));
