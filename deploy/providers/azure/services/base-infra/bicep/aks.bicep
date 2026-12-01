@@ -80,6 +80,18 @@ param userPoolCount int = 2
 @maxValue(10)
 param userPoolMinCount int = 1
 
+param linuxWorkerPoolEnabled bool = false
+
+@minValue(3)
+@maxValue(1000)
+param linuxWorkerMinCount int = 3
+
+@minValue(3)
+@maxValue(1000)
+param linuxWorkerMaxCount int = 10
+
+param linuxWorkerKedaEnabled bool = false
+
 @description('Add the `repocache` node pool for the session-workspaces repo pod: one always-on node, tainted so nothing else lands there. The repo-cache Deployment (deploy/providers/azure/gitops/repo-cache) selects it by label and tolerates the taint.')
 param repoCachePoolEnabled bool = false
 
@@ -256,6 +268,12 @@ resource aks 'Microsoft.ContainerService/managedClusters@2024-05-01' = {
       enableAzureRBAC: true
       tenantID: tenant().tenantId
     }
+  } : {}, linuxWorkerPoolEnabled && linuxWorkerKedaEnabled ? {
+    workloadAutoScalerProfile: {
+      keda: {
+        enabled: true
+      }
+    }
   } : {})
 }
 
@@ -293,6 +311,37 @@ resource repoCachePool 'Microsoft.ContainerService/managedClusters/agentPools@20
     }
     nodeTaints: [
       'pilotswarm.dev/repo-cache=true:NoSchedule'
+    ]
+  }, edgeMode == 'public' ? {} : {
+    vnetSubnetID: aksSubnetId
+  })
+}
+
+resource linuxWorkerPool 'Microsoft.ContainerService/managedClusters/agentPools@2024-05-01' = if (linuxWorkerPoolEnabled) {
+  parent: aks
+  name: 'linuxwork'
+  dependsOn: [
+    repoCachePool
+  ]
+  properties: union({
+    mode: 'User'
+    count: linuxWorkerMinCount
+    minCount: linuxWorkerMinCount
+    maxCount: linuxWorkerMaxCount
+    enableAutoScaling: true
+    vmSize: 'Standard_D8ds_v5'
+    osType: 'Linux'
+    osSKU: 'AzureLinux'
+    osDiskSizeGB: 128
+    osDiskType: 'Ephemeral'
+    maxPods: 30
+    type: 'VirtualMachineScaleSets'
+    availabilityZones: availabilityZones
+    nodeLabels: {
+      'pilotswarm.dev/pool': 'linux-worker'
+    }
+    nodeTaints: [
+      'pilotswarm.dev/pool=linux-worker:NoSchedule'
     ]
   }, edgeMode == 'public' ? {} : {
     vnetSubnetID: aksSubnetId
@@ -353,6 +402,7 @@ resource fluxExtension 'Microsoft.KubernetesConfiguration/extensions@2023-05-01'
   name: 'flux'
   dependsOn: [
     repoCachePool
+    linuxWorkerPool
   ]
   properties: {
     extensionType: 'microsoft.flux'

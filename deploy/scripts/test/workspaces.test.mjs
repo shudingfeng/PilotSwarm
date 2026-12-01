@@ -303,7 +303,53 @@ test("aks.bicep adds the repocache pool as its own agent pool resource, never in
   // update, and a pool write that overlaps it failed on the stamp
   // ("EtagMismatch ... Another operation is in progress").
   const extension = bicep.slice(bicep.indexOf("resource fluxExtension"));
-  assert.match(extension.slice(0, extension.indexOf("\n}")), /dependsOn: \[\s*repoCachePool\s*\]/);
+  assert.match(extension.slice(0, extension.indexOf("\n}")), /dependsOn: \[\s*repoCachePool\s+linuxWorkerPool\s*\]/);
+  assert.match(bicep, /resource linuxWorkerPool '[^']+' = if \(linuxWorkerPoolEnabled\) \{\s*parent: aks\s*name: 'linuxwork'\s*dependsOn: \[\s*repoCachePool\s*\]/);
+});
+
+test("the dedicated D8 profile matches the node taint and preserves KEDA replica ownership", (t) => {
+  for (const mode of ["fixed", "scale-up", "elastic"]) {
+    const worker = stage(t, "worker", stampEnv({
+      WORKSPACES_ENABLED: "true",
+      LINUX_WORKER_MODE: mode,
+      LINUX_WORKER_MAX_NODES: "50",
+      LINUX_WORKER_SCALER_AUTH: "worker-demand",
+    }));
+    const overlay = join(worker, "overlays/default");
+    const patch = JSON.parse(readFileSync(join(overlay, "linux-worker-deployment.json"), "utf8"));
+    const isFixed = mode === "fixed";
+    assert.equal(patch.spec.replicas, isFixed ? 3 : undefined);
+    assert.equal(existsSync(join(overlay, "linux-worker-scaler.json")), !isFixed);
+    if (!isFixed) {
+      const { spec } = JSON.parse(readFileSync(join(overlay, "linux-worker-scaler.json"), "utf8"));
+      assert.equal(spec.minReplicaCount, 3);
+      assert.equal(spec.maxReplicaCount, 50);
+      assert.equal(spec.triggers[0].authenticationRef.name, "worker-demand");
+      assert.equal(spec.triggers[0].metadata.targetQueryValue, "3");
+      const { scaleDown } = spec.advanced.horizontalPodAutoscalerConfig.behavior;
+      assert.equal(scaleDown.selectPolicy, mode === "scale-up" ? "Disabled" : undefined);
+      assert.equal(scaleDown.stabilizationWindowSeconds, mode === "elastic" ? 600 : undefined);
+    }
+
+    const objects = render(t, overlay);
+    if (!objects) return;
+    const spec = objects["Deployment/copilot-runtime-worker"].spec;
+    assert.equal(spec.replicas, isFixed ? 3 : undefined);
+    assert.equal(spec.template.spec.nodeSelector["pilotswarm.dev/pool"], "linux-worker");
+    assert.equal(spec.template.spec.affinity.podAntiAffinity.requiredDuringSchedulingIgnoredDuringExecution[0].topologyKey,
+      "kubernetes.io/hostname");
+    assert.equal(spec.template.spec.terminationGracePeriodSeconds, 180);
+    const runtime = spec.template.spec.containers.find(({ name }) => name === "worker");
+    assert.equal(envOf(runtime).PILOTSWARM_WORKER_CONCURRENCY, "4");
+    assert.equal(envOf(runtime).PILOTSWARM_ORCHESTRATION_CONCURRENCY, undefined);
+    assert.equal(envOf(runtime).PILOTSWARM_DISABLE_K8S_SCALING, "1");
+    assert.equal(runtime.resources.requests.memory, "16Gi");
+    const attacher = objects["DaemonSet/pilotswarm-attacher"].spec.template.spec;
+    const workerTaint = spec.template.spec.tolerations.find(({ key }) => key === "pilotswarm.dev/pool");
+    assert.deepEqual(workerTaint, { key: "pilotswarm.dev/pool", operator: "Equal", value: "linux-worker", effect: "NoSchedule" });
+    assert.ok(attacher.tolerations.some(({ key, value }) => key === workerTaint.key && value === workerTaint.value));
+    if (!isFixed) assert.equal(objects["ScaledObject/copilot-runtime-worker"].metadata.namespace, "pilotswarm");
+  }
 });
 
 test("the pieces agree: roots, exports, paths, service address and sample files", (t) => {
