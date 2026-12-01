@@ -36,6 +36,8 @@ vi.mock("../../src/session-proxy.js", () => ({
 // Distinct schedule-bearing proxy/ctx calls across orchestration/*.ts. Sorted.
 const GOLDEN_SURFACE = [
     "ctx.continueAsNewVersioned",
+    // 1.0.1001 (conditional question answers): a recorded self-read of an answer's durable receipt.
+    "ctx.getValueFromInstance",
     "ctx.newGuid",
     "ctx.scheduleTimer",
     "ctx.utcNow",
@@ -83,7 +85,7 @@ const GOLDEN_SURFACE = [
 // ── Layer 2 golden: ordered durable yields for a get_info command, blob on.
 const GOLDEN_DRIVE = ["recordSessionEvent", "recordSessionEvent", "continueAsNew"];
 
-const SURFACE_RE = /(?:runtime\.session|runtime\.manager)\.[a-zA-Z0-9_]+\(|ctx\.(?:newGuid|utcNow|scheduleTimer|continueAsNewVersioned|callActivity|waitForExternalEvent)\(/g;
+const SURFACE_RE = /(?:runtime\.session|runtime\.manager)\.[a-zA-Z0-9_]+\(|ctx\.(?:newGuid|utcNow|scheduleTimer|continueAsNewVersioned|callActivity|waitForExternalEvent|getValueFromInstance)\(/g;
 
 function scheduleSurface(dir) {
     const found = new Set();

@@ -5,7 +5,7 @@
  *
  * Two things must hold and are guarded here:
  *   1. VERSION CEREMONY — every version below the latest is frozen into its
- *      own directory and registered; latest is 1.0.1000. Each bump updates this
+ *      own directory and registered; latest is 1.0.1001. Each bump updates this
  *      block, which is the point: a freeze that forgets the ceremony is a
  *      freeze nobody checked.
  *   2. FREEZE BOUNDARY — the durable yield exists from 1.0.59 onward, never in
@@ -33,9 +33,9 @@ describe("orchestration version registry", () => {
         expect(dispatcher[name]).toBe(latest.handler);
     });
 
-    it("freezes 1.0.82 through 1.0.86 as distinct registered handlers", () => {
+    it("freezes 1.0.82 through 1.0.86 and this fork's 1.0.1000 as distinct registered handlers", () => {
         const latest = REGISTRY.find((e) => e.version === LATEST);
-        for (const version of ["1.0.82", "1.0.83", "1.0.84", "1.0.85", "1.0.86"].filter((version) => version !== LATEST)) {
+        for (const version of ["1.0.82", "1.0.83", "1.0.84", "1.0.85", "1.0.86", "1.0.1000"].filter((version) => version !== LATEST)) {
             const frozen = REGISTRY.find((e) => e.version === version);
             expect(frozen?.handler).toBeTypeOf("function");
             expect(frozen.handler.name).toBe(`durableSessionOrchestration_${version.replaceAll(".", "_")}`);
@@ -44,7 +44,7 @@ describe("orchestration version registry", () => {
     });
 
     it("frozen dirs hardcode their own version strings, never the floating latest", () => {
-        for (const version of ["1.0.82", "1.0.83", "1.0.84", "1.0.85", "1.0.86"]) {
+        for (const version of ["1.0.82", "1.0.83", "1.0.84", "1.0.85", "1.0.86", "1.0.1000"]) {
             const dir = `orchestration_${version.replaceAll(".", "_")}`;
             const src = readFileSync(new URL(`../../src/${dir}/runtime.ts`, import.meta.url), "utf8");
             expect(src).toMatch(new RegExp(`CURRENT_ORCHESTRATION_VERSION\\s*=\\s*"${version.replaceAll(".", "\\.")}"`));
@@ -67,7 +67,7 @@ describe("snapshot_lineage_jump contract in retained orchestrations", () => {
 
     it("the snapshot_lineage_jump yield exists in the latest and retained frozen handlers", () => {
         expect(workingTurn).toContain("session.snapshot_lineage_jump");
-        for (const version of ["1.0.82", "1.0.83", "1.0.84", "1.0.85"]) {
+        for (const version of ["1.0.82", "1.0.83", "1.0.84", "1.0.85", "1.0.86", "1.0.1000"]) {
             const turnSrc = readFileSync(new URL(`../../src/orchestration_${version.replaceAll(".", "_")}/turn.ts`, import.meta.url), "utf8");
             expect(turnSrc).toContain("session.snapshot_lineage_jump");
         }

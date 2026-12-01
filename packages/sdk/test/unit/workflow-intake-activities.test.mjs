@@ -130,8 +130,8 @@ test("only a test or the full-engine worker module registers the intake activiti
         if (/["'`](?:claimWorkflowIntake|settleWorkflowIntake)["'`]/.test(code)) namedIn.push(path);
         // Each controller tree owns its routing constant (the old one is hash-pinned). Only the milestone worker
         // module declares it for a worker; the inactive 1.0.83 tree (frozen in orchestration_1_0_83/; the frozen 1.0.84,
-        // 1.0.85 and 1.0.86 and the live tree keep it), and the session proxy for the turns of its workflow-intake contract,
-        // route with routeWorkflowRequestActivity.
+        // 1.0.85, 1.0.86 and 1.0.1000 and the live tree keep it), and the session proxy for the turns of its workflow-intake
+        // contract, route with routeWorkflowRequestActivity.
         if (!["activity-routing.ts", "workflow/runtime.ts", MILESTONE,
             "workflow/controller/index.ts", "workflow/controller/runtime.ts",
             "workflow/controller_1_0_0/index.ts", "workflow/controller_1_0_0/runtime.ts",
@@ -140,7 +140,7 @@ test("only a test or the full-engine worker module registers the intake activiti
             "workflow/effect_1_0_0/index.ts", "workflow/effect_1_1_0/index.ts", "workflow/effect_1_2_0/index.ts"].includes(path)) {
             assert.ok(!code.includes("WORKFLOW_REQUEST_CAPABILITY") && !code.includes("pilotswarm.workflow-request.v1"), `${path} names the workflow-request capability`);
         }
-        if (path !== "activity-routing.ts" && !/^orchestration(?:_1_0_8[3-6])?\//.test(path) && path !== "session-proxy.ts") {
+        if (path !== "activity-routing.ts" && !/^orchestration(?:_1_0_8[3-6]|_1_0_1000)?\//.test(path) && path !== "session-proxy.ts") {
             assert.ok(!code.includes("routeWorkflowRequestActivity"), `${path} routes with the workflow-request capability`);
         }
         // Only the worker loads the milestone worker module.

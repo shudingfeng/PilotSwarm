@@ -1,12 +1,15 @@
 /**
- * Durable session orchestration v1.0.1000: the latest version, this fork's own (orchestration-version.ts,
- * FORK_ORCHESTRATION_BASES). New sessions start here and every continue-as-new targets it; 1.0.86, 1.0.85 and 1.0.84
- * are frozen in orchestration_1_0_86/, orchestration_1_0_85/ and orchestration_1_0_84/, and their sessions move here at
- * their next continue-as-new. It is upstream's 1.0.86 plus owner routing (docs/proposals/windows-worker-pool.md, U18):
- * owner tags, capacity requests, the fast busy policy and the capped waits, each inert unless a session's input asks
- * for it. Turns keep the tool-composition activity contract (LIVE_SESSION_PROXY_CONTRACT), with the workflow intake,
- * turn controls and workspace protocol.
+ * Durable session orchestration v1.0.1001: the latest version, this fork's own (orchestration-version.ts,
+ * FORK_ORCHESTRATION_BASES). New sessions start here and every continue-as-new targets it; 1.0.1000, 1.0.86 and 1.0.85
+ * are frozen in orchestration_1_0_1000/, orchestration_1_0_86/ and orchestration_1_0_85/, and their sessions move here
+ * at their next continue-as-new. It is 1.0.1000 plus conditional question answers: each new input question gets an
+ * immutable occurrence token (one recorded ctx.newGuid()), and an opt-in answer_question command settles through the
+ * same serial FIFO as a legacy answer, with a request-stable durable receipt (../question-answer.ts). Legacy answers
+ * keep their behavior. Turns keep the tool-composition activity contract (LIVE_SESSION_PROXY_CONTRACT), with the
+ * workflow intake, turn controls and workspace protocol.
  *
+ * 1.0.1000 is upstream's 1.0.86 plus owner routing (docs/proposals/windows-worker-pool.md, U18): owner tags, capacity
+ * requests, the fast busy policy and the capped waits, each inert unless a session's input asks for it.
  * 1.0.86 is 1.0.85 plus a spawned child's workspace selection (inherit, a record, null or "none", applied by
  * applySessionWorkspaceSelection) and the shared-workspace note in a Workflow agent step's sub-agent system message.
  * 1.0.85 is 1.0.84 plus durable session titles (a spawn-time title that can be locked, summary titles that never
@@ -14,7 +17,7 @@
  * 2026-11-08T15:30Z, pse/decision/always-on-scope-20261108T1530) is 1.0.82 plus the durable workflow intake (design
  * docs/proposals/workflow-durable-intake.md, revision 3 with amendment 2): its turns are workflow request turns (the
  * Workflow controller's request, agent and parallel states). Its continue-as-new never targets an older version
- * (lifecycle.ts versionedContinueAsNew), and 1.0.1000 keeps that floor.
+ * (lifecycle.ts versionedContinueAsNew), and 1.0.1001 keeps that floor.
  *
  * Flat event loop backed by a KV FIFO work buffer:
  *   1. `createRuntime` builds the mutable runtime and runs startup gates.
@@ -41,7 +44,7 @@ import { DURABLE_SESSION_LATEST_VERSION } from "../orchestration-version.js";
 
 export { CURRENT_ORCHESTRATION_VERSION };
 
-export function* durableSessionOrchestration_1_0_1000(
+export function* durableSessionOrchestration_1_0_1001(
     ctx: any,
     input: OrchestrationInput,
 ): Generator<any, string, any> {

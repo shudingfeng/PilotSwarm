@@ -163,11 +163,12 @@ describe("orchestration version upgrades", () => {
         }, "manager");
     });
 
-    // Every retained older orchestration version (1.0.82..1.0.86) must upgrade
-    // cleanly into the latest version on continue-as-new. 1.0.86, the highest
-    // upstream version still registered, is the base of this fork's latest,
-    // 1.0.1000 (FORK_ORCHESTRATION_BASES).
-    for (const sourceVersion of ["1.0.82", "1.0.83", "1.0.84", "1.0.85", "1.0.86"]) {
+    // Every retained older orchestration version (1.0.82..1.0.86 and this fork's
+    // 1.0.1000) must upgrade cleanly into the latest version on continue-as-new.
+    // 1.0.86, the highest upstream version still registered, is the base of this
+    // fork's 1.0.1000, and 1.0.1000 the base of its latest, 1.0.1001
+    // (FORK_ORCHESTRATION_BASES).
+    for (const sourceVersion of ["1.0.82", "1.0.83", "1.0.84", "1.0.85", "1.0.86", "1.0.1000"]) {
         it(`upgrades ${sourceVersion} snapshots into the latest orchestration`, async () => {
             const values = new Map();
             const { DURABLE_SESSION_LATEST_VERSION } = await import("../../src/orchestration-version.ts");
@@ -252,16 +253,16 @@ describe("orchestration version upgrades", () => {
         cronSchedule: { intervalSeconds: 3600, reason: "hourly" },
     });
 
-    // 1.0.83 to 1.0.1000 keep the 1.0.82 queue; all of them drain the inherited FIFO the same way. 1.0.82 to 1.0.86 are
-    // frozen; their sessions still drain this way until their continue-as-new.
-    for (const version of ["1.0.82", "1.0.83", "1.0.84", "1.0.85", "1.0.86", "1.0.1000"]) {
+    // 1.0.83 to 1.0.1001 keep the 1.0.82 queue; all of them drain the inherited FIFO the same way. 1.0.82 to 1.0.86 and
+    // 1.0.1000 are frozen; their sessions still drain this way until their continue-as-new.
+    for (const version of ["1.0.82", "1.0.83", "1.0.84", "1.0.85", "1.0.86", "1.0.1000", "1.0.1001"]) {
         it(`R9: ${version} drains an inherited FIFO [timer, timer, P1, P2] in two turns, then waits on the cron`, async () => {
             const values = new Map();
             inheritedFifo(values);
             const turns = [];
             const ctx = createCtx(values, [], turns);
             const { DURABLE_SESSION_LATEST_VERSION } = await import("../../src/orchestration-version.ts");
-            expect(DURABLE_SESSION_LATEST_VERSION).toBe("1.0.1000");
+            expect(DURABLE_SESSION_LATEST_VERSION).toBe("1.0.1001");
             const handler = await loadHandler(version);
             const result = driveUntilParked(handler(ctx, inheritedInput(`fifo-${version}`)), ctx);
             expect(turns).toHaveLength(2);
@@ -272,13 +273,14 @@ describe("orchestration version upgrades", () => {
         });
     }
     // 1.0.83 opened (owner decision 2026-11-08T15:30Z), then 1.0.84 (tool composition), 1.0.85 (durable titles), 1.0.86
-    // (a spawned child's workspace selection) and this fork's 1.0.1000 (owner routing, on 1.0.86): a live session of an
-    // earlier release continues as new into the latest, which accepts everything it carries (the compatibility floor). Its
-    // queued prompts (KV FIFO), its pending child digest, its rehydration notice and a set_model all arrive: the new model's
-    // turn says the notice once, the queued prompts run once, in order, and the child's update is delivered once. A 1.0.82
-    // session moves straight to 1.0.1000, and so do a 1.0.83 session of v0.8.11, the 1.0.84 and 1.0.85 sessions of v0.8.12
-    // and a 1.0.86 session of v0.8.13, the highest upstream version still registered.
-    for (const sourceVersion of ["1.0.82", "1.0.83", "1.0.84", "1.0.85", "1.0.86"]) {
+    // (a spawned child's workspace selection), this fork's 1.0.1000 (owner routing, on 1.0.86) and its 1.0.1001
+    // (conditional question answers, on 1.0.1000): a live session of an earlier release continues as new into the latest,
+    // which accepts everything it carries (the compatibility floor). Its queued prompts (KV FIFO), its pending child digest,
+    // its rehydration notice and a set_model all arrive: the new model's turn says the notice once, the queued prompts run
+    // once, in order, and the child's update is delivered once. A 1.0.82 session moves straight to 1.0.1001, and so do a
+    // 1.0.83 session of v0.8.11, the 1.0.84 and 1.0.85 sessions of v0.8.12, a 1.0.86 session of v0.8.13, the highest
+    // upstream version still registered, and a 1.0.1000 session of this fork.
+    for (const sourceVersion of ["1.0.82", "1.0.83", "1.0.84", "1.0.85", "1.0.86", "1.0.1000"]) {
         it(`a ${sourceVersion} session with queued prompts, a pending child digest, a rehydration notice and a set_model continues as new into the latest and keeps them all`, async () => {
             const values = new Map();
             values.set("fifo.0", JSON.stringify([
@@ -286,7 +288,7 @@ describe("orchestration version upgrades", () => {
                 { kind: "prompt", prompt: "QUEUED-P2", bootstrap: false, clientMessageIds: ["p2"] },
             ]));
             const { DURABLE_SESSION_LATEST_VERSION } = await import("../../src/orchestration-version.ts");
-            expect(DURABLE_SESSION_LATEST_VERSION).toBe("1.0.1000");
+            expect(DURABLE_SESSION_LATEST_VERSION).toBe("1.0.1001");
             const sourceCtx = createCtx(values, [
                 JSON.stringify({ type: "cmd", cmd: "set_model", id: `set-model-${sourceVersion}`, args: { model: "github-copilot:gpt-5.4-mini" } }),
             ]);
@@ -335,10 +337,10 @@ describe("orchestration version upgrades", () => {
         });
     }
     // Formal audit R2: a 1.0.82 turn that threw continues as new with its retry as its prompt and its thrown attempt's key
-    // (1.0.81's contract), stamped with its own literal source version "1.0.82"; a 1.0.83 turn (and a 1.0.84, 1.0.85 or
-    // 1.0.86 one) carries it as its owed retry. The latest converts either into its owed retry (state.ts ownedRetryOfInput):
-    // the retry runs once, with the thrown attempt's key and its count, never twice.
-    for (const sourceVersion of ["1.0.82", "1.0.83", "1.0.84", "1.0.85", "1.0.86"]) {
+    // (1.0.81's contract), stamped with its own literal source version "1.0.82"; a 1.0.83 turn (and a 1.0.84, 1.0.85,
+    // 1.0.86 or 1.0.1000 one) carries it as its owed retry. The latest converts either into its owed retry (state.ts
+    // ownedRetryOfInput): the retry runs once, with the thrown attempt's key and its count, never twice.
+    for (const sourceVersion of ["1.0.82", "1.0.83", "1.0.84", "1.0.85", "1.0.86", "1.0.1000"]) {
         it(`a ${sourceVersion} turn that threw continues into the latest and its retry runs once, with the thrown attempt's key`, async () => {
             const values = new Map();
             let guid = 0;

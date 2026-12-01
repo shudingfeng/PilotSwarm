@@ -195,7 +195,7 @@ async function run(version, maxSegments = 8) {
 }
 
 describe("sessions without a workspace (C2)", () => {
-    it("retained versions 1.0.82 through 1.0.86 and the latest run wait, cron, child spawn, and set_model without workspace activities", async () => {
+    it("retained versions 1.0.82 through 1.0.86, this fork's 1.0.1000 and the latest run wait, cron, child spawn, and set_model without workspace activities", async () => {
         const { DURABLE_SESSION_LATEST_VERSION } = await import("../../src/orchestration-version.ts");
         const { DURABLE_SESSION_ORCHESTRATION_REGISTRY } = await import("../../src/orchestration-registry.ts");
         expect(DURABLE_SESSION_ORCHESTRATION_REGISTRY.map((e) => e.version)).toEqual([
@@ -204,10 +204,11 @@ describe("sessions without a workspace (C2)", () => {
             "1.0.84",
             "1.0.85",
             "1.0.86",
+            "1.0.1000",
             DURABLE_SESSION_LATEST_VERSION,
         ]);
 
-        for (const version of ["1.0.82", "1.0.83", "1.0.84", "1.0.85", "1.0.86", DURABLE_SESSION_LATEST_VERSION]) {
+        for (const version of ["1.0.82", "1.0.83", "1.0.84", "1.0.85", "1.0.86", "1.0.1000", DURABLE_SESSION_LATEST_VERSION]) {
             const result = await run(version);
             const all = result.segments.flat().join("\n");
             expect(all, `${version} wait timer`).toContain("timer(120000)");

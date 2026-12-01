@@ -15,7 +15,7 @@
  * @internal
  */
 export const DURABLE_SESSION_ORCHESTRATION_NAME = "durable-session-v2";
-export const DURABLE_SESSION_LATEST_VERSION = "1.0.1000";
+export const DURABLE_SESSION_LATEST_VERSION = "1.0.1001";
 export const DURABLE_SESSION_COMPATIBILITY_FLOOR_VERSION = "1.0.82";
 
 export const DURABLE_SESSION_RETIRED_MIN_VERSION = "1.0.26";
@@ -27,13 +27,16 @@ export const DURABLE_SESSION_LEGACY_BUILD_DOC = "docs/developer/legacy-orchestra
 export const ORCHESTRATION_VERSION_RETIRED_CODE = "ORCHESTRATION_VERSION_RETIRED";
 
 /**
- * This fork's own orchestration versions, each with the upstream version it is built on: its handler is that
- * version's plus this fork's changes. Upstream numbers its versions one after another, so a fork version takes a patch
- * number from 1000 up and a sync never changes what a recorded fork version means. Every version gate answers for a
- * fork version as it does for its base (test/unit/orchestration-gate-parity.test.mjs).
+ * This fork's own orchestration versions, each with the version it is built on: upstream's version for a fork version
+ * opened on it (its handler is that version's plus this fork's changes), or this fork's version before it for a change
+ * of the fork's own (its handler is that version's plus the change). Following the bases always ends at a registered
+ * upstream version. Upstream numbers its versions one after another, so a fork version takes a patch number from 1000
+ * up and a sync never changes what a recorded fork version means. Every version gate answers for a fork version as it
+ * does for its base, and so for that upstream version (test/unit/orchestration-gate-parity.test.mjs).
  */
 export const FORK_ORCHESTRATION_BASES: Readonly<Record<string, string>> = Object.freeze({
     "1.0.1000": "1.0.86", // owner routing, on upstream's 1.0.86 (spawn workspace selection)
+    "1.0.1001": "1.0.1000", // conditional question answers, on 1.0.1000
 });
 
 /**

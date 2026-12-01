@@ -2,9 +2,11 @@
  * Freezing upstream's 1.0.86 and opening this fork's 1.0.1000.
  *
  * Upstream's 1.0.86 (a spawned child's workspace selection, release 0.8.13) is frozen in
- * orchestration_1_0_86/, so in-flight 1.0.86 sessions keep replaying on it. The live tree,
- * orchestration/, is this fork's 1.0.1000: upstream's 1.0.86 plus owner routing, with
- * FORK_ORCHESTRATION_BASES naming 1.0.86 as its base. This fork ran its owner routing under
+ * orchestration_1_0_86/, so in-flight 1.0.86 sessions keep replaying on it. This fork's 1.0.1000
+ * is upstream's 1.0.86 plus owner routing, with FORK_ORCHESTRATION_BASES naming 1.0.86 as its
+ * base. It was the live tree until 1.0.1001 (conditional question answers) opened on it; it is
+ * frozen in orchestration_1_0_1000/ now (orchestration-freeze-1-0-1000.test.mjs), so the 1.0.1000
+ * side of the cases below runs the frozen 1.0.1000 copy. This fork ran its owner routing under
  * the provisional number 1.0.86 before upstream took that number; only throwaway test data
  * ran it, and it is no longer registered, so no fork handler keeps a number upstream uses.
  *
@@ -27,8 +29,9 @@ import ts from "typescript";
 import { DURABLE_SESSION_LATEST_VERSION, DURABLE_SESSION_ORCHESTRATION_REGISTRY } from "../../dist/orchestration-registry.js";
 import { FORK_ORCHESTRATION_BASES } from "../../dist/orchestration-version.js";
 import { handleSubAgentAction as frozenSpawn } from "../../dist/orchestration_1_0_86/agents.js";
-import { handleSubAgentAction as liveSpawn } from "../../dist/orchestration/agents.js";
+import { handleSubAgentAction as spawn1000 } from "../../dist/orchestration_1_0_1000/agents.js";
 import * as frozenTree from "../../dist/orchestration_1_0_86/index.js";
+import * as tree1000 from "../../dist/orchestration_1_0_1000/index.js";
 import * as liveTree from "../../dist/orchestration/index.js";
 
 const SRC = new URL("../../src/", import.meta.url);
@@ -51,24 +54,21 @@ function importsOf(text) {
         .map(match => match[1] ?? match[2] ?? match[3]);
 }
 
-test("the registry keeps upstream's 1.0.86 frozen and registers this fork's 1.0.1000, on 1.0.86, from the live tree", () => {
-    assert.equal(DURABLE_SESSION_LATEST_VERSION, "1.0.1000");
-    assert.deepEqual({ ...FORK_ORCHESTRATION_BASES }, { "1.0.1000": "1.0.86" });
+test("the registry keeps upstream's 1.0.86 frozen, followed by this fork's 1.0.1000, on 1.0.86, and the fork's latest", () => {
+    assert.equal(FORK_ORCHESTRATION_BASES["1.0.1000"], "1.0.86");
     const frozen = DURABLE_SESSION_ORCHESTRATION_REGISTRY.filter(entry => entry.version === "1.0.86");
     assert.equal(frozen.length, 1);
     assert.equal(frozen[0].handler, frozenTree.durableSessionOrchestration_1_0_86);
-    const latest = DURABLE_SESSION_ORCHESTRATION_REGISTRY.at(-1);
-    assert.deepEqual([latest.version, latest.handler.name], ["1.0.1000", "durableSessionOrchestration_1_0_1000"]);
-    assert.equal(latest.handler, liveTree.durableSessionOrchestration_1_0_1000);
-    assert.equal(DURABLE_SESSION_ORCHESTRATION_REGISTRY.at(-2), frozen[0], "1.0.86 is the version before the latest");
-    // The provisional 1.0.86 (owner routing on 1.0.85) is gone: the live tree exports no 1.0.86 handler.
+    const versions = DURABLE_SESSION_ORCHESTRATION_REGISTRY.map(entry => entry.version);
+    assert.deepEqual(versions.slice(versions.indexOf("1.0.86")), ["1.0.86", "1.0.1000", DURABLE_SESSION_LATEST_VERSION]);
+    const next = DURABLE_SESSION_ORCHESTRATION_REGISTRY[versions.indexOf("1.0.1000")];
+    assert.equal(next.handler, tree1000.durableSessionOrchestration_1_0_1000);
+    // The provisional 1.0.86 (owner routing on 1.0.85) is gone: no fork tree exports a 1.0.86 handler.
+    assert.equal("durableSessionOrchestration_1_0_86" in tree1000, false);
     assert.equal("durableSessionOrchestration_1_0_86" in liveTree, false);
     const registry = read("orchestration-registry.ts");
     assert.match(registry, /import \{ durableSessionOrchestration_1_0_86 \} from "\.\/orchestration_1_0_86\/index\.js";/);
-    assert.match(registry, /import \{ durableSessionOrchestration_1_0_1000 \} from "\.\/orchestration\/index\.js";/);
     assert.match(registry, /\{ version: "1\.0\.86", handler: durableSessionOrchestration_1_0_86 \}/);
-    assert.match(registry, /\{ version: DURABLE_SESSION_LATEST_VERSION, handler: durableSessionOrchestration_1_0_1000 \}/);
-    assert.ok(read("orchestration-version.ts").includes('export const DURABLE_SESSION_LATEST_VERSION = "1.0.1000";'));
 });
 
 test("frozen 1.0.86 names its version as a literal and continues as new to the live latest", () => {
@@ -121,9 +121,9 @@ const frozenHashes = {
     "workflow-turn-failure.ts": "8f1f412f4caba5c7f3b5a4f688160d8425cd1548bcbb5b046066705824b7474a",
 };
 
-test("frozen 1.0.86 has exactly its files", () => {
+test("frozen 1.0.86 has exactly its files, as frozen 1.0.1000 does", () => {
     assert.deepEqual(tsFiles(FROZEN), Object.keys(frozenHashes).sort());
-    assert.deepEqual(tsFiles("orchestration"), [...tsFiles(FROZEN), "proxy-contract.ts"].sort());
+    assert.deepEqual(tsFiles("orchestration_1_0_1000"), tsFiles(FROZEN));
 });
 
 for (const [name, hash] of Object.entries(frozenHashes)) {
@@ -140,17 +140,17 @@ test("frozen 1.0.86 is frozen 1.0.85 but for the spawn's workspace selection (ag
     assert.doesNotMatch(read("orchestration_1_0_85/agents.ts"), /applySessionWorkspaceSelection/);
 });
 
-test("frozen 1.0.86 keeps upstream's routing and busy policy; only the live 1.0.1000 has this fork's owner routing", () => {
+test("frozen 1.0.86 keeps upstream's routing and busy policy; this fork's owner routing came with 1.0.1000", () => {
     for (const name of Object.keys(frozenHashes)) {
         assert.doesNotMatch(read(`${FROZEN}/${name}`), /ownerTag|requestOwnerCapacity|workspaceBusyFastRelease|sessionRouting/, name);
     }
     const agents = read(`${FROZEN}/agents.ts`);
     assert.equal(agents.match(/yield runtime\.session\.destroy\(\);/g)?.length, 3, "complete, cancel and the failed shutdown destroy without a cap");
     assert.match(read(`${FROZEN}/turn.ts`), /if \(failures\.count >= 2 && state\.blobEnabled\) \{/);
-    // The live tree is where owner routing lives.
-    assert.match(read("orchestration/turn.ts"), /requestOwnerCapacity/);
-    assert.match(read("orchestration/state.ts"), /export function sessionRouting\(/);
-    assert.match(read("orchestration/agents.ts"), /const childRouting = agentIsSystem \? undefined : createdSessionRouting\(runtime\.options\);/);
+    // 1.0.1000 is where owner routing came in.
+    assert.match(read("orchestration_1_0_1000/turn.ts"), /requestOwnerCapacity/);
+    assert.match(read("orchestration_1_0_1000/state.ts"), /export function sessionRouting\(/);
+    assert.match(read("orchestration_1_0_1000/agents.ts"), /const childRouting = agentIsSystem \? undefined : createdSessionRouting\(runtime\.options\);/);
 });
 
 /** The modules the frozen copy imports: shared ones and its own files, never the live orchestration or another version. */
@@ -190,8 +190,9 @@ test("only the registry imports the frozen 1.0.86 copy", () => {
 // spawnChildSession, whose arguments Duroxide compares on replay. The digests below
 // were recorded with frozen 1.0.86, whose agents.ts is byte-identical to upstream's
 // live agents.ts at tag v0.8.13, in the cases of orchestration-freeze-1-0-85.test.mjs.
-// For an untagged session the live 1.0.1000 schedules the same bytes; for an
-// owner-tagged one, the child's routing is added after the title lock.
+// For an untagged session 1.0.1000 schedules the same bytes; for an owner-tagged
+// one, the child's routing is added after the title lock. The live 1.0.1001 keeps
+// 1.0.1000's agents.ts (orchestration-freeze-1-0-1000.test.mjs).
 
 /** Drive one spawn and return the arguments of the two activities it schedules. */
 function spawnInputs(handler, config, action, options = { nestingLevel: 1 }) {
@@ -234,8 +235,8 @@ const OWNER = "owner.0b7c6f53-4d3e-4c0f-9f4e-2f6c1f0a9d11";
 for (const [name, { config, action, v0813 }] of Object.entries(recorded)) {
     test(`replay: ${name}: frozen 1.0.86 schedules the recorded inputs, and so does 1.0.1000 for an untagged session`, () => {
         assert.equal(digest(spawnInputs(frozenSpawn, config, action)), v0813, "frozen 1.0.86 differs from its recording");
-        assert.equal(digest(spawnInputs(liveSpawn, config, action)), v0813, "1.0.1000 changes an untagged session's spawn");
-        const tagged = spawnInputs(liveSpawn, config, action, { nestingLevel: 1, ownerTag: OWNER, workspaceBusyFastRelease: true });
+        assert.equal(digest(spawnInputs(spawn1000, config, action)), v0813, "1.0.1000 changes an untagged session's spawn");
+        const tagged = spawnInputs(spawn1000, config, action, { nestingLevel: 1, ownerTag: OWNER, workspaceBusyFastRelease: true });
         const untagged = spawnInputs(frozenSpawn, config, action);
         assert.deepEqual(tagged.captureSpawnTools, untagged.captureSpawnTools);
         assert.deepEqual(tagged.spawnChildSession.slice(0, -1), untagged.spawnChildSession, "the child's routing comes after the title lock");

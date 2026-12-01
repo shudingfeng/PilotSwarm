@@ -7,9 +7,10 @@
  * migration there yet.
  *
  * Orchestration versions follow the same rule: this fork's take a patch number from 1000 up, after every upstream
- * version, each built on the upstream version FORK_ORCHESTRATION_BASES names, and the latest is this fork's, built on
- * upstream's latest. test/unit/orchestration-gate-parity.test.mjs checks that every version gate answers for a fork
- * version as for its base.
+ * version, each built on the version FORK_ORCHESTRATION_BASES names: an upstream version, or this fork's version before
+ * it for a change of the fork's own, so following the bases ends at a registered upstream version. The latest is this
+ * fork's, and its bases end at upstream's latest. test/unit/orchestration-gate-parity.test.mjs checks that every version
+ * gate answers for a fork version as for its base and as for that upstream version.
  *
  * Run: node --test test/unit/fork-migrations.test.mjs (after npm run build)
  */
@@ -93,7 +94,25 @@ function compareVersions(a, b) {
     return 0;
 }
 
-test("orchestration: upstream's versions in order, then this fork's from patch 1000, each built on a registered upstream version", () => {
+/**
+ * The upstream version that a fork version is built on in the end: its base, or, when its base is an earlier fork version
+ * (a change of the fork's own), that version's, and so on. Every base on the way is registered, upstream or this fork's
+ * and earlier than the version built on it.
+ */
+function upstreamRoot(version, upstream, fork, bases = FORK_ORCHESTRATION_BASES) {
+    let current = version;
+    for (let steps = 0; steps <= fork.length; steps += 1) {
+        const base = bases[current];
+        assert.ok(typeof base === "string", `fork ${current} has a base`);
+        assert.ok(compareVersions(base, current) < 0, `fork ${current} is built on ${base}, an earlier version`);
+        if (upstream.includes(base)) return base;
+        assert.ok(fork.includes(base), `fork ${current}'s base, ${base}, is a registered version`);
+        current = base;
+    }
+    assert.fail(`${version}'s bases never reach an upstream version`);
+}
+
+test("orchestration: upstream's versions in order, then this fork's from patch 1000, each built on a registered version whose bases end at a registered upstream version", () => {
     const versions = DURABLE_SESSION_ORCHESTRATION_REGISTRY.map(entry => entry.version);
     versions.forEach((version, i) => {
         if (i > 0) assert.ok(compareVersions(version, versions[i - 1]) > 0, `${version} follows ${versions[i - 1]}`);
@@ -105,19 +124,36 @@ test("orchestration: upstream's versions in order, then this fork's from patch 1
     for (const version of fork) assert.ok(versionNumbers(version)[2] >= 1000, `${version}, after a fork version, has a patch of at least 1000`);
     assert.deepEqual(Object.keys(FORK_ORCHESTRATION_BASES).sort(), [...fork].sort(), "the base table names exactly the registered fork versions");
     fork.forEach((version, i) => {
-        const base = FORK_ORCHESTRATION_BASES[version];
-        assert.ok(upstream.includes(base), `fork ${version}'s base, ${base}, is a registered upstream version`);
-        if (i > 0) assert.ok(compareVersions(base, FORK_ORCHESTRATION_BASES[fork[i - 1]]) >= 0, `fork ${version} is based on ${base}, before ${fork[i - 1]}'s base`);
+        const root = upstreamRoot(version, upstream, fork);
+        if (i > 0) {
+            const previousRoot = upstreamRoot(fork[i - 1], upstream, fork);
+            assert.ok(compareVersions(root, previousRoot) >= 0, `fork ${version} is built on ${root}, before ${fork[i - 1]}'s ${previousRoot}`);
+        }
     });
     // The latest is the highest registered version, this fork's, and built on upstream's latest.
     assert.equal(versions.at(-1), DURABLE_SESSION_LATEST_VERSION);
     assert.ok(versionNumbers(DURABLE_SESSION_LATEST_VERSION)[2] >= 1000);
-    assert.equal(FORK_ORCHESTRATION_BASES[DURABLE_SESSION_LATEST_VERSION], upstream.at(-1));
+    assert.equal(upstreamRoot(DURABLE_SESSION_LATEST_VERSION, upstream, fork), upstream.at(-1));
 });
 
-test("orchestration: owner routing is this fork's 1.0.1000, on upstream's 1.0.86", () => {
-    assert.equal(DURABLE_SESSION_LATEST_VERSION, "1.0.1000");
-    assert.deepEqual({ ...FORK_ORCHESTRATION_BASES }, { "1.0.1000": "1.0.86" });
+test("orchestration: conditional question answers are this fork's 1.0.1001, on its 1.0.1000 (owner routing, on upstream's 1.0.86)", () => {
+    assert.equal(DURABLE_SESSION_LATEST_VERSION, "1.0.1001");
+    assert.deepEqual({ ...FORK_ORCHESTRATION_BASES }, { "1.0.1000": "1.0.86", "1.0.1001": "1.0.1000" });
+});
+
+test("orchestration: a base that isn't registered or earlier, or bases that never reach upstream, are refused", () => {
+    const upstream = ["1.0.85", "1.0.86"];
+    const fork = ["1.0.1000", "1.0.1001"];
+    assert.equal(upstreamRoot("1.0.1001", upstream, fork, { "1.0.1000": "1.0.86", "1.0.1001": "1.0.1000" }), "1.0.86");
+    assert.equal(upstreamRoot("1.0.1001", upstream, fork, { "1.0.1000": "1.0.86", "1.0.1001": "1.0.86" }), "1.0.86");
+    for (const bases of [
+        { "1.0.1000": "1.0.86", "1.0.1001": "1.0.1002" }, // a later version
+        { "1.0.1000": "1.0.86", "1.0.1001": "1.0.999" }, // not registered
+        { "1.0.1000": "1.0.86" }, // no base
+        { "1.0.1000": "1.0.1001", "1.0.1001": "1.0.1000" }, // a cycle
+    ]) {
+        assert.throws(() => upstreamRoot("1.0.1001", upstream, fork, bases), assert.AssertionError, JSON.stringify(bases));
+    }
 });
 
 test("orchestration: every registered version continues as new to the latest", () => {

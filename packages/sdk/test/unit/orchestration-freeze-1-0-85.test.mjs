@@ -12,9 +12,9 @@
  * routing contract ("tool-composition-v1"). It is not a copy of the tree that carried the
  * 1.0.86 change under the 1.0.85 name.
  *
- * In this fork, 1.0.86 is frozen too (orchestration_1_0_86/, upstream's 1.0.86 tree) and
- * the live tree is this fork's 1.0.1000 (orchestration-freeze-1-0-86.test.mjs), so the
- * 1.0.86 side of the cases below runs the frozen 1.0.86 copy.
+ * In this fork, 1.0.86 is frozen too (orchestration_1_0_86/, upstream's 1.0.86 tree), and so
+ * is this fork's 1.0.1000 (orchestration-freeze-1-0-86 and -1-0-1000.test.mjs); the live tree
+ * is its 1.0.1001. So the 1.0.86 side of the cases below runs the frozen 1.0.86 copy.
  *
  * Freeze obligation (formal binding): the frozen copy never imports the live contract
  * constant (orchestration/proxy-contract.ts). If the constant changes for a later
@@ -54,12 +54,12 @@ function importsOf(text) {
         .map(match => match[1] ?? match[2] ?? match[3]);
 }
 
-test("the registry keeps 1.0.85 frozen, and 1.0.86 and this fork's latest follow it", () => {
+test("the registry keeps 1.0.85 frozen, and 1.0.86, this fork's 1.0.1000 and its latest follow it", () => {
     const frozen = DURABLE_SESSION_ORCHESTRATION_REGISTRY.filter(entry => entry.version === "1.0.85");
     assert.equal(frozen.length, 1);
     assert.equal(frozen[0].handler.name, "durableSessionOrchestration_1_0_85");
     const versions = DURABLE_SESSION_ORCHESTRATION_REGISTRY.map(entry => entry.version);
-    assert.deepEqual(versions.slice(versions.indexOf("1.0.85")), ["1.0.85", "1.0.86", DURABLE_SESSION_LATEST_VERSION]);
+    assert.deepEqual(versions.slice(versions.indexOf("1.0.85")), ["1.0.85", "1.0.86", "1.0.1000", DURABLE_SESSION_LATEST_VERSION]);
     const latest = DURABLE_SESSION_ORCHESTRATION_REGISTRY.at(-1);
     assert.notEqual(latest.handler, frozen[0].handler);
     const registry = read("orchestration-registry.ts");

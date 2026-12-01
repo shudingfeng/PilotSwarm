@@ -6,7 +6,7 @@
  *   3. Compiles `pilotswarm-sdk` (`npm run build --workspace=pilotswarm-sdk`).
  *   4. Imports the compiled legacy-enabled SDK and proves real 1.0.47 (using
  *      restored legacy lifecycle activities) and 1.0.64 sessions execute turns
- *      and upgrade cleanly onto the latest (this fork's 1.0.1000) via versionedContinueAsNew on real PG/Duroxide.
+ *      and upgrade cleanly onto the latest (this fork's 1.0.1001) via versionedContinueAsNew on real PG/Duroxide.
  *
  * The archive branch exists only upstream (this fork's origin has none), so the archive commit comes from the
  * upstream remote when present, or else from the repository the SDK's retired-version error names.

@@ -2,9 +2,10 @@
  * Formal audit R1 (pse/wfv2/formal/latest-1083): every registered session orchestration version resolves to its own
  * module, exactly. 1.0.82 is a frozen copy (orchestration_1_0_82/, which names itself "1.0.82" and stamps that literal
  * as a continue-as-new's source version; audit R2), and so are 1.0.83 to 1.0.86 (orchestration_1_0_83/ to
- * orchestration_1_0_86/, each frozen when the next version opened). 1.0.1000, the latest (this fork's version: upstream's
- * 1.0.86 plus owner routing), is the live tree (orchestration/). Registering the live tree's code under a frozen
- * version, or a frozen copy's under the latest, would hand in-flight histories the wrong handler.
+ * orchestration_1_0_86/, each frozen when the next version opened) and this fork's 1.0.1000 (upstream's 1.0.86 plus owner
+ * routing, in orchestration_1_0_1000/). 1.0.1001, the latest (this fork's 1.0.1000 plus conditional question answers),
+ * is the live tree (orchestration/). Registering the live tree's code under a frozen version, or a frozen copy's under
+ * the latest, would hand in-flight histories the wrong handler.
  *
  * Run: node --test test/unit/orchestration-registry-modules.test.mjs (after npm run build).
  */
@@ -24,7 +25,7 @@ import {
 
 const DIST = new URL("../../dist/", import.meta.url);
 const SRC = new URL("../../src/", import.meta.url);
-const FROZEN = ["1.0.82", "1.0.83", "1.0.84", "1.0.85", "1.0.86"];
+const FROZEN = ["1.0.82", "1.0.83", "1.0.84", "1.0.85", "1.0.86", "1.0.1000"];
 
 /** The module a version's code lives in: the live tree for the latest; else its own file (to 1.0.51) or directory. */
 function moduleOf(version) {
@@ -33,11 +34,11 @@ function moduleOf(version) {
     return existsSync(new URL(`${name}/index.js`, DIST)) ? `${name}/index.js` : `${name}.js`;
 }
 
-test("each registered version is its own module's handler, exactly; the latest (1.0.1000) is the live tree; 1.0.82 to 1.0.86 frozen copies", async () => {
-    assert.equal(DURABLE_SESSION_LATEST_VERSION, "1.0.1000");
+test("each registered version is its own module's handler, exactly; the latest (1.0.1001) is the live tree; 1.0.82 to 1.0.86 and 1.0.1000 frozen copies", async () => {
+    assert.equal(DURABLE_SESSION_LATEST_VERSION, "1.0.1001");
     assert.equal(DURABLE_SESSION_COMPATIBILITY_FLOOR_VERSION, "1.0.82");
     const versions = DURABLE_SESSION_ORCHESTRATION_REGISTRY.map(entry => entry.version);
-    assert.deepEqual(versions, ["1.0.82", "1.0.83", "1.0.84", "1.0.85", "1.0.86", "1.0.1000"]);
+    assert.deepEqual(versions, ["1.0.82", "1.0.83", "1.0.84", "1.0.85", "1.0.86", "1.0.1000", "1.0.1001"]);
     assert.equal(new Set(versions).size, versions.length, "no version is registered twice");
     assert.equal(versions.at(-1), DURABLE_SESSION_LATEST_VERSION);
     for (const { version, handler } of DURABLE_SESSION_ORCHESTRATION_REGISTRY) {
@@ -54,7 +55,7 @@ test("each registered version is its own module's handler, exactly; the latest (
             frozen[`durableSessionOrchestration_${name}`], version);
         assert.equal(`durableSessionOrchestration_${name}` in live, false, `the live tree is not ${version}`);
     }
-    assert.equal(DURABLE_SESSION_ORCHESTRATION_REGISTRY.at(-1).handler, live.durableSessionOrchestration_1_0_1000);
+    assert.equal(DURABLE_SESSION_ORCHESTRATION_REGISTRY.at(-1).handler, live.durableSessionOrchestration_1_0_1001);
 
     const sentinelVersions = DURABLE_SESSION_RETIRED_ORCHESTRATION_SENTINELS.map(entry => entry.version);
     assert.equal(sentinelVersions[0], DURABLE_SESSION_RETIRED_MIN_VERSION);
@@ -65,7 +66,7 @@ test("each registered version is its own module's handler, exactly; the latest (
     }
 });
 
-test("audit R2: frozen 1.0.82 to 1.0.86 name themselves with their literal and stamp it as a continue-as-new's source version", () => {
+test("audit R2: frozen 1.0.82 to 1.0.86 and 1.0.1000 name themselves with their literal and stamp it as a continue-as-new's source version", () => {
     for (const version of FROZEN) {
         const dir = `orchestration_${version.replaceAll(".", "_")}`;
         const runtime = readFileSync(new URL(`${dir}/runtime.ts`, SRC), "utf8").replace(/\r\n/g, "\n");

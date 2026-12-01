@@ -7,11 +7,12 @@
  *   frozen in orchestration_1_0_83/, as v0.8.11 released it; its tree is the
  *   frozen 1.0.82 plus the intake files. The tests read that frozen tree. The
  *   later versions keep the intake whole: 1.0.84 (tool composition), 1.0.85
- *   (durable titles) and 1.0.86 (a spawned child's workspace selection) are
- *   frozen, and the latest, this fork's 1.0.1000 (the live tree, which only the
- *   registry and the orchestration.ts shim import), is 1.0.86 plus owner routing
- *   (docs/proposals/windows-worker-pool.md, U18); the tests below that read the
- *   live tree cover it.
+ *   (durable titles), 1.0.86 (a spawned child's workspace selection) and this
+ *   fork's 1.0.1000 (1.0.86 plus owner routing, docs/proposals/windows-worker-pool.md,
+ *   U18) are frozen, and the latest, this fork's 1.0.1001 (the live tree, which
+ *   only the registry and the orchestration.ts shim import), is 1.0.1000 plus
+ *   conditional question answers; the tests below that read the 1.0.1000 and
+ *   live trees cover them.
  * - Every continue-as-new of 1.0.83 goes through versionedContinueAsNew:
  *   each call site is listed below, and nothing else calls the context's
  *   continue-as-new. Driven with a fake context, it carries the intake state
@@ -137,7 +138,7 @@ const VALID = carried({ queue: [unclaimed(1), held(2, TEXT_A)], invocation: boun
 // ─── Inactive ────────────────────────────────────────────────
 
 test("1.0.83 has its frozen replay tree; only the registry and the orchestration.ts shim import the live tree", () => {
-    // The latest version is pinned by its own freeze test (orchestration-freeze-1-0-86.test.mjs: 1.0.1000).
+    // The latest version is pinned by its own freeze test (orchestration-freeze-1-0-1000.test.mjs: 1.0.1001).
     assert.notEqual(DURABLE_SESSION_LATEST_VERSION, "1.0.83");
     const latest = DURABLE_SESSION_ORCHESTRATION_REGISTRY.at(-1);
     assert.deepEqual([latest.version, latest.handler.name],
@@ -474,9 +475,9 @@ test("1.0.83 (orchestration_1_0_83/) is the frozen 1.0.82 plus the intake: the f
 });
 
 /**
- * The lines of the frozen 1.0.86 that the latest, 1.0.1000, does not keep, by file: owner routing's (U18). Each session
- * proxy now takes the session's routing (and, in the live tree, names the turns' contract by its constant, proxy-contract.ts,
- * where the frozen copy has the literal); the destroys are capped for an owner-tagged session; a set-workspace check is
+ * The lines of the frozen 1.0.86 that this fork's 1.0.1000 (frozen too) does not keep, by file: owner routing's (U18).
+ * Each session proxy now takes the session's routing (both frozen copies name the turns' contract by its literal, so the
+ * manager proxy's line is the same in both); the destroys are capped for an owner-tagged session; a set-workspace check is
  * raced against its cap; a child's spawn passes its routing; the workspace retry takes the fast busy schedule, and a hold
  * that is no failure keeps its step; and the version and its handler's name. Upstream's 1.0.86 spawn (a child's workspace
  * selection) is in both trees.
@@ -501,7 +502,6 @@ const DROPPED_FROM_86 = {
     "runtime.ts": [
         'export const CURRENT_ORCHESTRATION_VERSION = "1.0.86";',
         '        runtime.session = createSessionProxy(runtime.ctx, input.sessionId, state.affinityKey, state.config, "tool-composition-v1");',
-        '    const manager = createSessionManagerProxy(ctx, "tool-composition-v1", { childResultProvenance: true });',
         '    const session = createSessionProxy(ctx, input.sessionId, state.affinityKey, state.config, "tool-composition-v1");',
     ],
     "state.ts": [
@@ -526,18 +526,18 @@ const DROPPED_FROM_86 = {
     ],
 };
 
-test("1.0.1000 keeps 1.0.83's intake whole: 1.0.86's files plus the contract module, the intake's and queue.ts unchanged, no turn-control-v1", () => {
+test("1.0.1000 keeps 1.0.83's intake whole: 1.0.86's files, the intake's and queue.ts unchanged, no turn-control-v1; so does the live 1.0.1001", () => {
     const V86 = "orchestration_1_0_86";
-    assert.deepEqual(tsFilesLive("orchestration"), [...tsFilesLive(V86), "proxy-contract.ts"].sort());
-    assert.equal(readLive("orchestration/proxy-contract.ts"), 'export const LIVE_SESSION_PROXY_CONTRACT = "tool-composition-v1";\n');
+    const V1000 = "orchestration_1_0_1000";
+    assert.deepEqual(tsFilesLive(V1000), tsFilesLive(V86));
     for (const name of ["intake-machine.ts", "intake-state.ts", "intake-wiring.ts", "workflow-turn-failure.ts", "queue.ts", "utils.ts"]) {
-        const live = name === "utils.ts" ? withFrozenAuthHint(readLive(`orchestration/${name}`), readLive(`${V83}/${name}`)) : readLive(`orchestration/${name}`);
-        assert.equal(live, readLive(`${V83}/${name}`), name);
+        const frozen1000 = name === "utils.ts" ? withFrozenAuthHint(readLive(`${V1000}/${name}`), readLive(`${V83}/${name}`)) : readLive(`${V1000}/${name}`);
+        assert.equal(frozen1000, readLive(`${V83}/${name}`), name);
         assert.equal(readLive(`${V86}/${name}`), readLive(`${V83}/${name}`), name);
     }
     for (const name of tsFilesLive(V86)) {
-        assert.ok(!readLive(`orchestration/${name}`).includes('"turn-control-v1"'), `${name} names the turn-control contract`);
-        const dropped = linesOnly(readLive(`${V86}/${name}`), readLive(`orchestration/${name}`));
+        assert.ok(!readLive(`${V1000}/${name}`).includes('"turn-control-v1"'), `${name} names the turn-control contract`);
+        const dropped = linesOnly(readLive(`${V86}/${name}`), readLive(`${V1000}/${name}`));
         if (name === "index.ts") {
             // Its comment and the handler's name only.
             assert.ok(dropped.every(line => /^ \* |^export function\* durableSessionOrchestration_1_0_86\($/.test(line)), dropped.join("\n"));
@@ -546,11 +546,20 @@ test("1.0.1000 keeps 1.0.83's intake whole: 1.0.86's files plus the contract mod
         const expected = name === "utils.ts" ? authHintLines(readLive(`${V86}/${name}`)) : DROPPED_FROM_86[name] ?? [];
         assert.deepEqual(dropped, expected, name);
     }
-    // The intake's continue-as-new guard, its due-write race and the failed-turn report stay in the live loop.
-    const runtime = readLive("orchestration/runtime.ts");
-    assert.ok(runtime.includes(HISTORY_CHECK_83));
-    assert.ok(runtime.includes("        if (intakeDueAtMs(state.intake) !== null) continue; // 1.0.83: drain will race the intake's due write\n"));
-    assert.ok(runtime.includes("    yield* settleWorkflowTurnFailure(runtime);\n"));
+    // The intake's continue-as-new guard, its due-write race and the failed-turn report stay in the loop, 1.0.1000's and the
+    // live one's. The live 1.0.1001 keeps the intake's files whole; its queue.ts adds only the conditional answers
+    // (orchestration-freeze-1-0-1000.test.mjs).
+    for (const runtime of [readLive(`${V1000}/runtime.ts`), readLive("orchestration/runtime.ts")]) {
+        assert.ok(runtime.includes(HISTORY_CHECK_83));
+        assert.ok(runtime.includes("        if (intakeDueAtMs(state.intake) !== null) continue; // 1.0.83: drain will race the intake's due write\n"));
+        assert.ok(runtime.includes("    yield* settleWorkflowTurnFailure(runtime);\n"));
+    }
+    for (const name of ["intake-machine.ts", "intake-state.ts", "intake-wiring.ts", "workflow-turn-failure.ts"]) {
+        assert.equal(readLive(`orchestration/${name}`), readLive(`${V83}/${name}`), name);
+    }
+    for (const name of tsFilesLive("orchestration")) {
+        assert.ok(!readLive(`orchestration/${name}`).includes('"turn-control-v1"'), `live ${name} names the turn-control contract`);
+    }
 });
 
 // ─── Every continue-as-new goes through versionedContinueAsNew ──
