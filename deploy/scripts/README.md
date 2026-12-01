@@ -216,6 +216,12 @@ split-step runs (e.g. `worker dev --steps manifests` without first running
 `--steps bicep` in the same process) fail fast with a clear "unresolved
 placeholder" error directing you to run a prior `--steps bicep`.
 
+### Optional: managed NFS workspaces
+
+The [managed NFS workspace profile](../providers/azure/managed-workspaces.md)
+mounts pre-provisioned retained claims in Linux pods without the legacy
+attacher. Storage provisioning and writer handoff are separate operator steps.
+
 ### Optional: Windows worker pool
 
 `WIN_WORKERS_ENABLED=true` adds a pool of Windows worker VMs to the stamp.

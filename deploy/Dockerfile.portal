@@ -87,6 +87,7 @@ COPY packages/sdk/examples/worker.js ./packages/sdk/examples/
 # only agents it loads itself, so the workspaces component adds this folder to
 # PLUGIN_DIRS; see deploy/providers/azure/gitops/portal/components/workspaces.
 COPY packages/sdk/examples/repo-workspaces/plugin/ ./packages/sdk/examples/repo-workspaces/plugin/
+COPY packages/sdk/examples/repo-workspaces/managed-workspace-mounts.mjs ./packages/sdk/examples/repo-workspaces/
 
 # horizon-store built output + runtime-read migrations (sibling layout: the
 # migrator resolves ../../migrations from dist/src/).

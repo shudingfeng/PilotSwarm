@@ -15,7 +15,7 @@
 import { readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { deploysPostgres } from "./database-env.mjs";
-import { workspacesEnabled } from "./workspaces.mjs";
+import { legacyWorkspaceAttacherEnabled, workspacesEnabled } from "./workspaces.mjs";
 import { aksEntraIdAuth, userPoolMinCount } from "./aks-env.mjs";
 import { policyRestrictedParameters, winWorkerParameters } from "../../providers/azure/lib/bicep-parameters.mjs";
 
@@ -43,6 +43,7 @@ const PLACEHOLDER_RE = /\$\{([A-Z_][A-Z0-9_]*)\}/g;
 const NORMALIZED_KEYS = {
   DEPLOY_POSTGRES: deploysPostgres,
   WORKSPACES_ENABLED: workspacesEnabled,
+  LEGACY_WORKSPACE_ATTACHER_ENABLED: legacyWorkspaceAttacherEnabled,
   USER_POOL_MIN_COUNT: userPoolMinCount,
   AKS_ENTRA_ID_AUTH: aksEntraIdAuth,
 };

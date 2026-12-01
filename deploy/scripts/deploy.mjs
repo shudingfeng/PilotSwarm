@@ -32,7 +32,7 @@ import { seedSecrets } from "./lib/seed-secrets.mjs";
 import { SERVICE_IMAGE_INFO, SERVICE_TO_MODULES, ALL_SEQUENCE, ALL_MODE_MODULES } from "./lib/service-info.mjs";
 import { validateRequiredEnv, applyStubKeys } from "./lib/overlay-contracts.mjs";
 import { resolveDatabaseSecretVersions } from "./lib/database-secrets.mjs";
-import { WORKSPACES_SERVICE, workspacesEnabled } from "./lib/workspaces.mjs";
+import { WORKSPACES_SERVICE, managedWorkspaces, workspacesEnabled } from "./lib/workspaces.mjs";
 import { aksEntraIdAuth, policyRestricted, winWorkersEnabled, DISK_CONTROLLER_SERVICE } from "./lib/aks-env.mjs";
 import { coordinationHostSequence, workerImageBuildArgs } from "./lib/coordination-host.mjs";
 import { beforeBicep as policyRestrictedBeforeBicep, afterBicep as policyRestrictedAfterBicep } from "../providers/azure/deploy-steps/policy-restricted.mjs";
@@ -43,6 +43,7 @@ import {
   beforeWorkerManifests as winWorkersBeforeWorkerManifests,
 } from "../providers/azure/deploy-steps/win-workers.mjs";
 import { runStagedDbRoleJob } from "../providers/azure/deploy-steps/db-role-job.mjs";
+import { beforeManagedWorkspaceManifests } from "../providers/azure/deploy-steps/managed-workspaces.mjs";
 
 // ───────────────────────── Arg parsing ─────────────────────────
 
@@ -247,6 +248,7 @@ async function runStage(name, ctx) {
       });
       return;
     case "manifests": {
+      await beforeManagedWorkspaceManifests({ ...ctx, config: managedWorkspaces(ctx.env) });
       if (ctx.service === "worker" || ctx.service === "portal") {
         resolveDatabaseSecretVersions(ctx.env);
       }
@@ -370,6 +372,7 @@ async function main() {
   //
   // lib/stamp-env.mjs does all three, for the operator commands too.
   const env = loadStampEnv(envName, { region });
+  managedWorkspaces(env);
 
   // 4) Preflight CLIs (EC-1)
   assertCli("az", "https://aka.ms/azcli (winget install Microsoft.AzureCLI / brew install azure-cli)");

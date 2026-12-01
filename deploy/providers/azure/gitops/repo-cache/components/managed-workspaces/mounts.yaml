@@ -1,0 +1,89 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: repo-cache
+  annotations:
+    pilotswarm.dev/workspace-storage-backend: managed-nfs
+spec:
+  replicas: 1
+  template:
+    spec:
+      automountServiceAccountToken: false
+      nodeSelector:
+        kubernetes.io/os: linux
+        pilotswarm.dev/pool: workspace-writer
+      tolerations:
+        - $patch: replace
+        - key: pilotswarm.dev/workspace-writer
+          operator: Equal
+          value: "true"
+          effect: NoSchedule
+      initContainers:
+        - name: layout
+          $patch: delete
+      containers:
+        - name: nfs
+          $patch: delete
+        - name: repo-service
+          command: ["node", "managed-repo-service.mjs"]
+          securityContext:
+            runAsUser: 0
+            runAsGroup: 0
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop: ["ALL"]
+              add: ["SETUID", "SETGID"]
+            seccompProfile:
+              type: RuntimeDefault
+          env:
+            - name: REPO_SERVICE_STATE_FILE
+              value: /var/lib/repo-service/state.json
+            - name: PS_WORKSPACE_NFS_LAYOUT_ID
+              value: __WORKSPACES_NFS_LAYOUT_ID__
+          volumeMounts:
+            - mountPath: /ws
+              $patch: delete
+            - name: workspace-a
+              mountPath: /ws/a
+            - name: workspace-private
+              mountPath: /var/lib/repo-service
+      volumes:
+        - name: data
+          $patch: delete
+        - name: nfs-root
+          $patch: delete
+        - name: exports
+          $patch: delete
+        - name: workspace-a
+          persistentVolumeClaim:
+            claimName: __WORKSPACES_NFS_REPO_CLAIM__
+        - name: workspace-private
+          persistentVolumeClaim:
+            claimName: __WORKSPACES_NFS_PRIVATE_CLAIM__
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: repo-cache
+spec:
+  ports:
+    - $patch: replace
+    - name: http
+      protocol: TCP
+      port: 8080
+      targetPort: 8080
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: repo-cache
+spec:
+  ingress:
+    - ports:
+        - protocol: TCP
+          port: 8080
+      from:
+        - podSelector:
+            matchLabels:
+              app.kubernetes.io/name: pilotswarm
+              app.kubernetes.io/component: worker

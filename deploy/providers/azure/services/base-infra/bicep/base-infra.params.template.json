@@ -48,7 +48,7 @@
       "value": ${USER_POOL_MIN_COUNT}
     },
     "repoCachePoolEnabled": {
-      "value": ${WORKSPACES_ENABLED}
+      "value": ${LEGACY_WORKSPACE_ATTACHER_ENABLED}
     },
     "aksEntraIdAuthEnabled": {
       "value": ${AKS_ENTRA_ID_AUTH}

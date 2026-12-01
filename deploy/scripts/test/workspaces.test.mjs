@@ -12,9 +12,25 @@ import { join } from "node:path";
 import { tmpdir } from "node:os";
 import { REPO_ROOT } from "../lib/common.mjs";
 import { stageManifests } from "../lib/stage-manifests.mjs";
-import { workspacesEnabled, WORKSPACES_ENV_DEFAULTS } from "../lib/workspaces.mjs";
+import { checkManagedWorkspaceClaims } from "../../providers/azure/deploy-steps/managed-workspaces.mjs";
+import {
+  legacyWorkspaceAttacherEnabled,
+  managedWorkspaces,
+  workspacesEnabled,
+  WORKSPACES_ENV_DEFAULTS,
+} from "../lib/workspaces.mjs";
 
 const COMPONENT_LINE = "  - ../../components/workspaces";
+const managedEnv = {
+  WORKSPACES_ENABLED: "true",
+  WORKSPACES_STORAGE_BACKEND: "managed-nfs",
+  WORKSPACES_NFS_ISOLATION_CONFIRMED: "true",
+  WORKSPACES_NFS_LAYOUT_ID: "a0b1c2d3-0123-4567-89ab-cdef12345678",
+  WORKSPACES_NFS_REPO_CLAIM: "example-repos",
+  WORKSPACES_NFS_HOME_CLAIM: "example-home",
+  WORKSPACES_NFS_SHARED_CLAIM: "example-shared",
+  WORKSPACES_NFS_PRIVATE_CLAIM: "example-private",
+};
 const PORTAL_OVERLAYS = [
   ["afd", "letsencrypt", "afd-letsencrypt"],
   ["afd", "akv", "afd-akv"],
@@ -95,7 +111,7 @@ function render(t, overlayDir) {
   const json = spawnSync("kubectl", ["annotate", "--local", "-f", "-", "-o", "json", "pilotswarm.dev/render-probe-"], {
     ...opts,
     input: built.stdout,
-    env: { ...process.env, KUBECONFIG: "/dev/null" },
+    env: { ...process.env, KUBECONFIG: process.platform === "win32" ? "NUL" : "/dev/null" },
   });
   assert.equal(json.status, 0, json.stderr);
   const items = json.stdout.trim().split(/\n(?=\{\n)/).map((text) => JSON.parse(text));
@@ -118,6 +134,172 @@ test("workspacesEnabled: only true and false, default off", () => {
   // A typo must not silently mean "off".
   assert.throws(() => workspacesEnabled({ WORKSPACES_ENABLED: "yes" }), /WORKSPACES_ENABLED must be true or false/);
   assert.throws(() => workspacesEnabled({ WORKSPACES_ENABLED: "1" }), /WORKSPACES_ENABLED must be true or false/);
+});
+
+test("managed-nfs is opt-in and rejects an unsafe or incomplete selection", () => {
+  assert.equal(managedWorkspaces({}), null);
+  assert.equal(legacyWorkspaceAttacherEnabled({ WORKSPACES_ENABLED: "true" }), true);
+  assert.equal(legacyWorkspaceAttacherEnabled({}), false);
+  assert.equal(legacyWorkspaceAttacherEnabled(stampEnv(managedEnv)), false);
+  for (const [extra, expected] of [
+    [{ WORKSPACES_STORAGE_BACKEND: "nfs" }, /WORKSPACES_STORAGE_BACKEND/],
+    [{ WORKSPACES_STORAGE_BACKEND: "legacy" }, /Managed workspace settings require/],
+    [{ WORKSPACES_ENABLED: "false" }, /WORKSPACES_ENABLED=true/],
+    [{ NAMESPACE: "other" }, /NAMESPACE=pilotswarm/],
+    [{ WIN_WORKERS_ENABLED: "true" }, /WIN_WORKERS_ENABLED/],
+    [{ WORKSPACES_NFS_ISOLATION_CONFIRMED: "false" }, /private endpoints and network isolation/],
+    [{ WORKSPACES_NFS_LAYOUT_ID: "invalid" }, /WORKSPACES_NFS_LAYOUT_ID/],
+    [{ WORKSPACES_NFS_SHARED_CLAIM: "bad/name" }, /WORKSPACES_NFS_SHARED_CLAIM/],
+    [{ WORKSPACES_NFS_HOME_CLAIM: "" }, /WORKSPACES_NFS_HOME_CLAIM/],
+    [{ WORKSPACES_NFS_PRIVATE_CLAIM: "example-repos" }, /must be distinct/],
+    [{ WORKSPACES_NFS_PRIVATE_CLAIM: "repo-cache-data" }, /legacy repo-cache-data/],
+  ]) {
+    assert.throws(() => managedWorkspaces(stampEnv({ ...managedEnv, ...extra })), expected);
+  }
+});
+
+test("managed-nfs preflight refuses unretained, aliased or legacy storage before publishing", () => {
+  const config = managedWorkspaces(stampEnv(managedEnv));
+  const objects = new Map();
+  for (const name of ["example-repos", "example-shared", "example-home", "example-private"]) {
+    objects.set(`pvc/${name}`, {
+      metadata: { namespace: "pilotswarm", uid: name },
+      spec: { volumeName: `pv-${name}`, accessModes: ["ReadWriteMany"] },
+      status: { phase: "Bound" },
+    });
+    objects.set(`pv/pv-${name}`, {
+      spec: {
+        accessModes: ["ReadWriteMany"], persistentVolumeReclaimPolicy: "Retain",
+        csi: { driver: "file.csi.azure.com", volumeHandle: name, volumeAttributes: { protocol: "nfs" } },
+        claimRef: { namespace: "pilotswarm", name, uid: name },
+      },
+      status: { phase: "Bound" },
+    });
+  }
+  const check = (service) => checkManagedWorkspaceClaims({
+    config, namespace: "pilotswarm", kubeEnv: { KUBECONFIG: "fixture" }, service,
+    runFn(bin, [command, kind, name], options) {
+      assert.equal(bin, "kubectl");
+      assert.equal(command, "get");
+      assert.equal(options.env.KUBECONFIG, "fixture");
+      const object = objects.get(`${kind}/${name}`);
+      return { stdout: object ? JSON.stringify(object) : "" };
+    },
+  });
+  assert.doesNotThrow(check);
+  const privateVolume = objects.get("pv/pv-example-private");
+  privateVolume.spec.persistentVolumeReclaimPolicy = "Delete";
+  assert.throws(check, /WORKSPACES_NFS_PRIVATE_CLAIM requires its own bound Retain NFS volume/);
+  privateVolume.spec.persistentVolumeReclaimPolicy = "Retain";
+  privateVolume.spec.csi.volumeHandle = "example-repos";
+  assert.throws(check, /its own bound Retain NFS volume/);
+  privateVolume.spec.csi.volumeHandle = "example-private";
+  privateVolume.spec.csi.volumeAttributes.protocol = "smb";
+  assert.throws(check, /its own bound Retain NFS volume/);
+  privateVolume.spec.csi.volumeAttributes.protocol = "nfs";
+  objects.set("pvc/repo-cache-data", {});
+  assert.throws(check, /refuses legacy workspace resources/);
+  objects.delete("pvc/repo-cache-data");
+  objects.set("deployment/repo-cache", {});
+  assert.throws(check, /refuses a backend, writer claim, or layout change/);
+  const writer = {
+    metadata: { annotations: { "pilotswarm.dev/workspace-storage-backend": "managed-nfs" } },
+    spec: { replicas: 1, template: { spec: {
+      volumes: [
+        { name: "workspace-a", persistentVolumeClaim: { claimName: "example-repos" } },
+        { name: "workspace-private", persistentVolumeClaim: { claimName: "example-private" } },
+      ],
+      containers: [{ name: "repo-service", env: [
+        { name: "PS_WORKSPACE_NFS_LAYOUT_ID", value: config.WORKSPACES_NFS_LAYOUT_ID },
+      ] }],
+    } } },
+    status: { replicas: 1 },
+  };
+  objects.set("deployment/repo-cache", writer);
+  assert.doesNotThrow(() => check("worker"));
+  assert.throws(() => check("repo-cache"), /writer must be stopped and fenced offline/);
+  writer.spec.replicas = 0;
+  assert.throws(() => check("repo-cache"), /writer must be stopped and fenced offline/);
+  writer.status.replicas = 0;
+  assert.doesNotThrow(() => check("repo-cache"));
+});
+
+test("managed-nfs mounts only the public data shares directly in the Linux worker and portal, preserving overlays", (t) => {
+  const worker = stage(t, "worker", byoEnv(managedEnv));
+  const w = render(t, join(worker, "overlays/default"));
+  if (!w) return;
+  assert.equal(w["DaemonSet/pilotswarm-attacher"], undefined);
+  const workerDeployment = w["Deployment/copilot-runtime-worker"];
+  assert.ok(byName(container(workerDeployment, "worker").env, "DATABASE_URL")?.valueFrom?.secretKeyRef);
+  assert.equal(envOf(container(workerDeployment, "worker")).ATTACHER_SOCKET, undefined);
+  assert.equal(envOf(container(workerDeployment, "worker")).REPO_SERVICE_URL, "http://repo-cache.pilotswarm.svc.cluster.local:8080");
+  const checkPod = (deployment, cname) => {
+    const spec = deployment.spec.template.spec;
+    const app = container(deployment, cname);
+    const probe = byName(spec.initContainers, "verify-workspaces");
+    assert.equal(probe.image, app.image);
+    assert.equal(spec.nodeSelector["kubernetes.io/os"], "linux");
+    assert.equal(envOf(probe).PS_WORKSPACE_NFS_LAYOUT_ID, managedEnv.WORKSPACES_NFS_LAYOUT_ID);
+    assert.equal(probe.securityContext.runAsUser, 1000);
+    assert.equal(app.securityContext.allowPrivilegeEscalation, false);
+    const volumes = { a: "example-repos", home: "example-home", shared: "example-shared" };
+    for (const [name, claim] of Object.entries(volumes)) {
+      const vol = `workspace-${name}`;
+      assert.deepEqual(byName(spec.volumes, vol).persistentVolumeClaim, { claimName: claim });
+      assert.deepEqual(byName(app.volumeMounts, vol), { name: vol, mountPath: `/ws/${name}` });
+      assert.equal(byName(probe.volumeMounts, vol).readOnly, true);
+    }
+    assert.equal(probe.volumeMounts.length, 3);
+    assert.ok(!spec.volumes.some((volume) => volume.hostPath || volume.persistentVolumeClaim?.claimName === "example-private"));
+    assert.ok(byName(app.volumeMounts, "secrets-store"));
+  };
+  checkPod(workerDeployment, "worker");
+  for (const [edge, tls, overlay] of PORTAL_OVERLAYS) {
+    const portal = stage(t, "portal", stampEnv({ ...managedEnv, EDGE_MODE: edge, TLS_SOURCE: tls }));
+    const p = render(t, join(portal, "overlays", overlay));
+    const deployment = p["Deployment/pilotswarm-portal"];
+    checkPod(deployment, "portal");
+    const app = container(deployment, "portal");
+    assert.equal(envOf(app).PORTAL_WORKSPACE_ROOTS, "a=/ws/a,shared=/ws/shared,home=/ws/home");
+    assert.equal(envOf(app).PORTAL_CANVAS_COMMANDS_RUNNER, "local");
+    assert.equal(app.resources.limits.memory, "2Gi");
+    assert.ok(Object.keys(p).some((key) => key.startsWith("Ingress/")));
+  }
+});
+
+test("managed-nfs repo service is HTTP-only, fenced, and the sole consumer of the private claim", (t) => {
+  const staged = stage(t, "repo-cache", stampEnv({ ...managedEnv, IMAGE: "stub.azurecr.io/pilotswarm-repo-cache:t1" }));
+  const objects = render(t, join(staged, "overlays/default"));
+  if (!objects) return;
+  const deployment = objects["Deployment/repo-cache"];
+  assert.equal(deployment.metadata.namespace, "pilotswarm");
+  assert.equal(deployment.metadata.annotations["pilotswarm.dev/workspace-storage-backend"], "managed-nfs");
+  assert.equal(deployment.spec.replicas, 1);
+  assert.equal(deployment.spec.strategy.type, "Recreate");
+  const spec = deployment.spec.template.spec;
+  assert.equal(spec.nodeSelector["pilotswarm.dev/pool"], "workspace-writer");
+  assert.ok(!spec.tolerations.some(({ key }) => key === "pilotswarm.dev/repo-cache"));
+  assert.equal(spec.initContainers?.length ?? 0, 0);
+  assert.deepEqual(spec.containers.map(({ name }) => name), ["repo-service"]);
+  const app = spec.containers[0];
+  assert.equal(app.image, "stub.azurecr.io/pilotswarm-repo-cache:t1");
+  assert.deepEqual(app.command, ["node", "managed-repo-service.mjs"]);
+  assert.deepEqual(app.securityContext.capabilities, { drop: ["ALL"], add: ["SETUID", "SETGID"] });
+  assert.equal(app.securityContext.privileged, undefined);
+  assert.equal(spec.automountServiceAccountToken, false);
+  assert.equal(envOf(app).REPO_SERVICE_STATE_FILE, "/var/lib/repo-service/state.json");
+  assert.equal(envOf(app).REPO_SERVICE_PUBLIC_URL, "http://repo-cache.pilotswarm.svc.cluster.local:8080");
+  assert.equal(envOf(app).PS_WORKSPACE_NFS_LAYOUT_ID, managedEnv.WORKSPACES_NFS_LAYOUT_ID);
+  assert.deepEqual(Object.fromEntries(app.volumeMounts.map(({ name, mountPath }) =>
+    [mountPath, byName(spec.volumes, name).persistentVolumeClaim.claimName])), {
+    "/ws/a": "example-repos",
+    "/var/lib/repo-service": "example-private",
+  });
+  assert.deepEqual(objects["Service/repo-cache"].spec.ports.map(({ port }) => port), [8080]);
+  const ingress = objects["NetworkPolicy/repo-cache"].spec.ingress;
+  assert.deepEqual(ingress.flatMap(({ ports }) => ports.map(({ port }) => port)), [8080]);
+  assert.equal(ingress[0].from[0].podSelector.matchLabels["app.kubernetes.io/component"], "worker");
+  assert.ok(!Object.keys(objects).some((key) => /^(?:PersistentVolumeClaim|PersistentVolume|DaemonSet|Namespace)\//.test(key)));
 });
 
 for (const value of [undefined, "false"]) {

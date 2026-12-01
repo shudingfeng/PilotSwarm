@@ -12,7 +12,7 @@
 //                         cluster. Older env files without the key keep the
 //                         cluster as it is (false).
 //
-// The `repocache` pool follows WORKSPACES_ENABLED (lib/workspaces.mjs).
+// The `repocache` pool is for legacy workspaces (lib/workspaces.mjs).
 // AZURE_POLICY_RESTRICTED and the Windows worker pool's settings are the Azure
 // provider's (deploy/providers/azure/lib/settings.mjs): this file re-exports
 // them and adds their defaults to AKS_ENV_DEFAULTS.

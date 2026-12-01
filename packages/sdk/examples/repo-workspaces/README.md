@@ -26,7 +26,7 @@ Every session also gets two default folders (proposal section 4.11):
 
 | File | Runs on | What it does |
 |---|---|---|
-| `repo-service.mjs` | the repo pod | Owns the mirrors (`repos/<repo>.git`) and the session clones (`sessions/<rootSessionId>/<repo>`). Mirrors each repo at start and fetches every few minutes. Keeps the leases, removes stale git lock files, removes clones no session has used for a while (idle cleanup, below), runs named mirror maintenance only, and mints tokens for the remotes of the repos it serves. Mirror fetch and maintenance need the admin token (`REPO_SERVICE_ADMIN_TOKEN`), which workers never get. `node repo-service.mjs` starts it; see `main()` for the environment. |
+| `repo-service.mjs` | the repo pod | Owns the mirrors (`repos/<repo>.git`) and the session clones (`sessions/<rootSessionId>/<repo>`). Mirrors each repo at start and fetches every few minutes. Keeps the leases, removes stale git lock files, removes clones no session has used for a while (idle cleanup, below), runs named mirror maintenance only, and mints tokens for the remotes of the repos it serves. Mirror fetch and maintenance need the admin token (`REPO_SERVICE_ADMIN_TOKEN`), which workers never get. `node repo-service.mjs` starts the legacy/local service; see `startRepoService()` for the environment. |
 | `sandbox-remote.mjs` | the repo pod | A sandbox remote per repo (`remotes/<repo>.git`), served over git smart HTTP by the repo service. Session clones push there, never to the real upstream. Its `pre-receive` hook refuses deletions, pushes to `main`, `master` and `release/*`, and non-fast-forward updates. |
 | `nfs-server.sh` | the repo pod | Starts the node kernel's NFS server for the repo pod's exports (NFS 4.1 and 4.2 only). Needs a privileged container. |
 | `attacher.mjs` | each worker node | The node attacher: mounts each root's NFS export at `/mnt/ps/<root>` on the node, at start and when asked over a unix socket. A root it cannot mount at start (the repo pod may come up later) is retried every 30 s. Worker pods see `/mnt/ps` at `/ws`. It never unmounts. |
@@ -38,7 +38,7 @@ Every session also gets two default folders (proposal section 4.11):
 | `index.mjs` | each worker | `register(worker)`: the providers (repo roots, plain roots from `PS_PLAIN_ROOTS`, the home root from `PS_HOME_ROOT`) and the tools, loaded through `PILOTSWARM_EXTENSION_MODULES`. |
 | `plugin/` | each worker, the portal | The `repo-coder` agent, loaded through `PLUGIN_DIRS`. The portal lists and starts only agents it loads itself, so it loads this folder too. |
 
-## The repo pod's disk
+## The legacy repo pod's disk
 
 ```text
 /ws/a                     root 0755   the repo root, exported over NFS
@@ -81,7 +81,7 @@ ATTACHER_SOCKET=/run/pilotswarm-attacher/sock   optional: the node attacher; a r
 PLUGIN_DIRS=/app/packages/sdk/examples/repo-workspaces/plugin   the repo-coder agent
 ```
 
-Repo service (`main()` in `repo-service.mjs` has the full list):
+Repo service (`startRepoService()` in `repo-service.mjs` has the full list):
 
 ```text
 REPO_SERVICE_ROOT=/ws/a                     the export root
@@ -396,6 +396,13 @@ shared folder's starter files are read-only only by their mode. NFS itself
 
 ## Deploying it
 
+For an opt-in Linux deployment without the repo pod's NFS server or the node
+attacher, see [managed NFS workspaces](../../../../deploy/providers/azure/managed-workspaces.md).
+The managed profile uses retained claims, preserves the worker and portal
+paths and repo service URL, and keeps sandbox remotes on its private writer
+export. It does not automatically replace a failed writer. The following
+deployment instructions describe the legacy backend.
+
 The Azure deployment ships this example when `WORKSPACES_ENABLED=true` is in
 the environment settings (default `false`). Set `USER_POOL_MIN_COUNT=2` too,
 so cross-node tests have two worker nodes:
@@ -438,6 +445,8 @@ an entry's age decides. Proposal section 12.2 has the list.
 - `test/unit/repo-workspaces-example.test.mjs`: the service rules.
 - `test/unit/repo-workspaces-phase3.test.mjs`: the sandbox remote, clones made
   as another uid than the mirror's owner, the attacher, the plain-root provider.
+- `test/unit/repo-workspaces-managed.test.mjs`: managed NFS layout checks,
+  exclusive writer admission and private sandbox storage (local fixtures only).
 - `test/unit/repo-workspaces-idle-cleanup.test.mjs`: idle cleanup, removal
   records, restore and the one-time note (I1 to I8).
 - `test/unit/repo-workspaces-home.test.mjs`: the home provider: folder names,

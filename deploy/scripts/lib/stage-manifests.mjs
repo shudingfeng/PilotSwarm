@@ -30,7 +30,7 @@ import { computeSpcKeysHash } from "./spc-keys-hash.mjs";
 import { DATABASE_ENV_DEFAULTS, validateDatabaseConfig } from "./database-env.mjs";
 import { databaseOverlayOmittedKeys } from "./overlay-contracts.mjs";
 import { stageDatabaseSecrets } from "./database-secrets.mjs";
-import { stageWorkspacesComponent } from "./workspaces.mjs";
+import { managedWorkspaces, stageWorkspacesComponent } from "./workspaces.mjs";
 import { WORKER_ENV_DEFAULTS, workerTelemetryOmittedKeys } from "./worker-env.mjs";
 import { stageDbRoleJob } from "../../providers/azure/deploy-steps/db-role-job.mjs";
 import { coordinationHostEnabled, coordinationHostOverlayEnv, stageCoordinationHost } from "./coordination-host.mjs";
@@ -244,6 +244,7 @@ export function resolveOverlayName({ service, envName, env }) {
 // Stage <service> into <stagingDir>/gitops/<service>/. Returns the absolute
 // path to the staged service tree (which is what publish-manifests uploads).
 export function stageManifests({ service, envName, env, stagingDir }) {
+  managedWorkspaces(env);
   const runtimeService = service === "worker" || service === "portal";
   if (runtimeService) validateDatabaseConfig(env, { requireVersions: true });
   const srcRoot = join(REPO_ROOT, "deploy", "providers", "azure", "gitops", service);
