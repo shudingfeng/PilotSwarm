@@ -144,6 +144,26 @@ test("real base-infra template renders the node-pool settings: the repocache poo
     // The template's defaults: no pool, minimum 1.
     assert.equal(render({}).repoCachePoolEnabled.value, false);
     assert.equal(render({}).userPoolMinCount.value, 1);
+    assert.equal(render({}).linuxWorkerPoolEnabled, undefined);
+    const fixed = render({ LINUX_WORKER_MODE: "fixed", LINUX_WORKER_MAX_NODES: "50" });
+    assert.equal(fixed.linuxWorkerPoolEnabled.value, true);
+    assert.equal(fixed.linuxWorkerMinCount.value, 3);
+    assert.equal(fixed.linuxWorkerMaxCount.value, 3);
+    assert.equal(fixed.linuxWorkerKedaEnabled.value, false);
+    const elastic = render({
+      LINUX_WORKER_MODE: "scale-up", LINUX_WORKER_MAX_NODES: "50", LINUX_WORKER_SCALER_AUTH: "worker-demand",
+    });
+    assert.equal(elastic.linuxWorkerKedaEnabled.value, true);
+    assert.equal(elastic.linuxWorkerMaxCount.value, 50);
+    assert.throws(() => render({ LINUX_WORKER_MODE: "fixed", LINUX_WORKER_MAX_NODES: "2" }), /LINUX_WORKER_MAX_NODES/);
+    assert.throws(() => render({ LINUX_WORKER_MODE: "bad" }), /LINUX_WORKER_MODE/);
+    assert.throws(() => render({ LINUX_WORKER_MODE: "elastic" }), /LINUX_WORKER_SCALER_AUTH/);
+    assert.throws(() => render({ LINUX_WORKER_MODE: "fixed", WIN_WORKERS_ENABLED: "true" }), /Windows coordination host/);
+    assert.throws(() => render({
+      LINUX_WORKER_MODE: "elastic",
+      LINUX_WORKER_SCALER_AUTH: "worker-demand",
+      PILOTSWARM_DUROXIDE_SCHEMA: "other",
+    }), /supported ps_duroxide database schema/);
     for (const [flag, expected] of [["true", true], [" TRUE ", true], ["false", false], ["", false], [undefined, false]]) {
       const params = render({ WORKSPACES_ENABLED: flag });
       assert.equal(params.repoCachePoolEnabled.value, expected, `WORKSPACES_ENABLED=${flag}`);

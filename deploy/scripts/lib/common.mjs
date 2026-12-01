@@ -12,6 +12,7 @@ import { DATABASE_ENV_DEFAULTS, DATABASE_INPUT_KEYS, DATABASE_URL_KEYS, deploysP
 import { WORKSPACES_ENV_DEFAULTS } from "./workspaces.mjs";
 import { AKS_ENV_DEFAULTS } from "./aks-env.mjs";
 import { WORKER_ENV_DEFAULTS, nativeSubagentsSetting } from "./worker-env.mjs";
+import { linuxWorkerSettings } from "../../providers/azure/lib/elastic-linux-workers.mjs";
 
 // Repo root: this file lives at <repo>/deploy/scripts/lib/common.mjs
 const __filename = fileURLToPath(import.meta.url);
@@ -147,6 +148,7 @@ export function loadEnv(envName) {
   merged.DEPLOY_POSTGRES = String(deployPostgres);
   // A bad value would crash every worker at start; refuse it here instead.
   merged.PILOTSWARM_NATIVE_SUBAGENTS = nativeSubagentsSetting(merged);
+  linuxWorkerSettings(merged);
   for (const key of DATABASE_URL_KEYS) {
     if (process.env[key] === undefined || process.env[key] === "") continue;
     if (deployPostgres) {

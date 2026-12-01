@@ -33,6 +33,7 @@ import { stageDatabaseSecrets } from "./database-secrets.mjs";
 import { stageWorkspacesComponent } from "./workspaces.mjs";
 import { WORKER_ENV_DEFAULTS, workerTelemetryOmittedKeys } from "./worker-env.mjs";
 import { stageDbRoleJob } from "../../providers/azure/deploy-steps/db-role-job.mjs";
+import { stageLinuxWorkers } from "../../providers/azure/lib/elastic-linux-workers.mjs";
 import { coordinationHostEnabled, coordinationHostOverlayEnv, stageCoordinationHost } from "./coordination-host.mjs";
 import { DISK_CONTROLLER_SERVICE, PORTAL_SETTING_DEFAULTS, personalSecretVaultUri } from "./aks-env.mjs";
 import {
@@ -398,9 +399,11 @@ export function stageManifests({ service, envName, env, stagingDir }) {
   }
   // WORKSPACES_ENABLED=true: the worker and portal overlays get the
   // workspaces component (see workspaces.mjs).
-  if (stageWorkspacesComponent({ service, env, stagedServiceRoot, overlayName })) {
+  const legacyWorkspaceAttacher = stageWorkspacesComponent({ service, env, stagedServiceRoot, overlayName });
+  if (legacyWorkspaceAttacher) {
     log("info", `[stage-manifests] WORKSPACES_ENABLED=true: added the workspaces component to ${service}/${overlayName}.`);
   }
+  stageLinuxWorkers({ service, env, stagedServiceRoot, overlayName, legacyWorkspaceAttacher });
 
   // Apply placeholder substitution to allow-listed base files (e.g.
   // model_providers.json's __FOUNDRY_ENDPOINT__).
