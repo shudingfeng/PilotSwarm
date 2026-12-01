@@ -85,13 +85,14 @@ function parseCgiHead(buffer) {
 /**
  * @param {object} options
  * @param {string} options.root                     the export root; sandboxes live in <root>/remotes
+ * @param {string} [options.remotesDir]              optional service-private sandbox directory
  * @param {(token: string) => boolean} options.isValidToken
  * @param {(args: string[], opts?: object) => Promise<string>} options.runGit
  * @param {string} [options.httpBackend]            path to git-http-backend
  * @param {string} [options.urlPrefix]              the HTTP path prefix (default "/git/")
  */
 export function createSandboxRemotes(options) {
-    const remotesDir = path.join(path.resolve(options.root), "remotes");
+    const remotesDir = path.resolve(options.remotesDir ?? path.join(options.root, "remotes"));
     const prefix = options.urlPrefix ?? "/git/";
     const sandboxPath = (repo) => path.join(remotesDir, `${repo}.git`);
 

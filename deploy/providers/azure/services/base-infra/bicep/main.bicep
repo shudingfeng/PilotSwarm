@@ -99,7 +99,7 @@ param linuxWorkerKedaEnabled bool = false
 @description('Sign-in to the AKS API with Microsoft Entra ID and Azure RBAC for Kubernetes. Follows AKS_ENTRA_ID_AUTH. The deployment principal gets a cluster admin role. AKS cannot turn this off again on a cluster.')
 param aksEntraIdAuthEnabled bool = false
 
-@description('Add the `repocache` node pool: one node, no autoscaling, tainted so only the session-workspaces repo pod (the repo-cache service) runs there. Follows WORKSPACES_ENABLED. Turning it off later does not delete the pool; delete it with `az aks nodepool delete`.')
+@description('Add the legacy `repocache` node pool: one node, no autoscaling, tainted so only the legacy workspace repo pod runs there. Turning it off does not delete the pool.')
 param repoCachePoolEnabled bool = false
 
 @description('Whether to provision an Azure AI Foundry (Cognitive Services AIServices) account in this stamp. When true, foundry.bicep emits FOUNDRY_ENDPOINT and configures the selected Entra or key-auth path. When false, no Foundry resource is provisioned and Foundry catalog providers remain non-loadable.')

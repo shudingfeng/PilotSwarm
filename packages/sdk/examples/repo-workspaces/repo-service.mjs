@@ -49,7 +49,7 @@
  * Pushed branches live in the remote, so they outlast the clone.
  *
  * Run on the pod: node repo-service.mjs (configuration from the environment,
- * see main() at the end). Tests import createRepoService().
+ * see startRepoService() at the end). Tests import createRepoService().
  */
 import { execFile } from "node:child_process";
 import { randomBytes, timingSafeEqual } from "node:crypto";
@@ -243,16 +243,20 @@ function segmentsAreReal(root, relative, { withGit = true } = {}) {
  * session uid, 1000). A service that already runs as that uid (a laptop run,
  * where setpriv may not exist) runs the command directly.
  */
-function runAs(command, args, { cwd, env, uid, timeoutMs } = {}) {
+function runAs(command, args, { cwd, env, uid, timeoutMs, input } = {}) {
     const [file, argv] = uid === undefined || uid === process.getuid?.()
         ? [command, args]
         : ["setpriv", [`--reuid=${uid}`, `--regid=${uid}`, "--clear-groups", command, ...args]];
     return new Promise((resolve, reject) => {
         const limits = timeoutMs > 0 ? { timeout: timeoutMs, killSignal: "SIGKILL" } : {};
-        execFile(file, argv, { cwd, env: env ?? process.env, maxBuffer: 64 * 1024 * 1024, ...limits }, (error, stdout, stderr) => {
+        const child = execFile(file, argv, { cwd, env: env ?? process.env, maxBuffer: 64 * 1024 * 1024, ...limits }, (error, stdout, stderr) => {
             if (error) reject(Object.assign(new Error(`${command} ${args.join(" ")} failed: ${String(stderr || error.message).trim()}`), { stderr: String(stderr) }));
             else resolve(String(stdout).trim());
         });
+        if (input !== undefined) {
+            child.stdin.on("error", reject);
+            child.stdin.end(input);
+        }
     });
 }
 
@@ -318,6 +322,8 @@ export function removeStaleGitLocks(clonePath) {
  * @param {number} [options.registerTimeoutMs]  the longest one git network call of that first
  *        mirror may take (default 30 minutes)
  * @param {string} [options.stateFile]     service-private state; never on the export
+ * @param {string} [options.remotesDir]    optional service-private sandbox directory
+ * @param {boolean} [options.operateOnClonesAsOwner]  perform all clone filesystem mutations as cloneUid
  * @param {number} [options.idleCloneMs]   remove a clone no session has used for this long
  *        (default 7 days; 0 = never)
  * @param {number} [options.removalRecordMs]  how long removal records are kept (default 1 year)
@@ -328,6 +334,25 @@ export function removeStaleGitLocks(clonePath) {
  */
 export function createRepoService(options) {
     const root = path.resolve(options.root);
+    if (options.operateOnClonesAsOwner && (!Number.isInteger(options.cloneUid) || options.cloneUid <= 0)) {
+        throw new Error("operateOnClonesAsOwner requires a non-root cloneUid");
+    }
+    const cloneFsUid = options.operateOnClonesAsOwner ? options.cloneUid : undefined;
+    // Worktree-configured Git filters can execute as the clone owner. Do
+    // not inherit writer credentials or its system/global Git configuration.
+    const cloneFsEnv = cloneFsUid === undefined ? undefined : {
+        PATH: process.env.PATH ?? "/usr/bin:/bin",
+        HOME: "/nonexistent",
+        GIT_CONFIG_GLOBAL: "/dev/null",
+        GIT_CONFIG_NOSYSTEM: "1",
+        GIT_TERMINAL_PROMPT: "0",
+    };
+    const cloneCommand = (command, args, extra) =>
+        runAs(command, args, { ...extra, uid: options.cloneUid, env: cloneFsEnv });
+    // Never use service privileges to change a worker-controlled clone path.
+    const removeCheckout = (target) => cloneFsUid === undefined
+        ? fs.promises.rm(target, { recursive: true, force: true })
+        : cloneCommand("rm", ["-rf", "--", target]);
     const rootName = options.rootName ?? "a";
     const publicBase = options.publicUrl ? String(options.publicUrl).replace(/\/+$/, "") : null;
     // A sandbox repo's remote is this service; fill it in from publicUrl.
@@ -350,6 +375,9 @@ export function createRepoService(options) {
     const entryTtlMs = options.entryTtlMs ?? DEFAULT_ENTRY_TTL_MS;
     const now = options.now ?? (() => Date.now());
     const runGit = options.runGit ?? defaultRunGit;
+    const cloneGit = (args, extra) => runGit(args, {
+        uid: options.cloneUid, ...extra, ...(cloneFsEnv ? { env: cloneFsEnv } : {}),
+    });
     const isWorkerAlive = options.isWorkerAlive ?? (() => true);
     const stateFile = options.stateFile ?? null;
     // Sandbox remotes get tokens from this service: random, short-lived, in
@@ -366,6 +394,7 @@ export function createRepoService(options) {
     let sandboxes = null;
     const sandboxRemotes = () => (sandboxes ??= createSandboxRemotes({
         root,
+        remotesDir: options.remotesDir,
         runGit: (args) => runGit(args),
         isValidToken: (token) => {
             const expiry = sandboxTokens.get(token);
@@ -391,6 +420,9 @@ export function createRepoService(options) {
     let removals = [];
     // Checkouts being made, made again or removed: one operation at a time each.
     const busy = new Map();
+    // Managed mode's unprivileged lock cleanup awaits a child. Do not let a
+    // competing attach or clone removal pass it before the new lease commits.
+    const recoveringLocks = new Set();
 
     let stateVersion = null;
     if (stateFile && fs.existsSync(stateFile)) {
@@ -678,7 +710,7 @@ export function createRepoService(options) {
         const mirror = await ensureMirror(repo);
         // sessions/<tree> belongs to the session uid, so the clone step (as that uid) can write in it.
         if (options.cloneUid === undefined) fs.mkdirSync(path.dirname(target), { recursive: true });
-        else await runAs("mkdir", ["-p", path.dirname(target)], { uid: options.cloneUid });
+        else await cloneCommand("mkdir", ["-p", path.dirname(target)]);
         // A symlinked sessions/ or sessions/<tree> would put the clone somewhere else.
         if (!segmentsAreReal(root, path.posix.dirname(checkout), { withGit: false })) {
             throw new ServiceError(409, "CHECKOUT_UNSAFE", `${path.posix.dirname(checkout)} is not a plain folder`);
@@ -690,23 +722,26 @@ export function createRepoService(options) {
             // the upload-pack that reads the mirror. So the exception is given
             // to that upload-pack only, and names only this mirror.
             const uploadPack = `git -c ${shellQuote(`safe.directory=${mirror}`)} upload-pack`;
-            await runGit(["clone", "-q", "--shared", `--upload-pack=${uploadPack}`, mirror, target], { uid: options.cloneUid });
+            await cloneGit(["clone", "-q", "--shared", `--upload-pack=${uploadPack}`, mirror, target]);
             // Relative alternates keep the clone valid at the same path on every pod.
             const objectsDir = path.join(target, ".git", "objects");
-            fs.writeFileSync(path.join(objectsDir, "info", "alternates"), `${path.relative(objectsDir, path.join(mirror, "objects"))}\n`);
-            await runGit(["-C", target, "remote", "set-url", "origin", config.remote], { uid: options.cloneUid });
+            const alternatesFile = path.join(objectsDir, "info", "alternates");
+            const alternates = `${path.relative(objectsDir, path.join(mirror, "objects"))}\n`;
+            if (cloneFsUid === undefined) fs.writeFileSync(alternatesFile, alternates);
+            else await cloneCommand("tee", ["--", alternatesFile], { input: alternates });
+            await cloneGit(["-C", target, "remote", "set-url", "origin", config.remote]);
             if (options.credentialHelper) {
                 // An empty helper first clears every inherited one, URL-scoped
                 // ones from a shared HOME included; then only this clone's helper.
-                await runGit(["-C", target, "config", "credential.helper", ""], { uid: options.cloneUid });
-                await runGit(["-C", target, "config", "--add", "credential.helper", options.credentialHelper], { uid: options.cloneUid });
-                await runGit(["-C", target, "config", "credential.useHttpPath", "true"], { uid: options.cloneUid });
+                await cloneGit(["-C", target, "config", "credential.helper", ""]);
+                await cloneGit(["-C", target, "config", "--add", "credential.helper", options.credentialHelper]);
+                await cloneGit(["-C", target, "config", "credential.useHttpPath", "true"]);
             }
         } catch (error) {
             // A half-made clone would refuse every later try (CHECKOUT_EXISTS),
             // and a restore runs without anyone to clean up. The tree folder
             // was checked above, so this removes no link's target.
-            await fs.promises.rm(target, { recursive: true, force: true }).catch(() => undefined);
+            await removeCheckout(target).catch(() => undefined);
             throw error;
         }
         return target;
@@ -756,7 +791,7 @@ export function createRepoService(options) {
      * and noted in inspectError; the removal goes ahead.
      */
     async function inspectClone(target) {
-        const git = (args) => runGit(["-C", target, ...args], { uid: options.cloneUid, timeoutMs: INSPECT_TIMEOUT_MS });
+        const git = (args) => cloneGit(["-C", target, ...args], { timeoutMs: INSPECT_TIMEOUT_MS });
         const facts = { branch: null, head: null };
         const errors = [];
         facts.branch = (await git(["symbolic-ref", "--short", "-q", "HEAD"]).catch(() => "")) || null;
@@ -785,6 +820,7 @@ export function createRepoService(options) {
      * attaching) or "request" (DELETE /v1/clones; it stays removed).
      */
     function removeClone(checkout, { reason, idleFor }) {
+        if (recoveringLocks.has(checkout)) throw new ServiceError(409, "CLONE_BUSY", `${checkout} is recovering stale Git locks`);
         return exclusive(checkout, "remove", async () => {
             const record = clones.get(checkout);
             if (!record) throw new ServiceError(404, "CLONE_UNKNOWN", `no clone ${checkout}`);
@@ -798,13 +834,17 @@ export function createRepoService(options) {
                 throw new ServiceError(409, "CHECKOUT_UNSAFE", `${checkout} or its .git is not a plain folder; refusing to delete through a link`);
             }
             const facts = exists ? await inspectClone(target) : { inspectError: "the folder was already gone" };
-            await fs.promises.rm(target, { recursive: true, force: true });
+            await removeCheckout(target);
             // The tree's folder goes with its last clone. rmdir removes only an
             // empty folder, and segmentsAreReal above checked it is no link.
-            try {
-                fs.rmdirSync(path.dirname(target));
-            } catch (error) {
-                if (error?.code !== "ENOTEMPTY" && error?.code !== "EEXIST" && error?.code !== "ENOENT") throw error;
+            if (cloneFsUid === undefined) {
+                try {
+                    fs.rmdirSync(path.dirname(target));
+                } catch (error) {
+                    if (error?.code !== "ENOTEMPTY" && error?.code !== "EEXIST" && error?.code !== "ENOENT") throw error;
+                }
+            } else {
+                await cloneCommand("rmdir", ["--", path.dirname(target)]).catch(() => undefined);
             }
             const removal = {
                 checkout,
@@ -1064,6 +1104,8 @@ export function createRepoService(options) {
 
         async "POST /v1/leases"({ checkout, sessionId, rootSessionId, workerNodeId, turnIndex, purpose }) {
             if (!parseCheckout(checkout)) throw new ServiceError(400, "BAD_REQUEST", "checkout must be sessions/<rootSessionId>/<repo>");
+            const retryAttach = () => ({ ok: false, code: "WORKSPACE_ATTACH_FAILED", message: `${checkout} changed while attaching`, retryAfterMs: 30_000 });
+            if (recoveringLocks.has(checkout)) return retryAttach();
             const inProgress = busy.get(checkout);
             if (inProgress) {
                 return {
@@ -1084,15 +1126,29 @@ export function createRepoService(options) {
             for (const entry of entries.values()) states.push({ entry, live: await isLive(entry) });
             // The liveness lookups may have let a removal start: it must not
             // delete the clone under the entry this call is about to add.
-            if (busy.has(checkout) || clones.get(checkout) !== record) {
-                return { ok: false, code: "WORKSPACE_ATTACH_FAILED", message: `${checkout} changed while attaching`, retryAfterMs: 30_000 };
-            }
+            if (busy.has(checkout) || clones.get(checkout) !== record || recoveringLocks.has(checkout)) return retryAttach();
+            if (cloneFsUid !== undefined && ((leases.has(checkout) && leases.get(checkout) !== entries)
+                || states.length !== entries.size || states.some(({ entry }) => entries.get(entry.sessionId) !== entry))) return retryAttach();
             const dead = states.filter((s) => !s.live).map((s) => s.entry);
             const anyLive = states.some((s) => s.live);
             let removedLocks = [];
             // Lock files are removed only when no live entry remains: a live
             // entry may belong to a git command still running (K15, test R5).
-            if (dead.length > 0 && !anyLive && segmentsAreReal(root, checkout)) removedLocks = removeStaleGitLocks(path.join(root, checkout));
+            if (dead.length > 0 && !anyLive && segmentsAreReal(root, checkout)) {
+                const target = path.join(root, checkout);
+                if (cloneFsUid === undefined) removedLocks = removeStaleGitLocks(target);
+                else {
+                    recoveringLocks.add(checkout);
+                    try {
+                        const out = await cloneCommand(process.execPath, ["--input-type=module", "-e",
+                            `import { removeStaleGitLocks } from ${JSON.stringify(import.meta.url)};
+                             console.log(JSON.stringify(removeStaleGitLocks(process.argv[1])));`, target]);
+                        removedLocks = JSON.parse(out);
+                    } finally {
+                        recoveringLocks.delete(checkout);
+                    }
+                }
+            }
             for (const entry of dead) entries.delete(entry.sessionId);
             entries.set(sessionId, { sessionId, rootSessionId, workerNodeId, turnIndex, time: now() });
             leases.set(checkout, entries);
@@ -1110,6 +1166,7 @@ export function createRepoService(options) {
         },
 
         async "DELETE /v1/leases"({ checkout, sessionId, workerNodeId, turnIndex }) {
+            if (recoveringLocks.has(checkout)) return { deleted: false, reason: "checkout is recovering stale Git locks" };
             const entries = leases.get(checkout);
             const entry = entries?.get(sessionId);
             if (!entry) return { deleted: false };
@@ -1314,9 +1371,8 @@ export function idleCloneMsFromEnv(value) {
     return Math.round(hours * 60 * 60 * 1000);
 }
 
-async function main() {
-    const env = process.env;
-    const service = createRepoService({
+export function createRepoServiceFromEnv(env, serviceOptions) {
+    return createRepoService({
         root: env.REPO_SERVICE_ROOT || "/ws/a",
         rootName: env.REPO_SERVICE_ROOT_NAME || "a",
         repos: JSON.parse(env.REPO_SERVICE_REPOS || "{}"),
@@ -1328,7 +1384,11 @@ async function main() {
         idleCloneMs: idleCloneMsFromEnv(env.REPO_SERVICE_IDLE_CLONE_HOURS),
         registerPrefixes: env.REPO_SERVICE_REGISTER_PREFIXES || undefined,
         registerMax: env.REPO_SERVICE_REGISTER_MAX ? Number(env.REPO_SERVICE_REGISTER_MAX) : undefined,
+        ...serviceOptions,
     });
+}
+
+export async function startRepoService(env = process.env, service = createRepoServiceFromEnv(env)) {
     // Mirror and sandbox every repo before taking requests: a first clone
     // then finds a ready mirror.
     await service.prepare();
@@ -1336,10 +1396,11 @@ async function main() {
     service.startRefresh(Number(env.REPO_SERVICE_REFRESH_S ?? 300) * 1000);
     service.startIdleCleanup();
     console.log(`[repo-service] listening at ${url}`);
+    return service;
 }
 
 if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
-    main().catch((error) => {
+    startRepoService().catch((error) => {
         console.error(error);
         process.exit(1);
     });

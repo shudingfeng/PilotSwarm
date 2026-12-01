@@ -90,6 +90,10 @@ grants that principal Key Vault Secrets Officer, Storage Blob Data Contributor,
 and AcrPush on the new stamp's resources. Give the GitHub Environment a
 required reviewer and restrict it to `main` before its first deployment.
 
+The optional [managed NFS workspace profile](managed-workspaces.md) uses
+pre-provisioned retained claims and a separate, manually fenced repo writer.
+It is off by default; the legacy workspace backend does not change.
+
 HorizonDB uses one database with separate runtime, CMS, enhanced facts and
 AGE graph schemas. The Azure provider reserves a stable AKS egress public IP
 and adds only that IP to HorizonDB's public firewall; it creates no dedicated

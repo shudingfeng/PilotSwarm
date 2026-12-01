@@ -9,16 +9,23 @@
 //      worker and portal overlays (the attacher DaemonSet, the worker's /ws
 //      mount and sample settings, the portal's plugin folder).
 //
-// Both read workspacesEnabled(), so they cannot disagree. The Flux paths stay
-// `overlays/default` and the portal combo overlays: the component goes into
-// the staged copy only, the way database-secrets.mjs adds its component.
+// The Flux paths stay `overlays/default` and the portal combo overlays.
+// Backend-specific changes go into the staged copy only.
 //
 // No I/O beyond the staged tree; no import of common.mjs (it imports this).
 
 import { existsSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
+import {
+  MANAGED_WORKSPACE_DEFAULTS,
+  managedWorkspaceConfig,
+  stageManagedWorkspacePatches,
+} from "../../providers/azure/lib/managed-workspaces.mjs";
 
-export const WORKSPACES_ENV_DEFAULTS = Object.freeze({ WORKSPACES_ENABLED: "false" });
+export const WORKSPACES_ENV_DEFAULTS = Object.freeze({
+  WORKSPACES_ENABLED: "false",
+  ...MANAGED_WORKSPACE_DEFAULTS,
+});
 
 // The services whose staged overlay gets the component.
 export const WORKSPACES_COMPONENT_SERVICES = Object.freeze(["worker", "portal"]);
@@ -34,12 +41,26 @@ export function workspacesEnabled(env) {
   throw new Error(`WORKSPACES_ENABLED must be true or false, not '${raw}'.`);
 }
 
-// Adds the workspaces component to the staged overlay of `service` when the
-// switch is on. Returns whether it did. The overlay must have exactly one
-// `components:` list; the new entry goes first.
+export function managedWorkspaces(env) {
+  return managedWorkspaceConfig(env, workspacesEnabled(env));
+}
+
+// Also controls the legacy in-cluster NFS node pool.
+export function legacyWorkspaceAttacherEnabled(env) {
+  const managed = managedWorkspaces(env);
+  return workspacesEnabled(env) && managed === null;
+}
+
+// Returns whether the worker/portal got a workspaces component, not whether
+// it contains an attacher. Repo-cache is staged by the same selector.
 export function stageWorkspacesComponent({ service, env, stagedServiceRoot, overlayName }) {
+  const managed = managedWorkspaces(env);
+  if (managed && (service === WORKSPACES_SERVICE || WORKSPACES_COMPONENT_SERVICES.includes(service))) {
+    stageManagedWorkspacePatches({ service, config: managed, stagedServiceRoot, overlayName });
+  }
   if (!WORKSPACES_COMPONENT_SERVICES.includes(service) || !workspacesEnabled(env)) return false;
-  const component = join(stagedServiceRoot, "components", "workspaces", "kustomization.yaml");
+  const name = managed ? "managed-workspaces" : "workspaces";
+  const component = join(stagedServiceRoot, "components", name, "kustomization.yaml");
   if (!existsSync(component)) {
     throw new Error(`WORKSPACES_ENABLED=true, but ${service} has no workspaces component at ${component}.`);
   }
@@ -49,6 +70,6 @@ export function stageWorkspacesComponent({ service, env, stagedServiceRoot, over
   if ((overlay.match(marker) ?? []).length !== 1) {
     throw new Error(`Expected exactly one components list in ${overlayPath}.`);
   }
-  writeFileSync(overlayPath, overlay.replace(marker, "components:\n  - ../../components/workspaces"));
+  writeFileSync(overlayPath, overlay.replace(marker, `components:\n  - ../../components/${name}`));
   return true;
 }

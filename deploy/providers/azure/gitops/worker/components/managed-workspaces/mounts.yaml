@@ -1,0 +1,67 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: copilot-runtime-worker
+spec:
+  template:
+    spec:
+      nodeSelector:
+        kubernetes.io/os: linux
+      initContainers:
+        - name: verify-workspaces
+          image: __IMAGE__
+          command: ["node", "/app/packages/sdk/examples/repo-workspaces/managed-workspace-mounts.mjs"]
+          securityContext:
+            runAsNonRoot: true
+            runAsUser: 1000
+            runAsGroup: 1000
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop: ["ALL"]
+          env:
+            - name: PS_WORKSPACE_NFS_LAYOUT_ID
+              value: __WORKSPACES_NFS_LAYOUT_ID__
+          volumeMounts:
+            - name: workspace-a
+              mountPath: /ws/a
+              readOnly: true
+            - name: workspace-home
+              mountPath: /ws/home
+              readOnly: true
+            - name: workspace-shared
+              mountPath: /ws/shared
+              readOnly: true
+      containers:
+        - name: worker
+          securityContext:
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop: ["ALL"]
+          env:
+            - name: ATTACHER_SOCKET
+              $patch: delete
+          volumeMounts:
+            - mountPath: /ws
+              $patch: delete
+            - mountPath: /run/pilotswarm-attacher
+              $patch: delete
+            - name: workspace-a
+              mountPath: /ws/a
+            - name: workspace-home
+              mountPath: /ws/home
+            - name: workspace-shared
+              mountPath: /ws/shared
+      volumes:
+        - name: workspaces
+          $patch: delete
+        - name: attacher-socket
+          $patch: delete
+        - name: workspace-a
+          persistentVolumeClaim:
+            claimName: __WORKSPACES_NFS_REPO_CLAIM__
+        - name: workspace-home
+          persistentVolumeClaim:
+            claimName: __WORKSPACES_NFS_HOME_CLAIM__
+        - name: workspace-shared
+          persistentVolumeClaim:
+            claimName: __WORKSPACES_NFS_SHARED_CLAIM__

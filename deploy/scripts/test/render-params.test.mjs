@@ -168,6 +168,16 @@ test("real base-infra template renders the node-pool settings: the repocache poo
       const params = render({ WORKSPACES_ENABLED: flag });
       assert.equal(params.repoCachePoolEnabled.value, expected, `WORKSPACES_ENABLED=${flag}`);
     }
+    assert.equal(render({
+      WORKSPACES_ENABLED: "true",
+      WORKSPACES_STORAGE_BACKEND: "managed-nfs",
+      WORKSPACES_NFS_ISOLATION_CONFIRMED: "true",
+      WORKSPACES_NFS_LAYOUT_ID: "a0b1c2d3-0123-4567-89ab-cdef12345678",
+      WORKSPACES_NFS_REPO_CLAIM: "example-repos",
+      WORKSPACES_NFS_HOME_CLAIM: "example-home",
+      WORKSPACES_NFS_SHARED_CLAIM: "example-shared",
+      WORKSPACES_NFS_PRIVATE_CLAIM: "example-private",
+    }).repoCachePoolEnabled.value, false);
     for (const [count, expected] of [["2", 2], [" 10 ", 10], ["", 1], [undefined, 1]]) {
       const params = render({ USER_POOL_MIN_COUNT: count });
       assert.equal(params.userPoolMinCount.value, expected, `USER_POOL_MIN_COUNT=${count}`);
@@ -217,7 +227,8 @@ const templateFor = (module) =>
 // its value inside the JSON string. The template.env values of the
 // normalized keys (true, false, 1) render unchanged, so this is exact here.
 function substituteTemplate(raw, env) {
-  return raw.replace(/\$\{([A-Z_][A-Z0-9_]*)\}/g, (_match, key) =>
+  return raw.replace("${LEGACY_WORKSPACE_ATTACHER_ENABLED}", "${WORKSPACES_ENABLED}")
+    .replace(/\$\{([A-Z_][A-Z0-9_]*)\}/g, (_match, key) =>
     String(env[key]).replace(/\\/g, "\\\\").replace(/"/g, '\\"'));
 }
 

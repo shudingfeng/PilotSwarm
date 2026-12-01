@@ -30,7 +30,7 @@ import { computeSpcKeysHash } from "./spc-keys-hash.mjs";
 import { DATABASE_ENV_DEFAULTS, validateDatabaseConfig } from "./database-env.mjs";
 import { databaseOverlayOmittedKeys } from "./overlay-contracts.mjs";
 import { stageDatabaseSecrets } from "./database-secrets.mjs";
-import { stageWorkspacesComponent } from "./workspaces.mjs";
+import { legacyWorkspaceAttacherEnabled, managedWorkspaces, stageWorkspacesComponent } from "./workspaces.mjs";
 import { WORKER_ENV_DEFAULTS, workerTelemetryOmittedKeys } from "./worker-env.mjs";
 import { stageDbRoleJob } from "../../providers/azure/deploy-steps/db-role-job.mjs";
 import { stageLinuxWorkers } from "../../providers/azure/lib/elastic-linux-workers.mjs";
@@ -245,6 +245,7 @@ export function resolveOverlayName({ service, envName, env }) {
 // Stage <service> into <stagingDir>/gitops/<service>/. Returns the absolute
 // path to the staged service tree (which is what publish-manifests uploads).
 export function stageManifests({ service, envName, env, stagingDir }) {
+  managedWorkspaces(env);
   const runtimeService = service === "worker" || service === "portal";
   if (runtimeService) validateDatabaseConfig(env, { requireVersions: true });
   const srcRoot = join(REPO_ROOT, "deploy", "providers", "azure", "gitops", service);
@@ -399,11 +400,12 @@ export function stageManifests({ service, envName, env, stagingDir }) {
   }
   // WORKSPACES_ENABLED=true: the worker and portal overlays get the
   // workspaces component (see workspaces.mjs).
-  const legacyWorkspaceAttacher = stageWorkspacesComponent({ service, env, stagedServiceRoot, overlayName });
-  if (legacyWorkspaceAttacher) {
+  const workspaceComponent = stageWorkspacesComponent({ service, env, stagedServiceRoot, overlayName });
+  if (workspaceComponent) {
     log("info", `[stage-manifests] WORKSPACES_ENABLED=true: added the workspaces component to ${service}/${overlayName}.`);
   }
-  stageLinuxWorkers({ service, env, stagedServiceRoot, overlayName, legacyWorkspaceAttacher });
+  stageLinuxWorkers({ service, env, stagedServiceRoot, overlayName,
+    legacyWorkspaceAttacher: workspaceComponent && legacyWorkspaceAttacherEnabled(env) });
 
   // Apply placeholder substitution to allow-listed base files (e.g.
   // model_providers.json's __FOUNDRY_ENDPOINT__).

@@ -147,7 +147,7 @@ export async function waitRollout({ service, envName, env, imageTag, stagingDir 
 // also actively working with other clusters from the same shell. Returns the
 // caller's process.env unchanged when AKS_CLUSTER_NAME or RESOURCE_GROUP are
 // missing; the surrounding kubectl call's error will surface naturally.
-async function ensureKubeContext(env, stagingDir) {
+export async function ensureKubeContext(env, stagingDir) {
   const cluster = env.AKS_CLUSTER_NAME;
   const rg = env.RESOURCE_GROUP;
   if (!cluster || !rg) {
