@@ -24,6 +24,7 @@ import {
   validateVpnGatewayCombo,
   validatePolicyRestrictedCombo,
   validateWinWorkersCombo,
+  validateManagedWorkspaceSubnetsCombo,
   applyStubKeys,
   EDGE_MODES,
   TLS_SOURCES,
@@ -792,4 +793,23 @@ test("the pool's refusals stop a portal run that only publishes manifests, befor
     for (const pattern of expected) assert.match(result.stderr, pattern, JSON.stringify(settings));
     assert.deepEqual(logged, [["--version"]], "no Azure call besides the CLI check");
   }
+});
+
+test("WORKSPACES_NFS_SUBNETS=true needs the stamp VNet, and only true or false is read", () => {
+  const template = parseEnvFile(templateEnvPath());
+  const codesOf = (edgeMode, env) =>
+    validateManagedWorkspaceSubnetsCombo({ edgeMode, env }).map(({ code }) => code);
+  for (const edgeMode of ["afd", "private", "public"]) {
+    assert.deepEqual(codesOf(edgeMode, template), [], `${edgeMode} template.env`);
+    assert.deepEqual(codesOf(edgeMode, {}), [], `${edgeMode} empty env`);
+  }
+  for (const edgeMode of ["afd", "private"]) {
+    assert.deepEqual(codesOf(edgeMode, { WORKSPACES_NFS_SUBNETS: " TRUE " }), [], edgeMode);
+  }
+  assert.deepEqual(codesOf("public", { WORKSPACES_NFS_SUBNETS: "true" }), ["workspace-nfs-subnets-requires-vnet"]);
+  assert.deepEqual(codesOf("afd", { WORKSPACES_NFS_SUBNETS: "yes" }), ["workspace-nfs-subnets-settings"]);
+  const { combo } = validateRequiredEnv({
+    edgeMode: "public", tlsSource: "letsencrypt", env: { ...template, WORKSPACES_NFS_SUBNETS: "true" },
+  });
+  assert.ok(combo.some(({ code }) => code === "workspace-nfs-subnets-requires-vnet"), "validateRequiredEnv reports it");
 });

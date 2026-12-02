@@ -4,9 +4,10 @@
 // substitutes ${VAR} placeholders left-to-right with values from the env map,
 // and writes the rendered file to <staging>/<module>.params.json. With
 // AZURE_POLICY_RESTRICTED=true it also adds that profile's parameters to base-infra and
-// portal, and with WIN_WORKERS_ENABLED=true the Windows worker pool's parameters to
-// base-infra, from deploy/providers/azure/lib/bicep-parameters.mjs; the templates
-// themselves never name them.
+// portal, with WIN_WORKERS_ENABLED=true the Windows worker pool's parameters to
+// base-infra, from deploy/providers/azure/lib/bicep-parameters.mjs, and with
+// WORKSPACES_NFS_SUBNETS=true the managed NFS subnets' switch to base-infra; the
+// templates themselves never name them.
 //
 // Fail-closed: any unresolved ${VAR} aborts with a single summary listing all
 // missing keys. We never silently pass through to az — Bicep treats missing
@@ -19,6 +20,7 @@ import { legacyWorkspaceAttacherEnabled } from "./workspaces.mjs";
 import { aksEntraIdAuth, userPoolMinCount } from "./aks-env.mjs";
 import { policyRestrictedParameters, winWorkerParameters } from "../../providers/azure/lib/bicep-parameters.mjs";
 import { linuxWorkerParameters } from "../../providers/azure/lib/elastic-linux-workers.mjs";
+import { managedWorkspaceSubnetParameters } from "../../providers/azure/lib/managed-workspaces.mjs";
 
 // The Windows workers' userData and the pool's parameters, for the modules
 // and tests that import them from here.
@@ -94,6 +96,7 @@ export function renderParams({ module, templatePath, envMap, outDir }) {
     ...linuxWorkerParameters(module, envMap),
     ...policyRestrictedParameters(module, envMap),
     ...winWorkerParameters(module, envMap),
+    ...managedWorkspaceSubnetParameters(module, envMap),
   };
   if (Object.keys(added).length > 0) {
     for (const [name, value] of Object.entries(added)) parsed.parameters[name] = { value };

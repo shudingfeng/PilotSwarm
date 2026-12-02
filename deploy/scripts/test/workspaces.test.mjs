@@ -13,6 +13,7 @@ import { tmpdir } from "node:os";
 import { REPO_ROOT } from "../lib/common.mjs";
 import { stageManifests } from "../lib/stage-manifests.mjs";
 import { checkManagedWorkspaceClaims } from "../../providers/azure/deploy-steps/managed-workspaces.mjs";
+import { managedWorkspaceSubnetParameters } from "../../providers/azure/lib/managed-workspaces.mjs";
 import {
   legacyWorkspaceAttacherEnabled,
   managedWorkspaces,
@@ -508,6 +509,51 @@ test("aks.bicep adds the repocache pool as its own agent pool resource, never in
   const extension = bicep.slice(bicep.indexOf("resource fluxExtension"));
   assert.match(extension.slice(0, extension.indexOf("\n}")), /dependsOn: \[\s*repoCachePool\s+linuxWorkerPool\s*\]/);
   assert.match(bicep, /resource linuxWorkerPool '[^']+' = if \(linuxWorkerPoolEnabled\) \{\s*parent: aks\s*name: 'linuxwork'\s*dependsOn: \[\s*repoCachePool\s*\]/);
+});
+
+test("managed NFS subnets: off by default, and the endpoints admit NFS only from the authorized node subnets", () => {
+  const read = (file) => readFileSync(join(REPO_ROOT, "deploy/providers/azure/services/base-infra/bicep", file), "utf8");
+  const vnet = read("vnet.bicep");
+  const main = read("main.bicep");
+  assert.match(main, /^param workspaceNfsSubnetsEnabled bool = false$/m);
+  assert.match(main, /module Vnet '\.\/vnet\.bicep'[\s\S]*?workspaceNfsSubnetsEnabled: workspaceNfsSubnetsEnabled\s*\}/);
+  assert.match(vnet, /^param workspaceNfsSubnetsEnabled bool = false$/m);
+  assert.deepEqual(managedWorkspaceSubnetParameters("base-infra", { WORKSPACES_NFS_SUBNETS: "true" }), { workspaceNfsSubnetsEnabled: true });
+  assert.deepEqual(managedWorkspaceSubnetParameters("portal", { WORKSPACES_NFS_SUBNETS: "true" }), {});
+  // Appended after every other subnet, so no subnet's position moves.
+  assert.match(vnet, /winWorkersEnabled \? winWorkersSubnetEntry : \[\],\s*workspaceNfsSubnetsEnabled \? workspaceNfsSubnetEntries : \[\]\s*\)/);
+  const entries = vnet.slice(vnet.indexOf("var workspaceNfsSubnetEntries"), vnet.indexOf("var allSubnets"));
+  for (const subnet of ["workspaceNfsDataEndpointSubnet", "workspaceNfsPrivateEndpointSubnet"]) {
+    // Endpoint network policies on, or the NSG doesn't filter the endpoints' traffic.
+    assert.match(entries, new RegExp(`name: ${subnet}Name\\s*properties: \\{\\s*addressPrefix: ${subnet}Prefix\\s*` +
+      `privateEndpointNetworkPolicies: 'Enabled'\\s*networkSecurityGroup: \\{\\s*id: ${subnet}Nsg\\.id`));
+  }
+  const nsg = (name) => {
+    const start = vnet.indexOf(`resource ${name} `);
+    return vnet.slice(start, vnet.indexOf("\n}\n", start));
+  };
+  const data = nsg("workspaceNfsDataEndpointSubnetNsg");
+  assert.match(data, /sourceAddressPrefixes: \[\s*aksSubnetPrefix\s*workspaceWriterSubnetPrefix\s*\][\s\S]*destinationPortRange: '2049'/);
+  const privateExport = nsg("workspaceNfsPrivateEndpointSubnetNsg");
+  assert.match(privateExport, /sourceAddressPrefix: workspaceWriterSubnetPrefix\s*sourcePortRange: '\*'\s*destinationAddressPrefix: workspaceNfsPrivateEndpointSubnetPrefix\s*destinationPortRange: '2049'/);
+  assert.ok(!privateExport.includes("aksSubnetPrefix"), "no worker node reaches the private export");
+  for (const block of [data, privateExport]) assert.match(block, /^\s*workspaceNfsDenyOtherVnetRule\s*$/m);
+  assert.match(vnet, /var workspaceNfsDenyOtherVnetRule = \{\s*name: 'DenyOtherVnetInbound'\s*properties: \{\s*priority: 4000\s*direction: 'Inbound'\s*access: 'Deny'\s*protocol: '\*'\s*sourceAddressPrefix: 'VirtualNetwork'/);
+  // The defaults lie in the address space and overlap no other subnet.
+  const cidr = (value) => {
+    const [address, bits] = value.split("/");
+    const first = address.split(".").reduce((n, octet) => n * 256 + Number(octet), 0);
+    return { first, last: first + 2 ** (32 - Number(bits)) - 1 };
+  };
+  const defaults = Object.fromEntries([...vnet.matchAll(/^param (\w+SubnetPrefix) string = '([\d./]+)'$/gm)].map(([, name, value]) => [name, cidr(value)]));
+  const space = cidr(/^param addressSpace string = '([\d./]+)'$/m.exec(vnet)[1]);
+  for (const name of ["workspaceWriterSubnetPrefix", "workspaceNfsDataEndpointSubnetPrefix", "workspaceNfsPrivateEndpointSubnetPrefix"]) {
+    const range = defaults[name];
+    assert.ok(range && range.first >= space.first && range.last <= space.last, `${name} lies in the VNet`);
+    for (const [other, otherRange] of Object.entries(defaults)) {
+      if (other !== name) assert.ok(range.last < otherRange.first || otherRange.last < range.first, `${name} overlaps ${other}`);
+    }
+  }
 });
 
 test("the dedicated D8 profile matches the node taint and preserves KEDA replica ownership", (t) => {

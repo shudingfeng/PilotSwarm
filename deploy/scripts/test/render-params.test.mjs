@@ -145,6 +145,11 @@ test("real base-infra template renders the node-pool settings: the repocache poo
     assert.equal(render({}).repoCachePoolEnabled.value, false);
     assert.equal(render({}).userPoolMinCount.value, 1);
     assert.equal(render({}).linuxWorkerPoolEnabled, undefined);
+    // The managed NFS subnets' switch is added only when on, and with either backend.
+    assert.equal(render({}).workspaceNfsSubnetsEnabled, undefined);
+    assert.equal(render({ WORKSPACES_NFS_SUBNETS: "false" }).workspaceNfsSubnetsEnabled, undefined);
+    assert.equal(render({ WORKSPACES_ENABLED: "true", WORKSPACES_NFS_SUBNETS: " TRUE " }).workspaceNfsSubnetsEnabled.value, true);
+    assert.throws(() => render({ WORKSPACES_NFS_SUBNETS: "yes" }), /WORKSPACES_NFS_SUBNETS must be true or false/);
     const fixed = render({ LINUX_WORKER_MODE: "fixed", LINUX_WORKER_MAX_NODES: "50" });
     assert.equal(fixed.linuxWorkerPoolEnabled.value, true);
     assert.equal(fixed.linuxWorkerMinCount.value, 3);

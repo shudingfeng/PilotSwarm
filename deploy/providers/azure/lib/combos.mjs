@@ -1,5 +1,5 @@
 // The combination checks of the Azure provider's optional settings: the
-// Windows worker pool's and AZURE_POLICY_RESTRICTED's.
+// Windows worker pool's, AZURE_POLICY_RESTRICTED's and the managed NFS subnets'.
 // deploy/scripts/lib/overlay-contracts.mjs runs them in validateRequiredEnv,
 // beside the VPN gateway's, before any step of every service, and re-exports
 // them.
@@ -18,6 +18,7 @@ import {
   diskControllerTokenScope,
 } from "./settings.mjs";
 import { winWorkerExtraEnv, winWorkerFeedEndpoints } from "./bicep-parameters.mjs";
+import { managedWorkspaceSubnetsEnabled } from "./managed-workspaces.mjs";
 
 // Whether the workers and the portal reach Blob with their managed identity,
 // decided as the runtime decides it (createSessionBlobStore in
@@ -332,4 +333,36 @@ export function validatePolicyRestrictedCombo({ edgeMode, tlsSource, env }) {
   }
 
   return errors;
+}
+
+// ===========================================================================
+// Managed NFS workspace subnets combo validator.
+//
+// Returns `{ code, message, hint }` objects; empty with WORKSPACES_NFS_SUBNETS
+// off:
+//   workspace-nfs-subnets-settings      — WORKSPACES_NFS_SUBNETS has a value
+//                                         the deploy can't read.
+//   workspace-nfs-subnets-requires-vnet — WORKSPACES_NFS_SUBNETS=true needs
+//                                         EDGE_MODE 'afd' or 'private': the
+//                                         subnets join the stamp VNet, which
+//                                         public mode doesn't have.
+export function validateManagedWorkspaceSubnetsCombo({ edgeMode, env }) {
+  const hint =
+    "Change the setting in deploy/envs/local/<env>/.env. See the managed NFS workspaces guide, " +
+    "deploy/providers/azure/managed-workspaces.md.";
+  let enabled;
+  try {
+    enabled = managedWorkspaceSubnetsEnabled(env);
+  } catch (e) {
+    return [{ code: "workspace-nfs-subnets-settings", message: e.message, hint }];
+  }
+  const em = String(edgeMode ?? "").toLowerCase();
+  if (!enabled || em === "afd" || em === "private") return [];
+  return [{
+    code: "workspace-nfs-subnets-requires-vnet",
+    message:
+      `WORKSPACES_NFS_SUBNETS=true needs EDGE_MODE='afd' or 'private', not '${em}': the subnets join the ` +
+      "stamp VNet, which public mode doesn't have.",
+    hint,
+  }];
 }

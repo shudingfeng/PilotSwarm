@@ -102,6 +102,9 @@ param aksEntraIdAuthEnabled bool = false
 @description('Add the legacy `repocache` node pool: one node, no autoscaling, tainted so only the legacy workspace repo pod runs there. Turning it off does not delete the pool.')
 param repoCachePoolEnabled bool = false
 
+@description('Managed NFS workspaces: add the writer pool\'s subnet and the private endpoint subnets of the data exports and of the private export to the stamp VNet, each with its NSG (vnet.bicep). Follows WORKSPACES_NFS_SUBNETS, independent of the storage backend. Turning it off again makes the next run delete those subnets, which fails while anything uses them.')
+param workspaceNfsSubnetsEnabled bool = false
+
 @description('Whether to provision an Azure AI Foundry (Cognitive Services AIServices) account in this stamp. When true, foundry.bicep emits FOUNDRY_ENDPOINT and configures the selected Entra or key-auth path. When false, no Foundry resource is provisioned and Foundry catalog providers remain non-loadable.')
 param foundryEnabled bool = false
 
@@ -345,6 +348,7 @@ module Vnet './vnet.bicep' = if (edgeMode != 'public') {
     diskControllerWorkerPortIp: diskControllerWorkerPortIp
     storageBlobPrivateEndpointIp: storageBlobPrivateEndpointIp
     vpnClientAddressPool: vpnClientAddressPool
+    workspaceNfsSubnetsEnabled: workspaceNfsSubnetsEnabled
   }
 }
 
@@ -1114,6 +1118,11 @@ output diskPoolStateUrl string = winWorkersEnabled ? ControllerStorage!.outputs.
 output personalKeyVaultUri string = winWorkersEnabled ? PersonalKeyVault!.outputs.keyVaultUri : ''
 output deployKeyVaultName string = winWorkersEnabled ? DeployKeyVault!.outputs.keyVaultName : ''
 output winWorkerEgressIp string = winWorkersEnabled ? Vnet!.outputs.winWorkersNatIpAddress : ''
+// Managed NFS workspace subnets (workspaceNfsSubnetsEnabled only): the writer
+// pool and the storage private endpoints that the operator adds go there.
+output workspaceWriterSubnetId string = workspaceNfsSubnetsEnabled ? Vnet!.outputs.workspaceWriterSubnetId : ''
+output workspaceNfsDataEndpointSubnetId string = workspaceNfsSubnetsEnabled ? Vnet!.outputs.workspaceNfsDataEndpointSubnetId : ''
+output workspaceNfsPrivateEndpointSubnetId string = workspaceNfsSubnetsEnabled ? Vnet!.outputs.workspaceNfsPrivateEndpointSubnetId : ''
 
 // The coordination host's identity (empty without it): the Linux worker's
 // workload identity and database user, and the database job's member.

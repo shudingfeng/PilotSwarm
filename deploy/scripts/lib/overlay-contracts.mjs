@@ -32,9 +32,17 @@
 export { databaseOverlayOmittedKeys } from "./database-env.mjs";
 import { PORTAL_CONFIG_KEYS } from "./portal-config.mjs";
 import { PORTAL_SETTING_DEFAULTS } from "./aks-env.mjs";
-import { validatePolicyRestrictedCombo, validateWinWorkersCombo } from "../../providers/azure/lib/combos.mjs";
+import {
+  validateManagedWorkspaceSubnetsCombo,
+  validatePolicyRestrictedCombo,
+  validateWinWorkersCombo,
+} from "../../providers/azure/lib/combos.mjs";
 
-export { validatePolicyRestrictedCombo, validateWinWorkersCombo } from "../../providers/azure/lib/combos.mjs";
+export {
+  validateManagedWorkspaceSubnetsCombo,
+  validatePolicyRestrictedCombo,
+  validateWinWorkersCombo,
+} from "../../providers/azure/lib/combos.mjs";
 
 // Edge mode and TLS source value spaces. Mirrors `new-env.mjs` EDGE_MODES /
 // TLS_SOURCES — kept in sync via overlay-contracts.test.mjs.
@@ -303,13 +311,14 @@ export function validateRequiredEnv({ edgeMode, tlsSource, env }) {
   // differ — combo errors are not "set this key" errors and should not
   // direct operators at the scaffolder. Gated on VPN_GATEWAY_ENABLED=true
   // inside validateVpnGatewayCombo so non-VPN stamps are unaffected. The
-  // AZURE_POLICY_RESTRICTED and Windows worker pool checks share the channel, each
-  // gated on its own settings.
+  // AZURE_POLICY_RESTRICTED, Windows worker pool and managed NFS subnet checks share
+  // the channel, each gated on its own settings.
   const vpnCodes = validateVpnGatewayCombo({ edgeMode, tlsSource, env });
   const combo = [
     ...vpnCodes.map(describeVpnComboError),
     ...validatePolicyRestrictedCombo({ edgeMode, tlsSource, env }),
     ...validateWinWorkersCombo({ edgeMode, tlsSource, env }),
+    ...validateManagedWorkspaceSubnetsCombo({ edgeMode, env }),
   ];
   return { missing, combo };
 }

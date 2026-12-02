@@ -30,7 +30,10 @@ operations, and sandbox Git HTTP operations still need the service.
    rename, locking, and cross-node visibility. Test these with the actual CSI
    driver and mount options. The deployment check accepts native NFS PVs or
    Azure Files CSI PVs with `volumeAttributes.protocol: nfs`; credentialed
-   SMB and object-storage emulation are not supported.
+   SMB and object-storage emulation are not supported. The Azure Files CSI
+   driver changes each mount root's mode to 0777 unless the PV's
+   `volumeAttributes` set `mountPermissions: "0"`, and adds `actimeo=30`
+   unless its mount options set `actimeo`; set both.
 2. Use private storage endpoints, with public storage access disabled, and
    explicitly restrict access to the authorized node subnets. The service
    runs on a separately provisioned Linux node pool labeled
@@ -47,6 +50,20 @@ operations, and sandbox Git HTTP operations still need the service.
    origins only. Qualify the rules
    with the actual CNI, SNAT and node mount network path, including negative
    tests. Namespace and NetworkPolicy alone do not secure node NFS traffic.
+
+   `WORKSPACES_NFS_SUBNETS=true` makes base-infra add three subnets to the
+   stamp VNet, each with its own NSG: `wswriter-subnet` (`10.20.34.0/24`) for
+   the writer pool, and `nfsdata-pe-subnet` (`10.20.35.0/28`) and
+   `nfspriv-pe-subnet` (`10.20.35.16/28`) for the private endpoints of the
+   data exports and of the private export. Endpoint network policies are on
+   in both endpoint subnets. Their NSGs admit NFS (TCP 2049) to the data
+   endpoints only from the AKS and writer subnets, and to the private
+   endpoint only from the writer subnet, then deny the rest of the VNet. Put
+   the writer pool and the private endpoints there; pod traffic still needs
+   the cluster-side deny above. Base-infra lists the VNet's subnets, so its
+   next run would try to delete a subnet added by hand. The setting doesn't
+   depend on the storage backend: turn it on and run base-infra before
+   preparing the storage.
 3. Use Kubernetes RBAC and admission controls so untrusted workloads cannot
    create pods using the writer's claim or node pool, run host-network or
    privileged pods, mount host paths, or access the writer container. The

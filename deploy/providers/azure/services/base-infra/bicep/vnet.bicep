@@ -16,6 +16,13 @@
 // worker VMs: a NAT gateway with a static public IP gives them outbound access
 // (a Flexible scale set's VMs have no default outbound access), and its NSG
 // keeps them from reaching each other and the rest of the VNet.
+//
+// With workspaceNfsSubnetsEnabled (WORKSPACES_NFS_SUBNETS=true) it gets the
+// managed NFS workspaces' subnets, each with its own NSG: `wswriter-subnet` for
+// the workspace writer's node pool, and `nfsdata-pe-subnet` and
+// `nfspriv-pe-subnet` for the private endpoints of the data exports and of the
+// private export (deploy/providers/azure/managed-workspaces.md). The VNet lists
+// its subnets, so a subnet added by hand would be deleted by the next run.
 // ==============================================================================
 
 @description('Azure region.')
@@ -72,6 +79,18 @@ param dnsResolverInboundIp string = '10.20.19.4'
 @description('With vpnGatewayEnabled, the VPN client address pool. It lies outside the VNet, so the worker subnet\'s NSG denies it separately.')
 param vpnClientAddressPool string = '172.16.200.0/24'
 
+@description('Managed NFS workspaces: add the workspace writer\'s node subnet and the private endpoint subnets of the data exports and of the private export, each with its NSG. False keeps the VNet unchanged.')
+param workspaceNfsSubnetsEnabled bool = false
+
+@description('Workspace writer node subnet prefix. Created only with workspaceNfsSubnetsEnabled.')
+param workspaceWriterSubnetPrefix string = '10.20.34.0/24'
+
+@description('Private endpoint subnet prefix for the data exports (repositories, home and shared). Created only with workspaceNfsSubnetsEnabled.')
+param workspaceNfsDataEndpointSubnetPrefix string = '10.20.35.0/28'
+
+@description('Private endpoint subnet prefix for the private export, which only the writer reaches. Created only with workspaceNfsSubnetsEnabled.')
+param workspaceNfsPrivateEndpointSubnetPrefix string = '10.20.35.16/28'
+
 var vnetName = '${resourceNamePrefix}-vnet'
 var aksSubnetName = 'aks-subnet'
 var appGatewaySubnetName = 'appgw-subnet'
@@ -82,6 +101,9 @@ var privateEndpointSubnetName = 'pe-subnet'
 var gatewaySubnetName = 'GatewaySubnet'
 var dnsResolverInboundSubnetName = 'dns-resolver-inbound-subnet'
 var winWorkersSubnetName = 'win-workers-subnet'
+var workspaceWriterSubnetName = 'wswriter-subnet'
+var workspaceNfsDataEndpointSubnetName = 'nfsdata-pe-subnet'
+var workspaceNfsPrivateEndpointSubnetName = 'nfspriv-pe-subnet'
 var privateEndpointSubnetEnabled = policyRestricted || winWorkersEnabled
 
 // Explicit subnet NSGs (policyRestricted only). A policy-managed subscription's
@@ -296,6 +318,84 @@ resource winWorkersSubnetNsg 'Microsoft.Network/networkSecurityGroups@2024-05-01
   }
 }
 
+// ─── Managed NFS workspace subnets (workspaceNfsSubnetsEnabled only) ───
+
+// The writer's nodes reach both endpoint subnets; Azure's default rules apply.
+resource workspaceWriterSubnetNsg 'Microsoft.Network/networkSecurityGroups@2024-05-01' = if (workspaceNfsSubnetsEnabled) {
+  name: '${resourceNamePrefix}-${workspaceWriterSubnetName}-nsg'
+  location: location
+}
+
+// Endpoint network policies are on in both endpoint subnets, so these NSGs
+// filter the endpoints' traffic. NFS 4.1 needs TCP 2049 only. Node mounts come
+// from the node subnets; pod traffic to the endpoints must be denied in the
+// cluster too (managed-workspaces.md, step 2), because it leaves through its
+// node's address.
+var workspaceNfsDenyOtherVnetRule = {
+  name: 'DenyOtherVnetInbound'
+  properties: {
+    priority: 4000
+    direction: 'Inbound'
+    access: 'Deny'
+    protocol: '*'
+    sourceAddressPrefix: 'VirtualNetwork'
+    sourcePortRange: '*'
+    destinationAddressPrefix: '*'
+    destinationPortRange: '*'
+  }
+}
+
+resource workspaceNfsDataEndpointSubnetNsg 'Microsoft.Network/networkSecurityGroups@2024-05-01' = if (workspaceNfsSubnetsEnabled) {
+  name: '${resourceNamePrefix}-${workspaceNfsDataEndpointSubnetName}-nsg'
+  location: location
+  properties: {
+    securityRules: [
+      {
+        // The workers' and the writer's nodes mount the data exports.
+        name: 'AllowNfsFromNodeSubnets'
+        properties: {
+          priority: 300
+          direction: 'Inbound'
+          access: 'Allow'
+          protocol: 'Tcp'
+          sourceAddressPrefixes: [
+            aksSubnetPrefix
+            workspaceWriterSubnetPrefix
+          ]
+          sourcePortRange: '*'
+          destinationAddressPrefix: workspaceNfsDataEndpointSubnetPrefix
+          destinationPortRange: '2049'
+        }
+      }
+      workspaceNfsDenyOtherVnetRule
+    ]
+  }
+}
+
+resource workspaceNfsPrivateEndpointSubnetNsg 'Microsoft.Network/networkSecurityGroups@2024-05-01' = if (workspaceNfsSubnetsEnabled) {
+  name: '${resourceNamePrefix}-${workspaceNfsPrivateEndpointSubnetName}-nsg'
+  location: location
+  properties: {
+    securityRules: [
+      {
+        // Only the writer's nodes mount the private export.
+        name: 'AllowNfsFromWriterSubnet'
+        properties: {
+          priority: 300
+          direction: 'Inbound'
+          access: 'Allow'
+          protocol: 'Tcp'
+          sourceAddressPrefix: workspaceWriterSubnetPrefix
+          sourcePortRange: '*'
+          destinationAddressPrefix: workspaceNfsPrivateEndpointSubnetPrefix
+          destinationPortRange: '2049'
+        }
+      }
+      workspaceNfsDenyOtherVnetRule
+    ]
+  }
+}
+
 var baseSubnets = [
   {
     name: aksSubnetName
@@ -401,11 +501,46 @@ var winWorkersSubnetEntry = [
   }
 ]
 
+// Managed NFS workspace subnets (workspaceNfsSubnetsEnabled), after the
+// Windows worker subnet so no position above moves.
+var workspaceNfsSubnetEntries = [
+  {
+    name: workspaceWriterSubnetName
+    properties: {
+      addressPrefix: workspaceWriterSubnetPrefix
+      networkSecurityGroup: {
+        id: workspaceWriterSubnetNsg.id
+      }
+    }
+  }
+  {
+    name: workspaceNfsDataEndpointSubnetName
+    properties: {
+      addressPrefix: workspaceNfsDataEndpointSubnetPrefix
+      privateEndpointNetworkPolicies: 'Enabled'
+      networkSecurityGroup: {
+        id: workspaceNfsDataEndpointSubnetNsg.id
+      }
+    }
+  }
+  {
+    name: workspaceNfsPrivateEndpointSubnetName
+    properties: {
+      addressPrefix: workspaceNfsPrivateEndpointSubnetPrefix
+      privateEndpointNetworkPolicies: 'Enabled'
+      networkSecurityGroup: {
+        id: workspaceNfsPrivateEndpointSubnetNsg.id
+      }
+    }
+  }
+]
+
 var allSubnets = concat(
   baseSubnets,
   vpnGatewayEnabled ? concat(gatewaySubnetEntry, dnsResolverInboundSubnetEntry) : [],
   privateEndpointSubnetEnabled ? privateEndpointSubnetEntry : [],
-  winWorkersEnabled ? winWorkersSubnetEntry : []
+  winWorkersEnabled ? winWorkersSubnetEntry : [],
+  workspaceNfsSubnetsEnabled ? workspaceNfsSubnetEntries : []
 )
 
 resource vnet 'Microsoft.Network/virtualNetworks@2024-01-01' = {
@@ -448,3 +583,7 @@ output privateEndpointSubnetId string = privateEndpointSubnetEnabled ? '${vnet.i
 output winWorkersSubnetId string = winWorkersEnabled ? '${vnet.id}/subnets/${winWorkersSubnetName}' : ''
 output winWorkersSubnetName string = winWorkersSubnetName
 output winWorkersNatIpAddress string = winWorkersEnabled ? winWorkersNatIp!.properties.ipAddress : ''
+// Managed NFS workspace subnets — workspaceNfsSubnetsEnabled only. By name.
+output workspaceWriterSubnetId string = workspaceNfsSubnetsEnabled ? '${vnet.id}/subnets/${workspaceWriterSubnetName}' : ''
+output workspaceNfsDataEndpointSubnetId string = workspaceNfsSubnetsEnabled ? '${vnet.id}/subnets/${workspaceNfsDataEndpointSubnetName}' : ''
+output workspaceNfsPrivateEndpointSubnetId string = workspaceNfsSubnetsEnabled ? '${vnet.id}/subnets/${workspaceNfsPrivateEndpointSubnetName}' : ''
