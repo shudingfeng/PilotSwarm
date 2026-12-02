@@ -296,7 +296,10 @@ test("managed-nfs repo service is HTTP-only, fenced, and the sole consumer of th
   assert.equal(deployment.spec.strategy.type, "Recreate");
   const spec = deployment.spec.template.spec;
   assert.equal(spec.nodeSelector["pilotswarm.dev/pool"], "workspace-writer");
-  assert.ok(!spec.tolerations.some(({ key }) => key === "pilotswarm.dev/repo-cache"));
+  // Only the writer pool's toleration: the base's is gone, and no list directive is left in as an element.
+  assert.deepEqual(spec.tolerations, [
+    { key: "pilotswarm.dev/workspace-writer", operator: "Equal", value: "true", effect: "NoSchedule" },
+  ]);
   assert.equal(spec.initContainers?.length ?? 0, 0);
   assert.deepEqual(spec.containers.map(({ name }) => name), ["repo-service"]);
   const app = spec.containers[0];

@@ -12,8 +12,10 @@ spec:
       nodeSelector:
         kubernetes.io/os: linux
         pilotswarm.dev/pool: workspace-writer
+      # A pod's tolerations have no merge key, so this list replaces the base's
+      # whole. A `$patch: replace` element would stay in it as an empty
+      # toleration, which the API server refuses.
       tolerations:
-        - $patch: replace
         - key: pilotswarm.dev/workspace-writer
           operator: Equal
           value: "true"
