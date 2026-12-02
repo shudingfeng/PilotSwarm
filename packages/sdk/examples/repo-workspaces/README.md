@@ -26,7 +26,7 @@ Every session also gets two default folders (proposal section 4.11):
 
 | File | Runs on | What it does |
 |---|---|---|
-| `repo-service.mjs` | the repo pod | Owns the mirrors (`repos/<repo>.git`) and the session clones (`sessions/<rootSessionId>/<repo>`). Mirrors each repo at start and fetches every few minutes. Keeps the leases, removes stale git lock files, removes clones no session has used for a while (idle cleanup, below), runs named mirror maintenance only, and mints tokens for the remotes of the repos it serves. Mirror fetch and maintenance need the admin token (`REPO_SERVICE_ADMIN_TOKEN`), which workers never get. `node repo-service.mjs` starts the legacy/local service; see `startRepoService()` for the environment. |
+| `repo-service.mjs` | the repo pod | Owns the mirrors (`repos/<repo>.git`) and the session clones (`sessions/<rootSessionId>/<repo>`). Mirrors each repo at start and fetches every few minutes, packing the mirror's refs after each fetch so a clone reads one file rather than one per branch and tag. Makes clones that check out in parallel (`checkout.workers`) and keep that and the untracked cache in their config, which matters on a network file system. Keeps the leases, removes stale git lock files, removes clones no session has used for a while (idle cleanup, below), runs named mirror maintenance only, and mints tokens for the remotes of the repos it serves. Mirror fetch and maintenance need the admin token (`REPO_SERVICE_ADMIN_TOKEN`), which workers never get. `node repo-service.mjs` starts the legacy/local service; see `startRepoService()` for the environment. |
 | `sandbox-remote.mjs` | the repo pod | A sandbox remote per repo (`remotes/<repo>.git`), served over git smart HTTP by the repo service. Session clones push there, never to the real upstream. Its `pre-receive` hook refuses deletions, pushes to `main`, `master` and `release/*`, and non-fast-forward updates. |
 | `nfs-server.sh` | the repo pod | Starts the node kernel's NFS server for the repo pod's exports (NFS 4.1 and 4.2 only). Needs a privileged container. |
 | `attacher.mjs` | each worker node | The node attacher: mounts each root's NFS export at `/mnt/ps/<root>` on the node, at start and when asked over a unix socket. A root it cannot mount at start (the repo pod may come up later) is retried every 30 s. Worker pods see `/mnt/ps` at `/ws`. It never unmounts. |
@@ -99,6 +99,8 @@ REPO_SERVICE_IDLE_CLONE_HOURS=168           remove a clone no session has used f
 REPO_SERVICE_REGISTER_PREFIXES=https://github.com/acme/   optional: URL prefixes agents may add
                                             repos from with add_repo (comma list; unset = off)
 REPO_SERVICE_REGISTER_MAX=50                optional: how many repos may be added
+REPO_SERVICE_CHECKOUT_WORKERS=16            optional: how many processes write a new clone's
+                                            files (git's checkout.workers; default 16)
 ```
 
 A repo with `remote` instead of `sandbox` uses its real remote, and the
