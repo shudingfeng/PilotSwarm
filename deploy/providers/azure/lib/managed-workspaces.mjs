@@ -10,14 +10,34 @@ export const MANAGED_WORKSPACE_CLAIMS = Object.freeze([
 ]);
 const LAYOUT_SETTING = "WORKSPACES_NFS_LAYOUT_ID";
 const ISOLATION_SETTING = "WORKSPACES_NFS_ISOLATION_CONFIRMED";
+const SUBNETS_SETTING = "WORKSPACES_NFS_SUBNETS";
 const DNS_LABEL = /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/;
 const LAYOUT_ID = /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/;
 
 export const MANAGED_WORKSPACE_DEFAULTS = Object.freeze({
   WORKSPACES_STORAGE_BACKEND: "legacy",
   [ISOLATION_SETTING]: "false",
+  [SUBNETS_SETTING]: "false",
   ...Object.fromEntries([...MANAGED_WORKSPACE_CLAIMS, LAYOUT_SETTING].map((key) => [key, ""])),
 });
+
+// WORKSPACES_NFS_SUBNETS=true adds the managed NFS subnets to the stamp VNet:
+// the writer pool's, and the private endpoint subnets of the data exports and
+// of the private export, each with its NSG (vnet.bicep). It doesn't depend on
+// the storage backend, so a stamp's network can be ready before its data moves.
+export function managedWorkspaceSubnetsEnabled(env) {
+  const raw = env?.[SUBNETS_SETTING];
+  const value = String(raw ?? "").trim().toLowerCase();
+  if (value === "true") return true;
+  if (value === "false" || value === "") return false;
+  throw new Error(`${SUBNETS_SETTING} must be true or false, not '${raw}'.`);
+}
+
+// base-infra's parameter for those subnets, only when they're on.
+export function managedWorkspaceSubnetParameters(module, env) {
+  if (module !== "base-infra" || !managedWorkspaceSubnetsEnabled(env)) return {};
+  return { workspaceNfsSubnetsEnabled: true };
+}
 
 export function managedWorkspaceConfig(env, enabled) {
   const setting = (key) => String(env?.[key] ?? "").trim();
