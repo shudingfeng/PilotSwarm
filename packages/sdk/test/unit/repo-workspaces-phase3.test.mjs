@@ -111,6 +111,18 @@ describe("a repo mirrored from an upstream, with a sandbox remote", () => {
         assert.ok(await git(["-C", path.join(root, "remotes", "app.git"), "rev-parse", "--verify", "refs/heads/agent/fix-1"]), "the pushed branch stays");
     });
 
+    it("packs the mirror's refs after prepare and after each refresh: a clone reads one file, not one per branch", async () => {
+        const mirror = path.join(root, "repos", "app.git");
+        const looseRefs = () => fs.readdirSync(path.join(mirror, "refs"), { recursive: true, withFileTypes: true })
+            .filter((entry) => entry.isFile())
+            .map((entry) => path.relative(mirror, path.join(entry.parentPath, entry.name)));
+        assert.deepEqual(looseRefs(), []);
+        const moved = await fixture.pushUpstream({ branch: "main" });
+        await service.refresh();
+        assert.deepEqual(looseRefs(), []);
+        assert.match(fs.readFileSync(path.join(mirror, "packed-refs"), "utf8"), new RegExp(`^${moved} refs/heads/main$`, "m"));
+    });
+
     it("the sandbox's hook cannot be changed by a session: it is rewritten at prepare", async () => {
         const hook = path.join(root, "remotes", "app.git", "hooks", "pre-receive");
         fs.writeFileSync(hook, "#!/bin/sh\nexit 0\n");

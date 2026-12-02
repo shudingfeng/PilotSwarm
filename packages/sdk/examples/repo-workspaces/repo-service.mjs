@@ -77,6 +77,12 @@ export const DEFAULT_REGISTER_MAX = 50;
 export const DEFAULT_REGISTER_WAIT_MS = 120 * 1000;
 /** The longest one git network call of an added repo's first mirror may take. */
 export const DEFAULT_REGISTER_TIMEOUT_MS = 30 * 60 * 1000;
+/**
+ * How many processes write a session clone's files at checkout. On a network
+ * file system each file costs several round trips; on Azure Files NFS a
+ * 4,700-file checkout took 110 s with one, 26 s with 16 and 24 s with 32.
+ */
+export const DEFAULT_CHECKOUT_WORKERS = 16;
 const REGISTER_PROTOCOLS = new Set(["https:", "http:", "file:"]);
 const MIRROR_FETCH_REFS = ["+refs/heads/*:refs/heads/*", "+refs/tags/*:refs/tags/*"];
 const ADOPT_FIELDS = ["agents", "skills", "instructions"];
@@ -367,6 +373,8 @@ export function createRepoService(options) {
     if (!Number.isInteger(registerMax) || registerMax < 0) throw new Error(`registerMax must be a whole number, not "${registerMax}"`);
     const registerWaitMs = options.registerWaitMs ?? DEFAULT_REGISTER_WAIT_MS;
     const registerTimeoutMs = options.registerTimeoutMs ?? DEFAULT_REGISTER_TIMEOUT_MS;
+    const checkoutWorkers = options.checkoutWorkers ?? DEFAULT_CHECKOUT_WORKERS;
+    if (!Number.isInteger(checkoutWorkers) || checkoutWorkers < 1) throw new Error(`checkoutWorkers must be a whole number from 1, not "${checkoutWorkers}"`);
     // Repos being added: name -> { upstream, startedAt, done }. Failed adds: name -> { upstream, message, failedAt }.
     const registering = new Map();
     const adopting = new Map();
@@ -408,6 +416,20 @@ export function createRepoService(options) {
     /** One clone event: a JSON line with the time, this component and the event name first. */
     const emit = (event, fields) => {
         try { log({ time: iso(now()), component: "repo-service", event, ...fields }); } catch { /* logging never fails a request */ }
+    };
+    /**
+     * A fetch writes each ref it changes as a file of its own, and nothing else
+     * packs a mirror's refs (automatic maintenance is off), so every clone would
+     * read one file per branch and tag: seconds on a network file system.
+     * pack-refs never touches objects, so shared clones stay valid. A failure
+     * leaves the refs loose, which is only slower.
+     */
+    const packMirrorRefs = async (repo, mirror) => {
+        try {
+            await runGit(["-C", mirror, "pack-refs", "--all"]);
+        } catch (error) {
+            emit("mirror.pack_refs_failed", { repo, message: String(error?.message ?? error) });
+        }
     };
     // clones: checkout -> { rootSessionId, repo, createdAt, lastUsedAt, users, previous? }
     //   users     the sessions that took a lease on it, newest last
@@ -587,6 +609,7 @@ export function createRepoService(options) {
         ]) await runGit(["-C", mirror, "config", key, value]);
         await runGit(["-C", mirror, "config", "--add", "remote.origin.fetch", MIRROR_FETCH_REFS[1]]);
         await runGit(["-C", mirror, "fetch", "-q", "--prune", "origin"], { env: networkGitEnv(), timeoutMs });
+        await packMirrorRefs(repo, mirror);
         await followUpstreamHead(mirror, { timeoutMs });
         return mirror;
     }
@@ -722,7 +745,14 @@ export function createRepoService(options) {
             // the upload-pack that reads the mirror. So the exception is given
             // to that upload-pack only, and names only this mirror.
             const uploadPack = `git -c ${shellQuote(`safe.directory=${mirror}`)} upload-pack`;
-            await cloneGit(["clone", "-q", "--shared", `--upload-pack=${uploadPack}`, mirror, target]);
+            // --config applies before the checkout and stays in the clone, so the
+            // agent's own switches and status use it too.
+            await cloneGit([
+                "clone", "-q", "--shared",
+                "--config", `checkout.workers=${checkoutWorkers}`,
+                "--config", "core.untrackedCache=true",
+                `--upload-pack=${uploadPack}`, mirror, target,
+            ]);
             // Relative alternates keep the clone valid at the same path on every pod.
             const objectsDir = path.join(target, ".git", "objects");
             const alternatesFile = path.join(objectsDir, "info", "alternates");
@@ -957,6 +987,7 @@ export function createRepoService(options) {
                         throw new ServiceError(409, "REPO_EXISTS", `${path.relative(root, mirror)} exists and mirrors another URL; pass another name`);
                     }
                     await runGit(["-C", mirror, "fetch", "-q", "--prune", "origin"], { env: networkGitEnv(), timeoutMs: registerTimeoutMs });
+                    await packMirrorRefs(repo, mirror);
                     await followUpstreamHead(mirror, { timeoutMs: registerTimeoutMs });
                 } else {
                     madeMirror = true;
@@ -1194,6 +1225,7 @@ export function createRepoService(options) {
             repoConfig(repo);
             const mirror = await ensureMirror(repo);
             await runGit(["-C", mirror, "fetch", "-q", "--prune", "origin"]);
+            await packMirrorRefs(repo, mirror);
             return { fetched: true };
         },
 
@@ -1260,6 +1292,7 @@ export function createRepoService(options) {
             const mirror = mirrorPath(repo);
             if (!fs.existsSync(mirror)) return;
             await runGit(["-C", mirror, "fetch", "-q", "--prune", "origin"], { env: networkGitEnv() });
+            await packMirrorRefs(repo, mirror);
             if (config?.sandbox) await sandboxRemotes().syncFromMirror(repo, mirror);
         });
     }
@@ -1360,6 +1393,8 @@ export function createRepoService(options) {
  *                            Anyone who reaches the port, agents included, can then have the
  *                            service mirror any repo its git credentials read under them.
  *   REPO_SERVICE_REGISTER_MAX       how many repos may be added (default 50)
+ *   REPO_SERVICE_CHECKOUT_WORKERS   how many processes write a new clone's files (default 16;
+ *                            git's checkout.workers, kept in the clone's config)
  * Token minting and the worker registry are deployment-specific; wire them
  * in a wrapper that calls createRepoService() with mintToken and isWorkerAlive.
  */
@@ -1384,6 +1419,7 @@ export function createRepoServiceFromEnv(env, serviceOptions) {
         idleCloneMs: idleCloneMsFromEnv(env.REPO_SERVICE_IDLE_CLONE_HOURS),
         registerPrefixes: env.REPO_SERVICE_REGISTER_PREFIXES || undefined,
         registerMax: env.REPO_SERVICE_REGISTER_MAX ? Number(env.REPO_SERVICE_REGISTER_MAX) : undefined,
+        checkoutWorkers: env.REPO_SERVICE_CHECKOUT_WORKERS ? Number(env.REPO_SERVICE_CHECKOUT_WORKERS) : undefined,
         ...serviceOptions,
     });
 }

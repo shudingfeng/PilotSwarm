@@ -20,6 +20,7 @@ import { spawn } from "node:child_process";
 import { createGitFixture, git, gitEnv, tryGit } from "../helpers/git-fixture.mjs";
 import { startGitTokenServer } from "../helpers/git-token-server.mjs";
 import {
+    DEFAULT_CHECKOUT_WORKERS,
     MAINTENANCE_OPERATIONS,
     createRepoService,
     parseCheckout,
@@ -77,6 +78,9 @@ describe("repo service: clones", () => {
         // Untrimmed: the first value is the empty helper that clears inherited ones.
         assert.equal((await tryGit(["-C", clone, "config", "--local", "--get-all", "credential.helper"])).stdout, "\n!echo helper\n");
         assert.equal(await git(["-C", clone, "config", "--local", "credential.useHttpPath"]), "true");
+        // Parallel checkout and the untracked cache stay in the clone for the agent's own switches and status.
+        assert.equal(await git(["-C", clone, "config", "--local", "checkout.workers"]), String(DEFAULT_CHECKOUT_WORKERS));
+        assert.equal(await git(["-C", clone, "config", "--local", "core.untrackedCache"]), "true");
         assert.equal((await git(["-C", clone, "fsck"])).includes("error"), false);
 
         const again = await svc.call("POST", "/v1/clones", { rootSessionId: "tree-a", repo: "app" });
@@ -91,6 +95,17 @@ describe("repo service: clones", () => {
         assert.equal((await svc.call("POST", "/v1/clones", { rootSessionId: "tree-a", repo: "nope" })).body.error.code, "REPO_UNKNOWN");
         assert.equal(parseCheckout("sessions/tree-a/app").repo, "app");
         assert.equal(parseCheckout("repos/app.git"), null);
+    });
+
+    it("checks a clone out with the configured number of workers, and refuses a count below one", async () => {
+        const fx = await fixture();
+        const svc = await serviceFor(fx, { checkoutWorkers: 3 });
+        const made = await svc.call("POST", "/v1/clones", { rootSessionId: "tree-w", repo: "app" });
+        assert.equal(made.status, 200, JSON.stringify(made.body));
+        assert.equal(await git(["-C", made.body.path, "config", "--local", "checkout.workers"]), "3");
+        for (const checkoutWorkers of [0, 1.5]) {
+            assert.throws(() => createRepoService({ root: fx.root, repos: {}, checkoutWorkers }), /checkoutWorkers must be a whole number from 1/);
+        }
     });
 });
 
@@ -218,6 +233,21 @@ describe("repo service: mirror maintenance (G2)", () => {
 
         const off = await serviceFor(fx);
         assert.equal((await off.call("POST", "/v1/maintenance", { repo: "app", operation: "gc" }, admin)).body.error.code, "ADMIN_DISABLED");
+    });
+
+    it("a fetch whose ref packing fails still succeeds, and logs the failure", async () => {
+        const fx = await fixture();
+        const events = [];
+        const svc = await serviceFor(fx, {
+            adminToken: "admin-secret",
+            log: (entry) => events.push(entry),
+            runGit: (args) => (args.includes("pack-refs") ? Promise.reject(new Error("packed-refs.lock exists")) : git(args)),
+        });
+        const fetched = await svc.call("POST", "/v1/mirrors/fetch", { repo: "app" }, { authorization: "Bearer admin-secret" });
+        assert.equal(fetched.status, 200, JSON.stringify(fetched.body));
+        assert.equal(fetched.body.fetched, true);
+        assert.deepEqual(events.filter((e) => e.event === "mirror.pack_refs_failed").map((e) => [e.repo, e.message]),
+            [["app", "packed-refs.lock exists"]]);
     });
 
     it("every named operation pins gc.pruneExpire=never or keeps unreachable objects", () => {
