@@ -146,7 +146,9 @@ const receipt = await service.adoptPreparedRepository("app", {
   names, trailing dots and case-only alias collisions are refused. A used
   remote or upstream cannot be adopted under another alias. A conflicting
   definition, including credentials or adoption flags, is refused even
-  while the first call is running. Exact normalized concurrent retries join
+  while the first call is running (change a credential reference with a
+  [credential rebind](#moving-a-repository-to-another-credential-reference)).
+  Exact normalized concurrent retries join
   that call; later retries return its original `{ repo, defaultBranch }`
   receipt without rewriting state. Matching startup-configured repositories
   can also be adopted; omitted and explicit false adoption flags are equivalent.
@@ -193,6 +195,64 @@ capturing a startup-only catalog. Existing callbacks taking just `repo`
 and `url` still work. Tokens are never put in service state.
 `GET /v1/repos` includes `defaultBranch` read from each actual mirror HEAD,
 or `null` when unavailable; it never guesses `main` or `master`.
+
+### Moving a repository to another credential reference
+
+A served repository, configured or adopted, can move to another credential
+reference without restarting the service: the next token or mirror fetch
+resolves the new reference, and nothing else about the repository changes.
+The move has two phases around the embedding application's own
+configuration update, so a crash between them is recoverable. Like adoption,
+these are trusted **programmatic** seams for the embedding application, not
+HTTP endpoints or agent tools; verify the new reference before beginning.
+
+```js
+// 1. Record the rebind. expectedCredentialKey is an optional compare-and-swap.
+await service.beginCredentialRebind("app", {
+    credentialKey: "shared-credential",
+    expectedCredentialKey: "repository-credential",
+});
+// { repo: "app", from: "repository-credential", to: "shared-credential", pending: true }
+
+// 2. Update the configuration the service starts from, then:
+await service.commitCredentialRebind("app", { credentialKey: "shared-credential" });
+// { repo: "app", credentialKey: "shared-credential", changed: true }
+
+// Or, if the configuration update failed:
+await service.abortCredentialRebind("app", { credentialKey: "shared-credential" });
+// { repo: "app", aborted: true }
+```
+
+- **Begin** records `{ from, to }` under the name in the state file
+  (`credentialRebinds`); the live configuration doesn't change. An exact
+  retry returns the recorded rebind; another target while one is pending,
+  or an adoption or addition of the name in progress, is refused. Asking for
+  the reference the repository already uses returns `pending: false`
+  without writing state. An adoption of a name with a pending rebind is
+  refused.
+- **Commit** writes the new definition (to `trustedRepositories` for an
+  adopted repository) and removes the record in the same snapshot, then
+  switches the live configuration. A retry after a commit returns
+  `changed: false`.
+- **Abort** removes the record and keeps the old reference; without a
+  pending rebind it returns `aborted: false`.
+- A restart settles a record left by a crash before serving: when the
+  startup configuration names the new reference the rebind completes, when
+  it names the old one it is rolled back, and any other reference fails
+  startup with `STATE_INVALID`. An adopted repository the startup
+  configuration omits keeps its trusted definition; a repository that is no
+  longer served drops its record. The settled state is written at once.
+- The embedding application owns its configuration: a configured
+  repository's startup definition must name the new reference after the
+  commit, or the next start uses the old one.
+
+Errors: `BAD_REQUEST` (400) for an invalid request; `REPO_UNKNOWN` (404);
+`REPO_NO_CREDENTIAL` for a sandbox repository or one without an opaque
+credential reference (letters, digits, `.`, `_`, `:` and `-`, starting with
+a letter or digit, at most 128 characters), `STATE_REQUIRED`, `REPO_BUSY`,
+`REPO_CHANGED` when `expectedCredentialKey` doesn't match,
+`REBIND_NOT_PENDING` when a commit or abort names no pending rebind of that
+reference, and `STATE_CONFLICT` (409).
 
 ### Adding repos at run time
 
@@ -449,6 +509,9 @@ an entry's age decides. Proposal section 12.2 has the list.
   as another uid than the mirror's owner, the attacher, the plain-root provider.
 - `test/unit/repo-workspaces-managed.test.mjs`: managed NFS layout checks,
   exclusive writer admission and private sandbox storage (local fixtures only).
+- `test/unit/repo-workspaces-credential-rebind.test.mjs`: moving a repository to
+  another credential reference, its refusals, and settling an interrupted
+  rebind at the next start.
 - `test/unit/repo-workspaces-idle-cleanup.test.mjs`: idle cleanup, removal
   records, restore and the one-time note (I1 to I8).
 - `test/unit/repo-workspaces-home.test.mjs`: the home provider: folder names,
