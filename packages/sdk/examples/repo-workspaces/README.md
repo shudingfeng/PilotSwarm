@@ -247,11 +247,12 @@ await service.abortCredentialRebind("app", { credentialKey: "shared-credential" 
   commit, or the next start uses the old one.
 
 Errors: `BAD_REQUEST` (400) for an invalid request; `REPO_UNKNOWN` (404);
-`REPO_NO_CREDENTIAL` for a sandbox repository or one without a credential
-reference, `STATE_REQUIRED`, `REPO_BUSY`, `REPO_CHANGED` when
-`expectedCredentialKey` doesn't match, `REBIND_NOT_PENDING` when a commit
-or abort names no pending rebind of that reference, and `STATE_CONFLICT`
-(409).
+`REPO_NO_CREDENTIAL` for a sandbox repository or one without an opaque
+credential reference (letters, digits, `.`, `_`, `:` and `-`, starting with
+a letter or digit, at most 128 characters), `STATE_REQUIRED`, `REPO_BUSY`,
+`REPO_CHANGED` when `expectedCredentialKey` doesn't match,
+`REBIND_NOT_PENDING` when a commit or abort names no pending rebind of that
+reference, and `STATE_CONFLICT` (409).
 
 ### Adding repos at run time
 

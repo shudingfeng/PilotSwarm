@@ -755,8 +755,9 @@ export function createRepoService(options) {
             }
         }
         if (!Object.hasOwn(repos, name)) throw new ServiceError(404, "REPO_UNKNOWN", `repo "${name}" is not served here`);
-        if (repos[name].sandbox || typeof repos[name].credentialKey !== "string") {
-            throw new ServiceError(409, "REPO_NO_CREDENTIAL", `repository "${name}" has no credential reference to rebind`);
+        // Startup configuration doesn't validate credentialKey; a record the next start can't load must never be written.
+        if (repos[name].sandbox || typeof repos[name].credentialKey !== "string" || !CREDENTIAL_KEY.test(repos[name].credentialKey)) {
+            throw new ServiceError(409, "REPO_NO_CREDENTIAL", `repository "${name}" has no opaque credential reference to rebind`);
         }
         if (!stateFile) throw new ServiceError(409, "STATE_REQUIRED", "a credential rebind requires stateFile");
         return request.credentialKey;

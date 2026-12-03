@@ -114,6 +114,7 @@ describe("moving a repository to another credential reference", () => {
         await h.mirror();
         const service = h.start({ publicUrl: "http://example.test", repos: {
             plain: { remote: "https://example.test/team/plain.git" }, box: { upstream: fixture.remote, sandbox: true },
+            odd: { remote: "https://example.test/team/odd.git", credentialKey: "vault/app-token" },
         } });
         await service.adoptPreparedRepository("app", definition());
         const operations = [service.beginCredentialRebind, service.commitCredentialRebind, service.abortCredentialRebind];
@@ -127,10 +128,12 @@ describe("moving a repository to another credential reference", () => {
                 { get credentialKey() { throw new Error("accessors must not run"); } },
             ]) await assert.rejects(operation("app", request), { code: "BAD_REQUEST" });
             await assert.rejects(operation("missing", { credentialKey: "shared" }), { code: "REPO_UNKNOWN" });
-            for (const name of ["plain", "box"]) {
+            // "odd" is configured with a reference the state file can't record, so a restart could never settle it.
+            for (const name of ["plain", "box", "odd"]) {
                 await assert.rejects(operation(name, { credentialKey: "shared" }), { code: "REPO_NO_CREDENTIAL" });
             }
         }
+        assert.equal(h.readState().credentialRebinds, undefined);
         for (const expectedCredentialKey of ["", 7, "has space"]) {
             await assert.rejects(service.beginCredentialRebind("app", { credentialKey: "shared", expectedCredentialKey }), { code: "BAD_REQUEST" });
         }
