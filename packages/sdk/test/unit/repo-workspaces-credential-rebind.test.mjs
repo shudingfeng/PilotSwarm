@@ -1,7 +1,8 @@
 /**
  * Moving a served repository to another credential reference without a
- * restart (repo-service.mjs rebindRepositoryCredential), its refusals, and
- * settling a rebind that a restart cut short.
+ * restart (repo-service.mjs beginCredentialRebind, commitCredentialRebind and
+ * abortCredentialRebind), its refusals, and settling a rebind that a restart
+ * cut short.
  */
 import { describe, it, before, after } from "node:test";
 import assert from "node:assert/strict";
@@ -20,11 +21,6 @@ describe("moving a repository to another credential reference", () => {
         sandbox: false,
         credentialKey,
     });
-    const gate = () => {
-        let resolve;
-        const promise = new Promise((done) => { resolve = done; });
-        return { promise, resolve };
-    };
     async function setup(t) {
         const dir = fs.mkdtempSync(path.join(process.cwd(), ".repo-rebind-"));
         const root = path.join(dir, "root");
@@ -61,43 +57,38 @@ describe("moving a repository to another credential reference", () => {
             });
             return (await response.json()).password;
         };
-        return { dir, stateFile, events, start, mirror, readState, writeState, token };
+        return { stateFile, events, start, mirror, readState, writeState, token };
     }
 
-    it("moves an adopted repository: verify, record, configuration, then live tokens and trusted state", async (t) => {
+    it("moves an adopted repository: begin records, commit writes the trusted definition and goes live", async (t) => {
         const h = await setup(t);
         await h.mirror();
         const service = h.start();
         await service.adoptPreparedRepository("app", definition());
-        assert.equal(await h.token(service), "token-for-credential-one");
-        const steps = [];
-        const result = await service.rebindRepositoryCredential("app", {
-            credentialKey: "shared",
-            expectedCredentialKey: "credential-one",
-            verify: async ({ repo, definition: next }) => {
-                steps.push(["verify", repo, next.credentialKey, h.readState().credentialRebinds]);
-                return true;
-            },
-            persistConfiguration: async ({ repo, definition: next, previous }) => {
-                steps.push(["configuration", repo, next.credentialKey, previous.credentialKey, h.readState().credentialRebinds]);
-                assert.equal(service.getRepositoryConfig("app").credentialKey, "credential-one", "not live before it is written");
-            },
-        });
-        assert.deepEqual(result, { repo: "app", credentialKey: "shared", changed: true });
-        assert.deepEqual(steps, [
-            ["verify", "app", "shared", undefined],
-            ["configuration", "app", "shared", "credential-one", { app: { from: "credential-one", to: "shared" } }],
-        ]);
+        const begun = await service.beginCredentialRebind("app", { credentialKey: "shared", expectedCredentialKey: "credential-one" });
+        assert.deepEqual(begun, { repo: "app", from: "credential-one", to: "shared", pending: true });
+        assert.deepEqual(h.readState().credentialRebinds, { app: { from: "credential-one", to: "shared" } });
+        assert.equal(h.readState().trustedRepositories.app.definition.credentialKey, "credential-one");
+        assert.equal(await h.token(service), "token-for-credential-one", "nothing is live before the commit");
+        const recorded = fs.readFileSync(h.stateFile, "utf8");
+        assert.deepEqual(await service.beginCredentialRebind("app", { credentialKey: "shared" }), begun, "an exact retry joins");
+        assert.equal(fs.readFileSync(h.stateFile, "utf8"), recorded);
+
+        assert.deepEqual(await service.commitCredentialRebind("app", { credentialKey: "shared" }),
+            { repo: "app", credentialKey: "shared", changed: true });
         assert.equal(service.getRepositoryConfig("app").credentialKey, "shared");
         assert.equal(await h.token(service), "token-for-shared");
         const saved = h.readState();
         assert.equal(saved.trustedRepositories.app.definition.credentialKey, "shared");
-        assert.equal(saved.credentialRebinds, undefined);
-        const text = fs.readFileSync(h.stateFile, "utf8");
-        assert.deepEqual(await service.rebindRepositoryCredential("app", { credentialKey: "shared" }),
+        assert.equal(saved.credentialRebinds, undefined, "the commit removes the record in the same snapshot");
+        const committed = fs.readFileSync(h.stateFile, "utf8");
+        assert.deepEqual(await service.commitCredentialRebind("app", { credentialKey: "shared" }),
             { repo: "app", credentialKey: "shared", changed: false });
-        assert.equal(fs.readFileSync(h.stateFile, "utf8"), text, "the same reference again writes nothing");
-        assert.ok(h.events.some((entry) => entry.event === "repo.credential_rebound" && entry.repo === "app"));
+        assert.deepEqual(await service.beginCredentialRebind("app", { credentialKey: "shared" }),
+            { repo: "app", from: "shared", to: "shared", pending: false });
+        assert.equal(fs.readFileSync(h.stateFile, "utf8"), committed, "retries write nothing");
+        assert.deepEqual(h.events.filter((entry) => entry.repo === "app" && entry.event.startsWith("repo.credential_")).map((entry) => entry.event),
+            ["repo.credential_rebind_begun", "repo.credential_rebound"]);
         assert.equal(h.start().getRepositoryConfig("app").credentialKey, "shared", "a restart keeps the trusted reference");
         assert.equal(h.start({ repos: { app: definition("shared") } }).getRepositoryConfig("app").credentialKey, "shared");
         assert.throws(() => h.start({ repos: { app: definition("credential-one") } }), { code: "REPO_EXISTS" },
@@ -107,71 +98,64 @@ describe("moving a repository to another credential reference", () => {
     it("moves a configured repository; its startup configuration stays the caller's to update", async (t) => {
         const h = await setup(t);
         const service = h.start({ repos: { app: definition() } });
-        const configured = [];
-        await service.rebindRepositoryCredential("app", {
-            credentialKey: "shared",
-            persistConfiguration: ({ definition: next }) => { configured.push(next); },
-        });
-        assert.deepEqual(configured, [{ ...definition("shared"), upstream: definition().remote, adopt: { agents: false, skills: false, instructions: false } }]);
+        await service.beginCredentialRebind("app", { credentialKey: "shared" });
+        await service.commitCredentialRebind("app", { credentialKey: "shared" });
         assert.equal(await h.token(service), "token-for-shared");
         const saved = h.readState();
-        assert.deepEqual(saved.trustedRepositories, {});
+        assert.deepEqual(saved.trustedRepositories, {}, "a configured repository gains no trusted record");
         assert.equal(saved.credentialRebinds, undefined);
         assert.equal(h.start({ repos: { app: definition("shared") } }).getRepositoryConfig("app").credentialKey, "shared");
         assert.equal(h.start({ repos: { app: definition() } }).getRepositoryConfig("app").credentialKey, "credential-one",
             "without an updated configuration the next start uses the old reference");
     });
 
-    it("refuses invalid, stale, busy and unverified rebinds without changing anything", async (t) => {
+    it("aborts, and refuses invalid, stale, mismatched and overlapping rebinds without changing anything", async (t) => {
         const h = await setup(t);
+        await h.mirror();
         const service = h.start({ publicUrl: "http://example.test", repos: {
-            app: definition(), plain: { remote: "https://example.test/team/plain.git" }, box: { upstream: fixture.remote, sandbox: true },
+            plain: { remote: "https://example.test/team/plain.git" }, box: { upstream: fixture.remote, sandbox: true },
         } });
-        for (const name of ["../app", "__proto__", "CON", "", 42]) {
-            await assert.rejects(service.rebindRepositoryCredential(name, { credentialKey: "shared" }), { code: "BAD_REQUEST" });
+        await service.adoptPreparedRepository("app", definition());
+        const operations = [service.beginCredentialRebind, service.commitCredentialRebind, service.abortCredentialRebind];
+        for (const operation of operations) {
+            for (const name of ["../app", "__proto__", "CON", "", 42]) {
+                await assert.rejects(operation(name, { credentialKey: "shared" }), { code: "BAD_REQUEST" });
+            }
+            for (const request of [
+                null, [], undefined, {}, Object.create({ credentialKey: "shared" }),
+                { credentialKey: "shared", extra: true }, { credentialKey: "" }, { credentialKey: "has space" }, { credentialKey: 7 },
+                { get credentialKey() { throw new Error("accessors must not run"); } },
+            ]) await assert.rejects(operation("app", request), { code: "BAD_REQUEST" });
+            await assert.rejects(operation("missing", { credentialKey: "shared" }), { code: "REPO_UNKNOWN" });
+            for (const name of ["plain", "box"]) {
+                await assert.rejects(operation(name, { credentialKey: "shared" }), { code: "REPO_NO_CREDENTIAL" });
+            }
         }
-        for (const request of [
-            null, [], undefined, Object.create({ credentialKey: "shared" }),
-            { credentialKey: "shared", extra: true },
-            { credentialKey: "" }, { credentialKey: "has space" }, { credentialKey: 7 }, {},
-            { credentialKey: "shared", expectedCredentialKey: "" },
-            { credentialKey: "shared", verify: true },
-            { credentialKey: "shared", persistConfiguration: "later" },
-            { get credentialKey() { throw new Error("accessors must not run"); } },
-        ]) await assert.rejects(service.rebindRepositoryCredential("app", request), { code: "BAD_REQUEST" });
-        await assert.rejects(service.rebindRepositoryCredential("missing", { credentialKey: "shared" }), { code: "REPO_UNKNOWN" });
-        for (const name of ["plain", "box"]) {
-            await assert.rejects(service.rebindRepositoryCredential(name, { credentialKey: "shared" }), { code: "REPO_NO_CREDENTIAL" });
+        for (const expectedCredentialKey of ["", 7, "has space"]) {
+            await assert.rejects(service.beginCredentialRebind("app", { credentialKey: "shared", expectedCredentialKey }), { code: "BAD_REQUEST" });
         }
+        await assert.rejects(service.commitCredentialRebind("app", { credentialKey: "shared", expectedCredentialKey: "credential-one" }),
+            { code: "BAD_REQUEST" }, "commit takes only the target");
         await assert.rejects(h.start({ stateFile: undefined, repos: { app: definition() } })
-            .rebindRepositoryCredential("app", { credentialKey: "shared" }), { code: "STATE_REQUIRED" });
-        await assert.rejects(service.rebindRepositoryCredential("app", { credentialKey: "shared", expectedCredentialKey: "other" }),
+            .beginCredentialRebind("app", { credentialKey: "shared" }), { code: "STATE_REQUIRED" });
+        await assert.rejects(service.beginCredentialRebind("app", { credentialKey: "shared", expectedCredentialKey: "other" }),
             { code: "REPO_CHANGED" });
-        for (const answer of [false, "true", undefined]) {
-            await assert.rejects(service.rebindRepositoryCredential("app", { credentialKey: "shared", verify: () => answer }),
-                { code: "REBIND_UNVERIFIED" });
-        }
-        await assert.rejects(service.rebindRepositoryCredential("app", {
-            credentialKey: "shared", verify: () => { throw new Error("verification failed"); },
-        }), /verification failed/);
-        assert.equal(fs.existsSync(h.stateFile), false, "nothing is recorded before verification passes");
-        await assert.rejects(service.rebindRepositoryCredential("app", {
-            credentialKey: "shared", persistConfiguration: () => { throw new Error("configuration refused"); },
-        }), /configuration refused/);
-        assert.equal(h.readState().credentialRebinds, undefined, "a failed configuration update removes the record");
-        assert.equal(service.getRepositoryConfig("app").credentialKey, "credential-one");
+        await assert.rejects(service.commitCredentialRebind("app", { credentialKey: "shared" }), { code: "REBIND_NOT_PENDING" });
+        assert.deepEqual(await service.abortCredentialRebind("app", { credentialKey: "shared" }), { repo: "app", aborted: false });
+        const untouched = fs.readFileSync(h.stateFile, "utf8");
 
-        const entered = gate();
-        const release = gate();
-        t.after(() => release.resolve());
-        const first = service.rebindRepositoryCredential("app", {
-            credentialKey: "shared", verify: async () => { entered.resolve(); await release.promise; return true; },
-        });
-        await entered.promise;
-        await assert.rejects(service.rebindRepositoryCredential("app", { credentialKey: "other" }), { code: "REPO_BUSY" });
-        await assert.rejects(service.adoptPreparedRepository("app", definition()), { code: "REPO_EXISTS" });
-        release.resolve();
-        assert.equal((await first).credentialKey, "shared");
+        await service.beginCredentialRebind("app", { credentialKey: "shared" });
+        await assert.rejects(service.beginCredentialRebind("app", { credentialKey: "other" }), { code: "REPO_BUSY" });
+        await assert.rejects(service.beginCredentialRebind("app", { credentialKey: "shared", expectedCredentialKey: "other" }), { code: "REPO_BUSY" });
+        await assert.rejects(service.commitCredentialRebind("app", { credentialKey: "other" }), { code: "REBIND_NOT_PENDING" });
+        await assert.rejects(service.abortCredentialRebind("app", { credentialKey: "other" }), { code: "REBIND_NOT_PENDING" });
+        await assert.rejects(service.adoptPreparedRepository("app", definition()), { code: "REPO_EXISTS" },
+            "an adoption can't overlap a pending rebind");
+        assert.deepEqual(await service.abortCredentialRebind("app", { credentialKey: "shared" }), { repo: "app", aborted: true });
+        assert.equal(fs.readFileSync(h.stateFile, "utf8"), untouched, "an abort restores the snapshot");
+        assert.equal(service.getRepositoryConfig("app").credentialKey, "credential-one");
+        assert.equal(await h.token(service), "token-for-credential-one");
+        assert.ok(h.events.some((entry) => entry.event === "repo.credential_rebind_aborted" && entry.repo === "app"));
     });
 
     it("a restart settles a recorded rebind from the startup configuration, once, before serving", async (t) => {

@@ -146,8 +146,9 @@ const receipt = await service.adoptPreparedRepository("app", {
   names, trailing dots and case-only alias collisions are refused. A used
   remote or upstream cannot be adopted under another alias. A conflicting
   definition, including credentials or adoption flags, is refused even
-  while the first call is running (change a credential reference with
-  [`rebindRepositoryCredential`](#moving-a-repository-to-another-credential-reference)). Exact normalized concurrent retries join
+  while the first call is running (change a credential reference with a
+  [credential rebind](#moving-a-repository-to-another-credential-reference)).
+  Exact normalized concurrent retries join
   that call; later retries return its original `{ repo, defaultBranch }`
   receipt without rewriting state. Matching startup-configured repositories
   can also be adopted; omitted and explicit false adoption flags are equivalent.
@@ -197,35 +198,44 @@ or `null` when unavailable; it never guesses `main` or `master`.
 
 ### Moving a repository to another credential reference
 
-`await service.rebindRepositoryCredential(name, request)` moves a served
-repository, configured or adopted, to another credential reference without
-restarting the service: the next token or mirror fetch resolves the new
-reference, and nothing else about the repository changes. Like adoption, it
-is a trusted **programmatic** seam for the embedding application, not an HTTP
-endpoint or an agent tool.
+A served repository, configured or adopted, can move to another credential
+reference without restarting the service: the next token or mirror fetch
+resolves the new reference, and nothing else about the repository changes.
+The move has two phases around the embedding application's own
+configuration update, so a crash between them is recoverable. Like adoption,
+these are trusted **programmatic** seams for the embedding application, not
+HTTP endpoints or agent tools; verify the new reference before beginning.
 
 ```js
-const result = await service.rebindRepositoryCredential("app", {
+// 1. Record the rebind. expectedCredentialKey is an optional compare-and-swap.
+await service.beginCredentialRebind("app", {
     credentialKey: "shared-credential",
-    // Optional: refuse unless the repository still uses this reference.
     expectedCredentialKey: "repository-credential",
-    // Optional: prove the new reference works; anything but true refuses.
-    verify: async ({ repo, definition }) => true,
-    // Optional: update the embedding application's own configuration.
-    persistConfiguration: async ({ repo, definition, previous }) => {},
 });
+// { repo: "app", from: "repository-credential", to: "shared-credential", pending: true }
+
+// 2. Update the configuration the service starts from, then:
+await service.commitCredentialRebind("app", { credentialKey: "shared-credential" });
 // { repo: "app", credentialKey: "shared-credential", changed: true }
+
+// Or, if the configuration update failed:
+await service.abortCredentialRebind("app", { credentialKey: "shared-credential" });
+// { repo: "app", aborted: true }
 ```
 
-- In order: the request is validated, `verify` runs, the rebind is recorded
-  in the state file (`credentialRebinds`), `persistConfiguration` runs, and
-  then the new definition is written (to `trustedRepositories` for an adopted
-  repository) and goes live, with the record removed in the same snapshot.
-  Asking for the reference the repository already uses returns
-  `changed: false` without writing state. One change at a time: a rebind,
-  adoption or addition of the same name in progress is refused.
-- A failure before the record is written changes nothing. A failure of
-  `persistConfiguration` removes the record and keeps the old reference.
+- **Begin** records `{ from, to }` under the name in the state file
+  (`credentialRebinds`); the live configuration doesn't change. An exact
+  retry returns the recorded rebind; another target while one is pending,
+  or an adoption or addition of the name in progress, is refused. Asking for
+  the reference the repository already uses returns `pending: false`
+  without writing state. An adoption of a name with a pending rebind is
+  refused.
+- **Commit** writes the new definition (to `trustedRepositories` for an
+  adopted repository) and removes the record in the same snapshot, then
+  switches the live configuration. A retry after a commit returns
+  `changed: false`.
+- **Abort** removes the record and keeps the old reference; without a
+  pending rebind it returns `aborted: false`.
 - A restart settles a record left by a crash before serving: when the
   startup configuration names the new reference the rebind completes, when
   it names the old one it is rolled back, and any other reference fails
@@ -233,15 +243,15 @@ const result = await service.rebindRepositoryCredential("app", {
   configuration omits keeps its trusted definition; a repository that is no
   longer served drops its record. The settled state is written at once.
 - The embedding application owns its configuration: a configured
-  repository's startup definition must name the new reference after a
-  successful rebind, or the next start uses the old one.
+  repository's startup definition must name the new reference after the
+  commit, or the next start uses the old one.
 
 Errors: `BAD_REQUEST` (400) for an invalid request; `REPO_UNKNOWN` (404);
 `REPO_NO_CREDENTIAL` for a sandbox repository or one without a credential
 reference, `STATE_REQUIRED`, `REPO_BUSY`, `REPO_CHANGED` when
-`expectedCredentialKey` doesn't match, `REBIND_UNVERIFIED` when `verify`
-doesn't return `true`, and `STATE_CONFLICT` (409). An error from either
-callback rejects the call as it is.
+`expectedCredentialKey` doesn't match, `REBIND_NOT_PENDING` when a commit
+or abort names no pending rebind of that reference, and `STATE_CONFLICT`
+(409).
 
 ### Adding repos at run time
 
