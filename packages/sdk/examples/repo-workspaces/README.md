@@ -146,7 +146,8 @@ const receipt = await service.adoptPreparedRepository("app", {
   names, trailing dots and case-only alias collisions are refused. A used
   remote or upstream cannot be adopted under another alias. A conflicting
   definition, including credentials or adoption flags, is refused even
-  while the first call is running. Exact normalized concurrent retries join
+  while the first call is running (change a credential reference with
+  [`rebindRepositoryCredential`](#moving-a-repository-to-another-credential-reference)). Exact normalized concurrent retries join
   that call; later retries return its original `{ repo, defaultBranch }`
   receipt without rewriting state. Matching startup-configured repositories
   can also be adopted; omitted and explicit false adoption flags are equivalent.
@@ -193,6 +194,54 @@ capturing a startup-only catalog. Existing callbacks taking just `repo`
 and `url` still work. Tokens are never put in service state.
 `GET /v1/repos` includes `defaultBranch` read from each actual mirror HEAD,
 or `null` when unavailable; it never guesses `main` or `master`.
+
+### Moving a repository to another credential reference
+
+`await service.rebindRepositoryCredential(name, request)` moves a served
+repository, configured or adopted, to another credential reference without
+restarting the service: the next token or mirror fetch resolves the new
+reference, and nothing else about the repository changes. Like adoption, it
+is a trusted **programmatic** seam for the embedding application, not an HTTP
+endpoint or an agent tool.
+
+```js
+const result = await service.rebindRepositoryCredential("app", {
+    credentialKey: "shared-credential",
+    // Optional: refuse unless the repository still uses this reference.
+    expectedCredentialKey: "repository-credential",
+    // Optional: prove the new reference works; anything but true refuses.
+    verify: async ({ repo, definition }) => true,
+    // Optional: update the embedding application's own configuration.
+    persistConfiguration: async ({ repo, definition, previous }) => {},
+});
+// { repo: "app", credentialKey: "shared-credential", changed: true }
+```
+
+- In order: the request is validated, `verify` runs, the rebind is recorded
+  in the state file (`credentialRebinds`), `persistConfiguration` runs, and
+  then the new definition is written (to `trustedRepositories` for an adopted
+  repository) and goes live, with the record removed in the same snapshot.
+  Asking for the reference the repository already uses returns
+  `changed: false` without writing state. One change at a time: a rebind,
+  adoption or addition of the same name in progress is refused.
+- A failure before the record is written changes nothing. A failure of
+  `persistConfiguration` removes the record and keeps the old reference.
+- A restart settles a record left by a crash before serving: when the
+  startup configuration names the new reference the rebind completes, when
+  it names the old one it is rolled back, and any other reference fails
+  startup with `STATE_INVALID`. An adopted repository the startup
+  configuration omits keeps its trusted definition; a repository that is no
+  longer served drops its record. The settled state is written at once.
+- The embedding application owns its configuration: a configured
+  repository's startup definition must name the new reference after a
+  successful rebind, or the next start uses the old one.
+
+Errors: `BAD_REQUEST` (400) for an invalid request; `REPO_UNKNOWN` (404);
+`REPO_NO_CREDENTIAL` for a sandbox repository or one without a credential
+reference, `STATE_REQUIRED`, `REPO_BUSY`, `REPO_CHANGED` when
+`expectedCredentialKey` doesn't match, `REBIND_UNVERIFIED` when `verify`
+doesn't return `true`, and `STATE_CONFLICT` (409). An error from either
+callback rejects the call as it is.
 
 ### Adding repos at run time
 
@@ -449,6 +498,9 @@ an entry's age decides. Proposal section 12.2 has the list.
   as another uid than the mirror's owner, the attacher, the plain-root provider.
 - `test/unit/repo-workspaces-managed.test.mjs`: managed NFS layout checks,
   exclusive writer admission and private sandbox storage (local fixtures only).
+- `test/unit/repo-workspaces-credential-rebind.test.mjs`: moving a repository to
+  another credential reference, its refusals, and settling an interrupted
+  rebind at the next start.
 - `test/unit/repo-workspaces-idle-cleanup.test.mjs`: idle cleanup, removal
   records, restore and the one-time note (I1 to I8).
 - `test/unit/repo-workspaces-home.test.mjs`: the home provider: folder names,

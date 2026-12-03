@@ -87,6 +87,8 @@ const REGISTER_PROTOCOLS = new Set(["https:", "http:", "file:"]);
 const MIRROR_FETCH_REFS = ["+refs/heads/*:refs/heads/*", "+refs/tags/*:refs/tags/*"];
 const ADOPT_FIELDS = ["agents", "skills", "instructions"];
 const DEFINITION_FIELDS = ["remote", "upstream", "sandbox", "credentialKey", "adopt"];
+const REBIND_FIELDS = ["credentialKey", "expectedCredentialKey", "verify", "persistConfiguration"];
+const CREDENTIAL_KEY = /^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$/;
 const RESERVED_REPO = /^(?:__proto__|prototype|constructor|con|prn|aux|nul|com[0-9]|lpt[0-9])(?:\.|$)/i;
 
 function plainRecord(value) {
@@ -133,7 +135,7 @@ function preparedDefinition(definition) {
     const remote = remoteUrl(definition.remote);
     const upstream = definition.upstream === undefined ? remote : remoteUrl(definition.upstream);
     if (definition.sandbox !== false) bad("prepared repositories require sandbox: false");
-    if (typeof definition.credentialKey !== "string" || !/^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$/.test(definition.credentialKey)) {
+    if (typeof definition.credentialKey !== "string" || !CREDENTIAL_KEY.test(definition.credentialKey)) {
         bad("credentialKey must be an opaque credential reference, not a credential");
     }
     if (definition.adopt !== undefined && (!dataFields(definition.adopt, ADOPT_FIELDS)
@@ -379,6 +381,11 @@ export function createRepoService(options) {
     const registering = new Map();
     const adopting = new Map();
     const trustedRepositories = new Map();
+    // Credential rebinds being made (names), and the recorded ones not yet
+    // committed (name -> { from, to }), which a restart settles.
+    const rebinding = new Set();
+    const pendingRebinds = new Map();
+    let settledRebinds = false;
     const registerFailures = new Map();
     const entryTtlMs = options.entryTtlMs ?? DEFAULT_ENTRY_TTL_MS;
     const now = options.now ?? (() => Date.now());
@@ -454,10 +461,29 @@ export function createRepoService(options) {
             throw new ServiceError(500, "STATE_INVALID", "repository service state is not valid JSON");
         }
         if (!plainRecord(saved)
-            || ["clones", "leases", "registeredRepos", "trustedRepositories"].some((key) => saved[key] !== undefined && !plainRecord(saved[key]))
+            || ["clones", "leases", "registeredRepos", "trustedRepositories", "credentialRebinds"].some((key) => saved[key] !== undefined && !plainRecord(saved[key]))
             || (saved.removals !== undefined && !Array.isArray(saved.removals))) {
             throw new ServiceError(500, "STATE_INVALID", "invalid repository service state");
         }
+        const interrupted = new Map();
+        for (const [name, intent] of Object.entries(saved.credentialRebinds ?? {})) {
+            repositoryName(name);
+            if (!dataFields(intent, ["from", "to"]) || typeof intent.from !== "string" || typeof intent.to !== "string"
+                || !CREDENTIAL_KEY.test(intent.from) || !CREDENTIAL_KEY.test(intent.to) || intent.from === intent.to) {
+                throw new ServiceError(500, "STATE_INVALID", "invalid credential rebind record");
+            }
+            interrupted.set(name, intent);
+        }
+        // A rebind cut short by a restart: the startup configuration decides
+        // whether it completed (it names the new reference) or not (the old one).
+        const settle = (name, intent, savedKey) => {
+            const decided = Object.hasOwn(repos, name) ? repos[name].credentialKey : savedKey;
+            if (![intent.from, intent.to].includes(decided) || ![intent.from, intent.to, undefined].includes(savedKey)) {
+                throw new ServiceError(500, "STATE_INVALID", `the recorded credential rebind of "${name}" conflicts with its configuration`);
+            }
+            emit("repo.credential_rebind_settled", { repo: name, outcome: decided === intent.to ? "completed" : "rolled_back" });
+            return decided;
+        };
         for (const [name, record] of Object.entries(saved.trustedRepositories ?? {})) {
             repositoryName(name);
             if (!plainRecord(record) || Reflect.ownKeys(record).some((key) => !["definition", "defaultBranch"].includes(key))
@@ -468,6 +494,7 @@ export function createRepoService(options) {
             try { config = preparedDefinition(record.definition); } catch {
                 throw new ServiceError(500, "STATE_INVALID", "invalid trusted repository definition");
             }
+            if (interrupted.has(name)) config = { ...config, credentialKey: settle(name, interrupted.get(name), config.credentialKey) };
             if (Object.hasOwn(saved.registeredRepos ?? {}, name) || (Object.hasOwn(repos, name) && !sameConfig(repos[name], config))) {
                 throw new ServiceError(409, "REPO_EXISTS", `trusted repository "${name}" conflicts with startup configuration`);
             }
@@ -499,15 +526,23 @@ export function createRepoService(options) {
             }
             repos[name] = { upstream: record.upstream, sandbox: true, remote: `${publicBase}/git/${name}.git`, registeredAt: record.registeredAt ?? now() };
         }
+        for (const [name, intent] of interrupted) {
+            if (trustedRepositories.has(name)) continue;
+            // A configured repository keeps its startup reference; a repository no longer served drops its record.
+            if (Object.hasOwn(repos, name) && !repos[name].sandbox) settle(name, intent, undefined);
+            else emit("repo.credential_rebind_settled", { repo: name, outcome: "dropped" });
+        }
+        settledRebinds = interrupted.size > 0;
     }
     if (Object.values(repos).some((config) => config?.sandbox)) sandboxRemotes();
-    const persist = ({ trusted = trustedRepositories, registered } = {}) => {
+    const persist = ({ trusted = trustedRepositories, registered, rebinds = pendingRebinds } = {}) => {
         if (!stateFile) return;
         const data = {
             clones: Object.fromEntries(clones),
             leases: Object.fromEntries([...leases].map(([checkout, entries]) => [checkout, [...entries.values()]])),
             removals,
             trustedRepositories: Object.fromEntries(trusted),
+            ...(rebinds.size > 0 ? { credentialRebinds: Object.fromEntries(rebinds) } : {}),
             registeredRepos: Object.fromEntries([...Object.entries(repos), ...(registered ? [registered] : [])]
                 .filter(([, config]) => config?.registeredAt !== undefined)
                 .map(([name, config]) => [name, { upstream: config.upstream, registeredAt: config.registeredAt }])),
@@ -541,6 +576,8 @@ export function createRepoService(options) {
             }
         }
     };
+    // Write the settled rebinds before serving, so the records are not settled again.
+    if (settledRebinds) persist();
     /** A removal record as the API shows it: times as ISO strings, without the session list. */
     const publicRemoval = (removal) => {
         const { users: _users, removedAt, createdAt, lastUsedAt, recreatedAt, ...rest } = removal;
@@ -673,7 +710,7 @@ export function createRepoService(options) {
                 return pending.done;
             }
             const existing = repos[name];
-            if (registering.has(name) || (Object.hasOwn(repos, name) && !sameConfig(existing, config))) throw conflict();
+            if (registering.has(name) || rebinding.has(name) || (Object.hasOwn(repos, name) && !sameConfig(existing, config))) throw conflict();
             const identities = [
                 ...Object.entries(repos),
                 ...[...adopting].map(([alias, entry]) => [alias, entry.config]),
@@ -698,6 +735,79 @@ export function createRepoService(options) {
             return done;
         } catch (error) {
             return Promise.reject(error);
+        }
+    }
+
+    /**
+     * Moves a served repository, configured or adopted, to another credential
+     * reference without a restart. In order: `verify` must return true, the
+     * rebind is recorded in the state file, `persistConfiguration` updates the
+     * embedding application's own configuration, then the new definition is
+     * written and goes live. A restart in between settles the record from the
+     * startup configuration.
+     */
+    async function rebindRepositoryCredential(name, request) {
+        repositoryName(name);
+        const bad = (message) => new ServiceError(400, "BAD_REQUEST", message);
+        if (!dataFields(request, REBIND_FIELDS)) throw bad("rebind request contains unknown fields or is not a plain object");
+        const { credentialKey, expectedCredentialKey, verify, persistConfiguration } = request;
+        if (typeof credentialKey !== "string" || !CREDENTIAL_KEY.test(credentialKey)) {
+            throw bad("credentialKey must be an opaque credential reference, not a credential");
+        }
+        if (expectedCredentialKey !== undefined && (typeof expectedCredentialKey !== "string" || !CREDENTIAL_KEY.test(expectedCredentialKey))) {
+            throw bad("expectedCredentialKey must be an opaque credential reference");
+        }
+        if ([verify, persistConfiguration].some((hook) => hook !== undefined && typeof hook !== "function")) {
+            throw bad("verify and persistConfiguration must be functions");
+        }
+        if (!Object.hasOwn(repos, name)) throw new ServiceError(404, "REPO_UNKNOWN", `repo "${name}" is not served here`);
+        const current = repos[name];
+        if (current.sandbox || typeof current.credentialKey !== "string") {
+            throw new ServiceError(409, "REPO_NO_CREDENTIAL", `repository "${name}" has no credential reference to rebind`);
+        }
+        if (!stateFile) throw new ServiceError(409, "STATE_REQUIRED", "a credential rebind requires stateFile");
+        if (rebinding.has(name) || adopting.has(name) || registering.has(name)) {
+            throw new ServiceError(409, "REPO_BUSY", `repository "${name}" is being changed; ask again shortly`);
+        }
+        if (expectedCredentialKey !== undefined && current.credentialKey !== expectedCredentialKey) {
+            throw new ServiceError(409, "REPO_CHANGED", `repository "${name}" no longer uses the expected credential reference`);
+        }
+        if (current.credentialKey === credentialKey) return { repo: name, credentialKey, changed: false };
+        const previous = normalizedConfig(current);
+        const next = normalizedConfig({ ...current, credentialKey });
+        const without = () => {
+            const rest = new Map(pendingRebinds);
+            rest.delete(name);
+            return rest;
+        };
+        rebinding.add(name);
+        try {
+            if (verify && await verify({ repo: name, definition: normalizedConfig(next) }) !== true) {
+                throw new ServiceError(409, "REBIND_UNVERIFIED", `the new credential reference of "${name}" was not verified`);
+            }
+            const intent = { from: previous.credentialKey, to: credentialKey };
+            persist({ rebinds: new Map(pendingRebinds).set(name, intent) });
+            pendingRebinds.set(name, intent);
+            try {
+                await persistConfiguration?.({ repo: name, definition: normalizedConfig(next), previous: normalizedConfig(previous) });
+            } catch (error) {
+                // A record that can't be cleared now is settled at the next start.
+                try {
+                    persist({ rebinds: without() });
+                    pendingRebinds.delete(name);
+                } catch { /* keep the record */ }
+                throw error;
+            }
+            const saved = trustedRepositories.get(name);
+            const trusted = saved ? new Map(trustedRepositories).set(name, { ...saved, definition: next }) : trustedRepositories;
+            persist({ trusted, rebinds: without() });
+            if (saved) trustedRepositories.set(name, trusted.get(name));
+            pendingRebinds.delete(name);
+            repos[name] = { ...current, credentialKey };
+            emit("repo.credential_rebound", { repo: name });
+            return { repo: name, credentialKey, changed: true };
+        } finally {
+            rebinding.delete(name);
         }
     }
 
@@ -1325,6 +1435,7 @@ export function createRepoService(options) {
         prepare,
         refresh,
         adoptPreparedRepository,
+        rebindRepositoryCredential,
         getRepositoryConfig(name) {
             return Object.hasOwn(repos, name) ? normalizedConfig(repos[name]) : null;
         },
