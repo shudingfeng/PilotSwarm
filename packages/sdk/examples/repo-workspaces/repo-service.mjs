@@ -129,6 +129,8 @@ const SHA_HASH = /^[a-f0-9]{64}$/;
 export const DEFAULT_REGISTER_VOLUME_PERCENT = 80;
 /** How many forwarded-push records the state keeps (the newest per branch). */
 const MAX_GATEWAY_FORWARDS = 5_000;
+/** The longest pull request description, the gateway's footer included: a common provider limit. */
+const MAX_PR_DESCRIPTION = 4000;
 
 function plainRecord(value) {
     return value !== null && typeof value === "object" && !Array.isArray(value)
@@ -2215,9 +2217,7 @@ export function createRepoService(options) {
             if (!source) throw bad("sourceRef must be a branch, for example refs/heads/agent/topic");
             const title = typeof body.title === "string" ? body.title.trim() : "";
             if (!title || title.length > 400) throw bad("title must be 1 to 400 characters");
-            if (body.description !== undefined && (typeof body.description !== "string" || body.description.length > 4000)) {
-                throw bad("description must be text of at most 4000 characters");
-            }
+            if (body.description !== undefined && typeof body.description !== "string") throw bad("description must be text");
             if (body.isDraft !== undefined && typeof body.isDraft !== "boolean") throw bad("isDraft must be true or false");
             if (body.workItemIds !== undefined && (!Array.isArray(body.workItemIds) || body.workItemIds.length > 50
                 || !body.workItemIds.every((id) => Number.isSafeInteger(id) && id > 0))) {
@@ -2226,6 +2226,14 @@ export function createRepoService(options) {
             if (body.requestedBy !== undefined && (typeof body.requestedBy !== "string" || !body.requestedBy.trim()
                 || body.requestedBy.length > 256 || /[\u0000-\u001f\u007f]/.test(body.requestedBy))) {
                 throw bad("requestedBy must be one line of at most 256 characters");
+            }
+            const requestedBy = body.requestedBy?.trim();
+            const footer = `---\nOpened through the repo service push gateway for session ${clone.record.rootSessionId}`
+                + `${requestedBy ? `, requested by ${requestedBy}` : ""}.`;
+            // The footer counts: the description the provider gets stays within MAX_PR_DESCRIPTION.
+            const description = body.description ? `${body.description}\n\n${footer}` : footer;
+            if (description.length > MAX_PR_DESCRIPTION) {
+                throw bad(`description must be at most ${MAX_PR_DESCRIPTION - footer.length - 2} characters: the gateway adds ${footer.length + 2} for its footer`);
             }
             const sourceRef = `refs/heads/${source}`;
             // The source must be this clone's own push through the gateway (and, below, still the upstream's tip).
@@ -2245,9 +2253,6 @@ export function createRepoService(options) {
                 }
             }
             const targetRef = `refs/heads/${target}`;
-            const requestedBy = body.requestedBy?.trim();
-            const footer = `---\nOpened through the repo service push gateway for session ${clone.record.rootSessionId}`
-                + `${requestedBy ? `, requested by ${requestedBy}` : ""}.`;
             const key = `${repo}\n${sourceRef}\n${targetRef}`;
             // The same pull request asked for twice at once is asked of the upstream once.
             const running = pullRequestsInFlight.get(key);
@@ -2261,8 +2266,7 @@ export function createRepoService(options) {
                     throw new ServiceError(403, "PR_SOURCE_MOVED", `the upstream's ${sourceRef} is no longer the commit this clone pushed`);
                 }
                 const answer = await options.createPullRequest({
-                    repo, url: config.remote, config: normalizedConfig(config), sourceRef, targetRef, title,
-                    description: body.description ? `${body.description}\n\n${footer}` : footer,
+                    repo, url: config.remote, config: normalizedConfig(config), sourceRef, targetRef, title, description,
                     isDraft: body.isDraft === true, workItemIds: body.workItemIds ?? [],
                     cloneId: clone.cloneId, rootSessionId: clone.record.rootSessionId,
                     ...(requestedBy ? { requestedBy } : {}),

@@ -335,6 +335,13 @@ describe("push gateway: forwarding (4.4) and pull requests (4.5)", () => {
         const again = await pr({ sourceRef: "agent/topic", targetRef: "refs/heads/main" });
         assert.deepEqual(again.body, { ...first.body, existing: true }, "the active pull request comes back");
         assert.equal((await pr({ sourceRef: "agent/topic", targetRef: "release/1", isDraft: true })).status, 200);
+        // The footer counts toward the provider's 4000 characters.
+        const footer = pullRequests.at(-1).description;
+        const room = 4000 - footer.length - 2;
+        const tooLong = await pr({ sourceRef: "agent/topic", targetRef: "release/1", description: "d".repeat(room + 1) });
+        assert.deepEqual([tooLong.status, tooLong.body.error.code], [400, "BAD_REQUEST"]);
+        assert.equal((await pr({ sourceRef: "agent/topic", targetRef: "release/1", description: "d".repeat(room) })).status, 200);
+        assert.equal(pullRequests.at(-1).description.length, 4000);
 
         // Someone moves the branch upstream, around the gateway: the clone's push is no longer its tip.
         await git(["-C", other, "fetch", "-q", upstream, "refs/heads/agent/topic"]);

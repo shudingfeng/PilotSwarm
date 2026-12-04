@@ -427,7 +427,8 @@ description?, isDraft?, workItemIds?, requestedBy? }`, with the deployment's
 | `targetRef` is one of the repo's `prTargets` (by default its default branch); with more than one, it must be named | 400 `PR_TARGET_REQUIRED`, `PR_TARGET_NOT_ALLOWED` |
 
 The service appends a footer naming the session tree, and `requestedBy`
-when given, to the description, then calls `createPullRequest({ repo, url,
+when given, to the description (the two together may have at most 4,000
+characters, a common provider limit), then calls `createPullRequest({ repo, url,
 config, sourceRef, targetRef, title, description, isDraft, workItemIds,
 cloneId, rootSessionId, requestedBy? })`. The hook returns `{ pullRequestId,
 url, createdBy }`, or the active pull request for the same source and target
