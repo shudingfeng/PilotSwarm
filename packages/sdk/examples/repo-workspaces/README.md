@@ -145,7 +145,8 @@ const receipt = await service.adoptPreparedRepository("app", {
 
 - Only `remote`, optional `upstream`, `sandbox`, `credentialKey` and optional
   `adopt` are accepted, and the [push gateway](#the-push-gateway-opt-in)'s
-  optional `gateway` (a boolean) and `prTargets` (1 to 32 branch names).
+  optional `gateway` (a boolean) and `prTargets` (an allow-list of 1 to 32
+  pull request target branches).
   URLs must be credential-free HTTPS, without a query
   or fragment. `sandbox` must be exactly `false`. `credentialKey` is an
   opaque, non-secret lookup reference (1–128 letters, digits, `.`, `_`, `:`
@@ -475,23 +476,27 @@ failure the service did not foresee, on any endpoint, is answered
 ### Pull requests
 
 `POST /v1/pull-requests { cloneCredential, sourceRef, targetRef?, title,
-description?, isDraft?, workItemIds?, requestedBy? }`, with the deployment's
-`createPullRequest` hook (without one it answers 403):
+description?, isDraft?, autoComplete?, workItemIds?, requestedBy? }`, with
+the deployment's `createPullRequest` hook (without one it answers 403):
 
 | Check | Refusal |
 |---|---|
 | The credential is a gateway clone's | 403 `CLONE_CREDENTIAL_INVALID` |
 | This clone forwarded `sourceRef` through the gateway | 403 `PR_SOURCE_NOT_PUSHED` |
 | Its recorded commit is still the remote's tip | 403 `PR_SOURCE_MOVED` |
-| `targetRef` is one of the repo's `prTargets` (by default its default branch); with more than one, it must be named | 400 `PR_TARGET_REQUIRED`, `PR_TARGET_NOT_ALLOWED` |
+| `targetRef` is a branch the repository has (read from the remote with the source's tip), other than `sourceRef`; none named: the repo's default branch | 404 `PR_TARGET_NOT_FOUND`, 400 `BAD_REQUEST` |
+| When the entry lists `prTargets`, an allow-list, `targetRef` is one of them; none named and the default branch not among them: name one | 400 `PR_TARGET_NOT_ALLOWED`, `PR_TARGET_REQUIRED` |
 
 The service appends a footer naming the session tree, and `requestedBy`
 when given, to the description (the two together may have at most 4,000
 characters, a common provider limit), then calls `createPullRequest({ repo, url,
-config, sourceRef, targetRef, title, description, isDraft, workItemIds,
-cloneId, rootSessionId, requestedBy? })`. The hook returns `{ pullRequestId,
-url, createdBy }`, or the active pull request for the same source and target
-with `existing: true`. Two requests for the same one at once call it once.
+config, sourceRef, targetRef, title, description, isDraft, autoComplete,
+workItemIds, cloneId, rootSessionId, requestedBy? })`. With `autoComplete`
+the hook sets the pull request to complete, and so merge, once the target's
+branch policies pass; the policies still decide. The hook returns
+`{ pullRequestId, url, createdBy }`, or the active pull request for the same
+source and target with `existing: true`; the service answers that, with the
+`targetRef` it chose. Two requests for the same one at once call it once.
 There is no endpoint to comment on, vote on or complete a pull request.
 
 ### Submodules and first use
@@ -545,13 +550,15 @@ parent's HEAD; when it cannot (no such directory, a link, or a name with
 repo stays as it is, also when its parent's repo leaves.
 
 A repo added in gateway mode, by `POST /v1/repos` or on first use, gets the
-credential reference `REPO_SERVICE_REGISTER_CREDENTIAL_KEY`, the gateway, and
-its default branch as `prTargets`, all kept in the state file and restored
-after a restart, also with the gateway or adding turned off later. A
-[gateway settings change](#changing-a-repos-gateway-settings) can change its
-`prTargets` or take it off the gateway; its record keeps that as well
-(`gateway: false` off the gateway), and off the gateway it is restored as a
-real remote, its upstream, that gets upstream tokens, never as a sandbox.
+credential reference `REPO_SERVICE_REGISTER_CREDENTIAL_KEY` and the gateway,
+kept in the state file and restored after a restart, also with the gateway
+or adding turned off later. It gets no `prTargets`, so its pull requests may
+target any branch it has; a record written with them before keeps them. A
+[gateway settings change](#changing-a-repos-gateway-settings) can set or
+change its `prTargets` or take it off the gateway; its record keeps that as
+well (`gateway: false` off the gateway), and off the gateway it is restored
+as a real remote, its upstream, that gets upstream tokens, never as a
+sandbox.
 `REPO_SERVICE_REGISTER_MAX` bounds adds as before, and gateway-mode adds are
 refused once the repo volume is `REPO_SERVICE_REGISTER_VOLUME_PERCENT` full
 (80 by default).
@@ -581,8 +588,9 @@ await service.abortGatewayChange("app", { gateway: false });
 ```
 
 - The request is the entry's new settings: `gateway` (true or false) and
-  optional `prTargets`; without `prTargets` the default branch is the
-  target. Begin records `{ from, to }` (`gatewayChanges` in the state file).
+  optional `prTargets`, an allow-list of pull request targets; without it a
+  pull request may target any branch the repository has. Begin records
+  `{ from, to }` (`gatewayChanges` in the state file).
   An exact retry joins it; another target, or a credential rebind, adoption
   or addition of the name meanwhile, is refused. Commit writes the new
   definition (to `trustedRepositories` for an adopted repo, to its
@@ -893,7 +901,9 @@ the push gateway on also needs its
   credentials and push tokens, forwarding and its refusals, a developer's
   branch rules (any branch but the protected ones, a correction on someone
   else's branch, a branch refused as not a fast-forward fetched for the
-  session, a prefix as a deployment's limit), pull requests,
+  session, a prefix as a deployment's limit), pull requests (into any
+  branch the repository has, its default branch when none is named,
+  `prTargets` as an allow-list, auto-complete passed to the hook),
   adoption with the gateway, changing a repo's gateway settings (and settling
   an interrupted change at the next start), clones following their repo onto
   and off the gateway, and unchanged behaviour without it.

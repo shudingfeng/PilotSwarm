@@ -473,9 +473,10 @@ describe("push gateway: forwarding (4.4) and pull requests (4.5)", () => {
             [{ cloneCredential: "not-a-credential", sourceRef: "agent/topic", title: "x" }, 403, "CLONE_CREDENTIAL_INVALID"],
             [{ cloneCredential: credential, sourceRef: "agent/other", targetRef: "main", title: "x" }, 403, "PR_SOURCE_NOT_PUSHED"],
             [{ cloneCredential: credential, sourceRef: "agent/never", targetRef: "main", title: "x" }, 403, "PR_SOURCE_NOT_PUSHED"],
-            [{ cloneCredential: credential, sourceRef: "agent/topic", title: "x" }, 400, "PR_TARGET_REQUIRED"],
             [{ cloneCredential: credential, sourceRef: "agent/topic", targetRef: "develop", title: "x" }, 400, "PR_TARGET_NOT_ALLOWED"],
+            [{ cloneCredential: credential, sourceRef: "agent/topic", targetRef: "a b", title: "x" }, 400, "BAD_REQUEST"],
             [{ cloneCredential: credential, sourceRef: "agent/topic", targetRef: "main", title: "" }, 400, "BAD_REQUEST"],
+            [{ cloneCredential: credential, sourceRef: "agent/topic", targetRef: "main", title: "x", autoComplete: "yes" }, 400, "BAD_REQUEST"],
             [{ cloneCredential: credential, sourceRef: "agent/topic", targetRef: "main", title: "x", vote: 10 }, 400, "BAD_REQUEST"],
         ];
         for (const [body, status, code] of refusals) {
@@ -487,17 +488,20 @@ describe("push gateway: forwarding (4.4) and pull requests (4.5)", () => {
         const asked = { sourceRef: "refs/heads/agent/topic", targetRef: "main", description: "Adds the topic.", requestedBy: "ada@example.com", workItemIds: [7] };
         const [first, second] = await Promise.all([pr(asked), pr(asked)]);
         assert.equal(first.status, 200, JSON.stringify(first.body));
-        assert.deepEqual(first.body, { pullRequestId: 1, url: "https://example.com/pr/1", createdBy: "writer-1" });
+        assert.deepEqual(first.body, { pullRequestId: 1, url: "https://example.com/pr/1", createdBy: "writer-1", targetRef: "refs/heads/main" });
         assert.deepEqual(second.body, first.body);
         assert.equal(pullRequests.length, 1, "two requests at once ask the upstream once");
         const [request] = pullRequests;
         assert.deepEqual(
-            [request.repo, request.url, request.sourceRef, request.targetRef, request.isDraft, request.workItemIds, request.cloneId, request.rootSessionId, request.requestedBy],
-            ["app", upstream, "refs/heads/agent/topic", "refs/heads/main", false, [7], "sessions/tree-1/app", "tree-1", "ada@example.com"],
+            [request.repo, request.url, request.sourceRef, request.targetRef, request.isDraft, request.autoComplete, request.workItemIds, request.cloneId, request.rootSessionId, request.requestedBy],
+            ["app", upstream, "refs/heads/agent/topic", "refs/heads/main", false, false, [7], "sessions/tree-1/app", "tree-1", "ada@example.com"],
         );
         assert.equal(request.description, "Adds the topic.\n\n---\nOpened through the repo service push gateway for session tree-1, requested by ada@example.com.");
         const again = await pr({ sourceRef: "agent/topic", targetRef: "refs/heads/main" });
         assert.deepEqual(again.body, { ...first.body, existing: true }, "the active pull request comes back");
+        const omitted = await pr({ sourceRef: "agent/topic" });
+        assert.deepEqual(omitted.body, { ...first.body, existing: true }, "none named: the default branch, one of prTargets");
+        assert.equal(pullRequests.at(-1).targetRef, "refs/heads/main");
         assert.equal((await pr({ sourceRef: "agent/topic", targetRef: "release/1", isDraft: true })).status, 200);
         // The footer counts toward the provider's 4000 characters.
         const footer = pullRequests.at(-1).description;
@@ -533,11 +537,17 @@ describe("push gateway: a developer's branches (any branch but the protected one
     let upstream;
     let root;
     let clone;
+    const pullRequests = [];
+    const createPullRequest = async (request) => {
+        pullRequests.push(request);
+        return { pullRequestId: pullRequests.length, url: `https://example.com/pr/${pullRequests.length}`, createdBy: "writer-1" };
+    };
     const push = (dir, ...args) => tryGit(["-C", dir, "push", ...args], { env: svc.env });
-    /** A bare upstream whose default branch is trunk. */
+    /** A bare upstream whose default branch is trunk, with a develop branch too. */
     const trunkUpstream = async (fx, dir) => {
         const target = await upstreamRepo(fx, dir, "app.git");
         await git(["-C", target, "branch", "trunk", "main"]);
+        await git(["-C", target, "branch", "develop", "main"]);
         await git(["-C", target, "symbolic-ref", "HEAD", "refs/heads/trunk"]);
         return target;
     };
@@ -550,6 +560,7 @@ describe("push gateway: a developer's branches (any branch but the protected one
             stateFile: path.join(scratch("ps-gw-dev-state-"), "state.json"),
             repos: { app: { remote: upstream, gateway: true } },
             forwardPush: (request) => request.run(request.args, ISOLATED),
+            createPullRequest,
         });
         clone = (await svc.call("POST", "/v1/clones", { rootSessionId: "tree-dev", repo: "app" })).body.path;
         await commitIn(clone, "dev.txt");
@@ -574,13 +585,38 @@ describe("push gateway: a developer's branches (any branch but the protected one
         assert.equal(await git(["-C", upstream, "rev-parse", "refs/heads/trunk"]), await git(["-C", upstream, "rev-parse", "refs/heads/main"]));
     });
 
-    it("keeps a deployment's branch prefix as a limit, and says how to change a branch outside it", async () => {
+    it("opens a pull request into any branch the repository has, into its default branch when none is named, with auto-complete when asked", async () => {
+        const pushed = await push(clone, "origin", "HEAD:refs/heads/feature/pr");
+        assert.equal(pushed.ok, true, pushed.stderr);
+        const pr = (body) => svc.call("POST", "/v1/pull-requests", { cloneCredential: credentialOf(clone), sourceRef: "feature/pr", title: "Feature", ...body });
+        const into = await pr({ targetRef: "develop", autoComplete: true });
+        assert.equal(into.status, 200, JSON.stringify(into.body));
+        assert.equal(into.body.targetRef, "refs/heads/develop");
+        assert.deepEqual([pullRequests.at(-1).targetRef, pullRequests.at(-1).autoComplete], ["refs/heads/develop", true], "the adapter applies auto-complete");
+        const omitted = await pr({});
+        assert.equal(omitted.status, 200, JSON.stringify(omitted.body));
+        assert.equal(omitted.body.targetRef, "refs/heads/trunk", "none named: the repo's default branch, also when it is not main");
+        assert.deepEqual([pullRequests.at(-1).targetRef, pullRequests.at(-1).autoComplete], ["refs/heads/trunk", false]);
+    });
+
+    it("refuses a pull request into a branch the repository does not have, or into its own source", async () => {
+        const asked = pullRequests.length;
+        const pr = (body) => svc.call("POST", "/v1/pull-requests", { cloneCredential: credentialOf(clone), sourceRef: "feature/pr", title: "Feature", ...body });
+        const missing = await pr({ targetRef: "no-such-branch" });
+        assert.deepEqual([missing.status, missing.body.error.code], [404, "PR_TARGET_NOT_FOUND"]);
+        const itself = await pr({ targetRef: "refs/heads/feature/pr" });
+        assert.deepEqual([itself.status, itself.body.error.code], [400, "BAD_REQUEST"]);
+        assert.equal(pullRequests.length, asked, "neither reaches the adapter");
+    });
+
+    it("keeps a deployment's limits: a branch prefix for pushes, and prTargets for pull requests", async () => {
         const fx = await fixture();
         const limited = await startService({
             root: scratch("ps-gw-prefix-"),
-            repos: { app: { remote: await trunkUpstream(fx, scratch("ps-gw-prefix-up-")), gateway: true } },
+            repos: { app: { remote: await trunkUpstream(fx, scratch("ps-gw-prefix-up-")), gateway: true, prTargets: ["release/1"] } },
             gatewayBranchPrefix: "agent/",
             forwardPush: (request) => request.run(request.args, ISOLATED),
+            createPullRequest,
         });
         const work = (await limited.call("POST", "/v1/clones", { rootSessionId: "tree-prefix", repo: "app" })).body.path;
         await commitIn(work, "prefix.txt");
@@ -591,6 +627,14 @@ describe("push gateway: a developer's branches (any branch but the protected one
         }
         const inside = await tryGit(["-C", work, "push", "origin", "HEAD:refs/heads/agent/x"], { env: limited.env });
         assert.equal(inside.ok, true, inside.stderr);
+
+        const pr = (body) => limited.call("POST", "/v1/pull-requests", { cloneCredential: credentialOf(work), sourceRef: "agent/x", title: "Limited", ...body });
+        const omitted = await pr({});
+        assert.deepEqual([omitted.status, omitted.body.error?.code], [400, "PR_TARGET_REQUIRED"], "the default branch is not one of prTargets");
+        const develop = await pr({ targetRef: "develop" });
+        assert.deepEqual([develop.status, develop.body.error?.code], [400, "PR_TARGET_NOT_ALLOWED"], "an existing branch outside prTargets");
+        const allowed = await pr({ targetRef: "release/1" });
+        assert.deepEqual([allowed.status, allowed.body.targetRef], [200, "refs/heads/release/1"]);
     });
 });
 

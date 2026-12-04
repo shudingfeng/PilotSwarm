@@ -38,8 +38,9 @@
  *                                                        (submodules); first use may mirror it
  *   POST   /v1/clones/submodules { cloneCredential, path }   a child clone credential for a submodule
  *   POST   /v1/pull-requests { cloneCredential, sourceRef, targetRef?, title, description?,
- *                              isDraft?, workItemIds?, requestedBy? }   a pull request from a branch
- *                                                        this clone pushed through the gateway
+ *                              isDraft?, autoComplete?, workItemIds?, requestedBy? }   a pull request
+ *                                                        from a branch this clone pushed through the
+ *                                                        gateway, into any branch the repository has
  *
  * Each gateway clone has a credential of its own (`.git/repo-service/credential`);
  * the service keeps only its SHA-256. No upstream token ever goes to a
@@ -513,7 +514,11 @@ export function removeStaleGitLocks(clonePath) {
  *        arguments too.
  * @param {(request: object) => Promise<{ pullRequestId: number|string, url: string, createdBy?: unknown, existing?: boolean }>} [options.createPullRequest]
  *        opens a pull request with the deployment's credentials, or returns the active one for
- *        the same source and target (existing: true). Without it, POST /v1/pull-requests is off.
+ *        the same source and target (existing: true). The request has { repo, url, config,
+ *        sourceRef, targetRef, title, description, isDraft, autoComplete, workItemIds, cloneId,
+ *        rootSessionId, requestedBy? }; with autoComplete the adapter sets the pull request to
+ *        complete once the target's policies pass, which still decide. Without it,
+ *        POST /v1/pull-requests is off.
  * @param {boolean} [options.upstreamTokens]  false: POST /v1/token gives out no minted upstream
  *        token for any repo (default true)
  * @param {string} [options.registerCredentialKey]  the credential reference repos added in
@@ -1174,14 +1179,23 @@ export function createRepoService(options) {
         }))
         : runGit(args, opts));
 
-    /** The commit the repository's `ref` names now, read with the service's git; null when it has none. */
-    async function readUpstreamRef(repo, config, ref) {
-        const out = await upstreamGit(["-C", mirrorPath(repo), "ls-remote", config.remote, ref], { env: networkGitEnv(), timeoutMs: gatewayForwardTimeoutMs });
+    /**
+     * The commits the repository's `refs` name now, read with the service's
+     * git in one ls-remote; a ref the repository lacks is not in the map.
+     */
+    async function readUpstreamRefs(repo, config, refs) {
+        const out = await upstreamGit(["-C", mirrorPath(repo), "ls-remote", config.remote, ...refs], { env: networkGitEnv(), timeoutMs: gatewayForwardTimeoutMs });
+        const tips = new Map();
         for (const line of String(out).split("\n")) {
             const [sha, name] = line.trim().split(/\s+/);
-            if (name === ref && SHA.test(sha ?? "")) return sha;
+            if (refs.includes(name) && SHA.test(sha ?? "")) tips.set(name, sha);
         }
-        return null;
+        return tips;
+    }
+
+    /** The commit the repository's `ref` names now, read with the service's git; null when it has none. */
+    async function readUpstreamRef(repo, config, ref) {
+        return (await readUpstreamRefs(repo, config, [ref])).get(ref) ?? null;
     }
 
     /** Brings a forwarded branch into the mirror, so the gateway's refs, which follow the mirror, keep it. True when fetched. */
@@ -2407,9 +2421,6 @@ export function createRepoService(options) {
                 }
                 madeRemote = !fs.existsSync(remoteDir);
                 if (gatewayAdd) {
-                    // Pull requests target the default branch the repo had when it was added.
-                    const branch = await defaultBranch(repo).catch(() => null);
-                    if (branch && branchName(branch)) config.prTargets = [branch];
                     await gateways().ensure(repo, mirror);
                 } else {
                     await sandboxRemotes().ensure(repo, mirror);
@@ -2743,7 +2754,7 @@ export function createRepoService(options) {
         },
 
         async "POST /v1/pull-requests"(body) {
-            const fields = ["cloneCredential", "sourceRef", "targetRef", "title", "description", "isDraft", "workItemIds", "requestedBy"];
+            const fields = ["cloneCredential", "sourceRef", "targetRef", "title", "description", "isDraft", "autoComplete", "workItemIds", "requestedBy"];
             if (!dataFields(body, fields)) throw new ServiceError(400, "BAD_REQUEST", `a pull request takes only ${fields.join(", ")}`);
             const clone = cloneByCredential(body.cloneCredential);
             const config = clone ? repos[clone.record.repo] : undefined;
@@ -2757,6 +2768,7 @@ export function createRepoService(options) {
             if (!title || title.length > 400) throw bad("title must be 1 to 400 characters");
             if (body.description !== undefined && typeof body.description !== "string") throw bad("description must be text");
             if (body.isDraft !== undefined && typeof body.isDraft !== "boolean") throw bad("isDraft must be true or false");
+            if (body.autoComplete !== undefined && typeof body.autoComplete !== "boolean") throw bad("autoComplete must be true or false");
             if (body.workItemIds !== undefined && (!Array.isArray(body.workItemIds) || body.workItemIds.length > 50
                 || !body.workItemIds.every((id) => Number.isSafeInteger(id) && id > 0))) {
                 throw bad("workItemIds must be up to 50 positive whole numbers");
@@ -2779,36 +2791,43 @@ export function createRepoService(options) {
             if (!forwarded || forwarded.cloneId !== clone.cloneId) {
                 throw new ServiceError(403, "PR_SOURCE_NOT_PUSHED", `${sourceRef} was not pushed through the gateway by this clone`);
             }
-            const targets = config.prTargets ?? [await defaultBranch(repo).catch(() => null)].filter(Boolean);
+            // Any branch the repository has (checked below), or one of the entry's prTargets when it lists them;
+            // none named: the repo's default branch.
+            const named = body.targetRef !== undefined && body.targetRef !== null && body.targetRef !== "";
             let target;
-            if (body.targetRef === undefined || body.targetRef === null || body.targetRef === "") {
-                if (targets.length !== 1) throw new ServiceError(400, "PR_TARGET_REQUIRED", `name targetRef: one of ${targets.join(", ") || "(none)"}`);
-                [target] = targets;
-            } else {
+            if (named) {
                 target = branchName(body.targetRef);
-                if (!target || !targets.includes(target)) {
-                    throw new ServiceError(400, "PR_TARGET_NOT_ALLOWED", `pull requests from this clone may target ${targets.join(", ") || "(none)"}`);
-                }
+                if (!target) throw bad("targetRef must be a branch, for example refs/heads/main");
+            } else {
+                target = await defaultBranchName(repo).catch(() => null);
+                if (!target) throw new ServiceError(400, "PR_TARGET_REQUIRED", "the repo's default branch cannot be read now: name targetRef");
             }
+            if (config.prTargets && !config.prTargets.includes(target)) {
+                throw named
+                    ? new ServiceError(400, "PR_TARGET_NOT_ALLOWED", `pull requests from this clone may target ${config.prTargets.join(", ")}`)
+                    : new ServiceError(400, "PR_TARGET_REQUIRED", `the default branch ${target} takes no pull requests here: name targetRef, one of ${config.prTargets.join(", ")}`);
+            }
+            if (target === source) throw bad("targetRef must be another branch than sourceRef");
             const targetRef = `refs/heads/${target}`;
             const key = `${repo}\n${sourceRef}\n${targetRef}`;
             // The same pull request asked for twice at once is asked of the upstream once.
             const running = pullRequestsInFlight.get(key);
             if (running) return running;
             const created = (async () => {
-                let tip;
-                try { tip = await readUpstreamRef(repo, config, sourceRef); } catch (error) {
+                let tips;
+                try { tips = await readUpstreamRefs(repo, config, [sourceRef, targetRef]); } catch (error) {
                     emit("gateway.upstream_read_failed", { repo, ref: sourceRef, message: gitSaid(error) });
                     throw new ServiceError(502, "UPSTREAM_UNAVAILABLE", `could not read ${sourceRef} from the upstream; try again shortly`);
                 }
-                if (tip !== forwarded.sha) {
+                if (tips.get(sourceRef) !== forwarded.sha) {
                     throw new ServiceError(403, "PR_SOURCE_MOVED", `the upstream's ${sourceRef} is no longer the commit this clone pushed`);
                 }
+                if (!tips.has(targetRef)) throw new ServiceError(404, "PR_TARGET_NOT_FOUND", `the repository has no branch ${target}`);
                 let answer;
                 try {
                     answer = await options.createPullRequest({
                         repo, url: config.remote, config: normalizedConfig(config), sourceRef, targetRef, title, description,
-                        isDraft: body.isDraft === true, workItemIds: body.workItemIds ?? [],
+                        isDraft: body.isDraft === true, autoComplete: body.autoComplete === true, workItemIds: body.workItemIds ?? [],
                         cloneId: clone.cloneId, rootSessionId: clone.record.rootSessionId,
                         ...(requestedBy ? { requestedBy } : {}),
                     });
@@ -2822,10 +2841,10 @@ export function createRepoService(options) {
                 }
                 emit("gateway.pull_request", {
                     repo, sourceRef, targetRef, pullRequestId: answer.pullRequestId, cloneId: clone.cloneId,
-                    rootSessionId: clone.record.rootSessionId, existing: answer.existing === true,
+                    rootSessionId: clone.record.rootSessionId, existing: answer.existing === true, autoComplete: body.autoComplete === true,
                 });
                 return {
-                    pullRequestId: answer.pullRequestId, url: answer.url, createdBy: answer.createdBy ?? null,
+                    pullRequestId: answer.pullRequestId, url: answer.url, createdBy: answer.createdBy ?? null, targetRef,
                     ...(answer.existing === true ? { existing: true } : {}),
                 };
             })().finally(() => pullRequestsInFlight.delete(key));

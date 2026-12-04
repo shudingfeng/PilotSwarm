@@ -473,7 +473,7 @@ describe("push gateway: first-use mirroring in gateway mode (4.6)", () => {
             [["newrepo", true, true, false]]);
         assert.deepEqual(svc.service.getRepositoryConfig("newrepo"), {
             remote: `${ADO}newrepo`, upstream: `${ADO}newrepo`, sandbox: false, credentialKey: "shared-key",
-            adopt: { agents: false, skills: false, instructions: false }, gateway: true, prTargets: ["main"],
+            adopt: { agents: false, skills: false, instructions: false }, gateway: true,
         });
         assert.equal((await advertise("newrepo")).status, 401, "served now: a push token is needed");
     });
@@ -491,7 +491,7 @@ describe("push gateway: first-use mirroring in gateway mode (4.6)", () => {
         assert.equal(svc.service.getRepositoryConfig("newrepo").gateway, true);
         const saved = JSON.parse(fs.readFileSync(stateFile, "utf8")).registeredRepos.newrepo;
         assert.deepEqual({ ...saved, registeredAt: 0 }, {
-            upstream: `${ADO}newrepo`, registeredAt: 0, gateway: true, credentialKey: "shared-key", prTargets: ["main"],
+            upstream: `${ADO}newrepo`, registeredAt: 0, gateway: true, credentialKey: "shared-key",
         });
         const made = await svc.call("POST", "/v1/clones", { rootSessionId: "tree-f", repo: "newrepo" });
         assert.equal(made.status, 200, JSON.stringify(made.body));

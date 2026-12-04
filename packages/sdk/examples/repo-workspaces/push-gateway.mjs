@@ -91,7 +91,7 @@ export function parseGatewayBranchPrefix(value = DEFAULT_GATEWAY_BRANCH_PREFIX) 
     return prefix;
 }
 
-/** A repository's pull request targets: a list of branch names, at least one. */
+/** A repository's pull request target allow-list: 1 to 32 branch names. Without one, any branch the repository has. */
 export function parsePrTargets(value) {
     if (!Array.isArray(value) || value.length === 0 || value.length > 32) {
         throw new Error("prTargets must list 1 to 32 branch names");
