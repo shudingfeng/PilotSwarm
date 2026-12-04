@@ -1837,6 +1837,17 @@ export function createRepoService(options) {
     }
 
     /**
+     * Points a clone's origin at `url`, as the clone's uid. The session may
+     * have renamed or removed origin, so the remote is written whole rather
+     * than changed.
+     */
+    async function setOrigin(checkout, url) {
+        const where = ["-C", path.join(root, checkout)];
+        await cloneGit([...where, "config", "--replace-all", "remote.origin.url", url]);
+        await cloneGit([...where, "config", "--replace-all", "remote.origin.fetch", "+refs/heads/*:refs/remotes/origin/*"]);
+    }
+
+    /**
      * Brings a clone in line with its repo's gateway setting, at a lease, as
      * the clone's uid. A gateway repo's clone made before the repo moved to
      * the gateway gets a credential and the gateway as origin; a clone of a
@@ -1859,7 +1870,7 @@ export function createRepoService(options) {
                 await readyGateway(record.repo);
                 credentialHash = digest(await writeCloneCredential(checkout)).toString("hex");
             }
-            await cloneGit(["-C", path.join(root, checkout), "remote", "set-url", "origin", onGateway ? gatewayUrl(record.repo) : config.remote]);
+            await setOrigin(checkout, onGateway ? gatewayUrl(record.repo) : config.remote);
             // The clone may have gone, been made again or been swapped for a link meanwhile.
             if (clones.get(checkout) !== record || !segmentsAreReal(root, checkout)) {
                 throw new ServiceError(409, "CLONE_CHANGED", `${checkout} changed while it moved`);

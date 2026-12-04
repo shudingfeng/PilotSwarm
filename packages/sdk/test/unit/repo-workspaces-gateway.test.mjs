@@ -696,8 +696,11 @@ describe("push gateway: compatibility (4.7)", () => {
         const off = await cutover.call("POST", "/v1/token", { protocol: "https", host: "example.com", path: "team/direct.git" });
         assert.deepEqual([off.status, off.body.error.code], [403, "UPSTREAM_TOKENS_OFF"]);
 
+        // The session renamed origin meanwhile: the move writes origin whole.
+        await git(["-C", old, "remote", "rename", "origin", "upstream"]);
         assert.equal((await lease(cutover, "tree-old")).body.ok, true);
         assert.equal(await git(["-C", old, "remote", "get-url", "origin"]), `${cutover.base}/git/app.git`, "the next lease moves it to the gateway");
+        assert.equal(await git(["-C", old, "config", "remote.origin.fetch"]), "+refs/heads/*:refs/remotes/origin/*");
         assert.equal(recordOf("tree-old").credentialHash, sha256(credentialOf(old)));
         assert.ok(cutover.events.some((entry) => entry.event === "clone.migrated" && entry.checkout === "sessions/tree-old/app" && entry.gateway === true));
         const pushedOld = await tryGit(["-C", old, "push", "origin", "HEAD:refs/heads/agent/old"], { env: cutover.env });
@@ -720,7 +723,7 @@ describe("push gateway: compatibility (4.7)", () => {
             root, stateFile, repos: repos(false), mintToken,
             runCloneGit: async (args, opts = {}) => {
                 const out = await git(args, { env: opts.env });
-                if (swapWhileMoving && args[1] === swapWhileMoving && args.includes("set-url")) {
+                if (swapWhileMoving && args[1] === swapWhileMoving && args.includes("remote.origin.url")) {
                     fs.renameSync(path.join(swapWhileMoving, ".git"), path.join(swapWhileMoving, ".git.real"));
                     fs.symlinkSync(path.join(swapWhileMoving, ".git.real"), path.join(swapWhileMoving, ".git"));
                     swapWhileMoving = null;
