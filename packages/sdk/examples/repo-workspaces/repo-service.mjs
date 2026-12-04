@@ -1228,10 +1228,16 @@ export function createRepoService(options) {
         }
     }
 
-    /** The repo's default branch as its mirror's HEAD names it; throws when HEAD names no branch. */
+    /**
+     * The repo's default branch as its mirror's HEAD names it. Throws unless
+     * HEAD names a branch the mirror has: a HEAD left naming a branch the
+     * repository deleted is not a default branch.
+     */
     async function defaultBranchName(repo) {
-        const ref = await runGit(["-C", mirrorPath(repo), "symbolic-ref", "-q", "HEAD"], { timeoutMs: INSPECT_TIMEOUT_MS });
+        const mirror = mirrorPath(repo);
+        const ref = await runGit(["-C", mirror, "symbolic-ref", "-q", "HEAD"], { timeoutMs: INSPECT_TIMEOUT_MS });
         if (!ref.startsWith("refs/heads/") || ref.length === "refs/heads/".length) throw new Error("the mirror's HEAD names no branch");
+        await runGit(["-C", mirror, "rev-parse", "--verify", "-q", `${ref}^{commit}`], { timeoutMs: INSPECT_TIMEOUT_MS });
         return ref.slice("refs/heads/".length);
     }
 
@@ -2940,14 +2946,17 @@ export function createRepoService(options) {
     }
 
     /**
-     * Fetches every mirror from its upstream, then brings each sandbox's
-     * protected branches, and each gateway repository's refs, up to date.
+     * Fetches every mirror from its upstream and points its HEAD where the
+     * upstream's points (adopted repos too: the gateway refuses pushes to the
+     * repo's default branch), then brings each sandbox's protected branches,
+     * and each gateway repository's refs and HEAD, up to date.
      */
     async function refresh() {
         await eachRepo("refresh", async (repo, config) => {
             const mirror = mirrorPath(repo);
             if (!fs.existsSync(mirror)) return;
             await runGit(["-C", mirror, "fetch", "-q", "--prune", "origin"], { env: networkGitEnv() });
+            await followUpstreamHead(mirror);
             await packMirrorRefs(repo, mirror);
             if (config?.sandbox) await sandboxRemotes().syncFromMirror(repo, mirror);
             if (isGateway(config)) await gateways().syncFromMirror(repo, mirror);

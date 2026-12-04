@@ -30,7 +30,7 @@ import {
 import { git, gitEnv, tryGit } from "../helpers/git-fixture.mjs";
 import { startGitTokenServer } from "../helpers/git-token-server.mjs";
 import {
-    ISOLATED, commitIn, credentialOf, fixture, runCleanups, scratch, sha256, startService, tokenAsk, track, upstreamRepo,
+    ADO, ISOLATED, adoRewrite, commitIn, credentialOf, fixture, runCleanups, scratch, sha256, startService, tokenAsk, track, upstreamRepo,
 } from "../helpers/push-gateway-fixture.mjs";
 
 const BRANCH_HELPER = fileURLToPath(new URL("../../examples/repo-workspaces/repo-branch.mjs", import.meta.url));
@@ -554,8 +554,8 @@ describe("push gateway: a developer's branches (any branch but the protected one
         });
     });
     /** A bare upstream whose default branch is trunk, with a develop branch too. */
-    const trunkUpstream = async (fx, dir) => {
-        const target = await upstreamRepo(fx, dir, "app.git");
+    const trunkUpstream = async (fx, dir, name = "app.git") => {
+        const target = await upstreamRepo(fx, dir, name);
         await git(["-C", target, "branch", "trunk", "main"]);
         await git(["-C", target, "branch", "develop", "main"]);
         await git(["-C", target, "symbolic-ref", "HEAD", "refs/heads/trunk"]);
@@ -702,6 +702,57 @@ describe("push gateway: a developer's branches (any branch but the protected one
             assert.deepEqual([misuse.ok, misuse.code], [false, 2], args.join(" "));
             assert.match(misuse.stderr, reason);
         }
+    });
+
+    it("follows the repository's default branch at each refresh, for an adopted repo too, and takes no push while the mirror lacks it", async () => {
+        const fx = await fixture();
+        const ado = scratch("ps-gw-head-ado-");
+        const moving = await trunkUpstream(fx, ado, "app");
+        const rewrite = adoRewrite(ado);
+        const remote = `${ADO}app`;
+        const headRoot = scratch("ps-gw-head-");
+        // The embedding application prepares the mirror, then adopts it with the gateway.
+        const preparer = createRepoService({ root: headRoot, repos: { app: { remote: moving } }, runGit: (args) => git(args), log: () => {} });
+        try { await preparer.prepare(); } finally { await preparer.close(); }
+        const mirror = path.join(headRoot, "repos", "app.git");
+        await git(["-C", mirror, "remote", "set-url", "origin", remote]);
+        const asked = [];
+        const adopted = await startService({
+            root: headRoot,
+            stateFile: path.join(scratch("ps-gw-head-state-"), "state.json"),
+            repos: {},
+            runGit: (args) => git(args, { env: rewrite }),
+            forwardPush: (request) => request.run(request.args, { ...ISOLATED, ...rewrite }),
+            createPullRequest: async (request) => {
+                asked.push(request);
+                return { pullRequestId: asked.length, url: `https://example.com/pr/${asked.length}` };
+            },
+        });
+        assert.deepEqual(await adopted.service.adoptPreparedRepository("app", { remote, sandbox: false, credentialKey: "shared-key", gateway: true }),
+            { repo: "app", defaultBranch: "trunk" });
+        const work = (await adopted.call("POST", "/v1/clones", { rootSessionId: "tree-head", repo: "app" })).body.path;
+        await commitIn(work, "head.txt");
+        const pushTo = (ref) => tryGit(["-C", work, "push", "origin", `HEAD:${ref}`], { env: adopted.env });
+
+        // The repository's default branch moves from trunk to develop, and trunk goes; the next refresh follows.
+        await git(["-C", moving, "symbolic-ref", "HEAD", "refs/heads/develop"]);
+        await git(["-C", moving, "update-ref", "-d", "refs/heads/trunk"]);
+        await adopted.service.refresh();
+        assert.equal(await git(["-C", mirror, "symbolic-ref", "HEAD"]), "refs/heads/develop");
+        const refused = await pushTo("refs/heads/develop");
+        assert.equal(refused.ok, false);
+        assert.ok(refused.stderr.includes(`${MESSAGES.defaultBranch}: refs/heads/develop`), refused.stderr);
+        const pushed = await pushTo("refs/heads/feature/head");
+        assert.equal(pushed.ok, true, pushed.stderr);
+        const pr = await adopted.call("POST", "/v1/pull-requests", { cloneCredential: credentialOf(work), sourceRef: "feature/head", title: "Head" });
+        assert.deepEqual([pr.status, pr.body.targetRef, asked.at(-1)?.targetRef], [200, "refs/heads/develop", "refs/heads/develop"],
+            "none named: the new default branch");
+
+        // A HEAD naming a branch the mirror no longer has is no default branch: no push is taken.
+        await git(["-C", mirror, "update-ref", "-d", "refs/heads/develop"]);
+        const unknown = await pushTo("refs/heads/feature/later");
+        assert.equal(unknown.ok, false);
+        assert.ok(unknown.stderr.includes(`${MESSAGES.defaultBranchUnknown}: refs/heads/feature/later`), unknown.stderr);
     });
 });
 
