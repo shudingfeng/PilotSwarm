@@ -172,7 +172,7 @@ describe("push gateway: clone credentials and push tokens (4.1 to 4.3)", () => {
         assert.match(issued.body.password, /^[A-Za-z0-9_-]{43}$/);
         const direct = await svc.call("POST", "/v1/token", { protocol: "https", host: "example.com", path: "team/app.git", cloneCredential: appSecret });
         assert.deepEqual([direct.status, direct.body.error.code], [403, "GATEWAY_REMOTE_REQUIRED"], "the repository itself gets no token");
-        assert.match(direct.body.error.message, /Restore or recreate the session clone/);
+        assert.match(direct.body.error.message, /moves to the gateway when a session next attaches to it/);
         assert.equal(minted, 0, "no upstream token was minted for a gateway repo");
         // Repos without the gateway are served as before.
         assert.deepEqual((await svc.call("POST", "/v1/token", { protocol: "https", host: "example.com", path: "team/direct.git" })).body,
@@ -628,7 +628,7 @@ describe("push gateway: compatibility (4.7)", () => {
         assert.throws(() => createRepoServiceFromEnv({ ...env, REPO_SERVICE_GATEWAY_BRANCH_PREFIX: "agent" }), /ending with "\/"/);
     });
 
-    it("after the cutover a clone made before it fails its next push with a clear message, and a new clone pushes through the gateway", async () => {
+    it("moves a clone made before the cutover to the gateway at its next lease, and back after a rollback, never through a linked .git", async () => {
         const fx = await fixture();
         const tokens = await startGitTokenServer({ projectRoot: fx.root });
         track(() => tokens.close());
@@ -641,6 +641,10 @@ describe("push gateway: compatibility (4.7)", () => {
             direct: { remote: "https://example.com/team/direct.git", upstream: fx.remote },
         });
         const mintToken = () => { minted += 1; return tokens.mintToken(); };
+        const lease = (svc, tree) => svc.call("POST", "/v1/leases", {
+            checkout: `sessions/${tree}/app`, sessionId: `session-${tree}`, rootSessionId: tree, workerNodeId: "w1", turnIndex: 1,
+        });
+        const recordOf = (tree) => JSON.parse(fs.readFileSync(stateFile, "utf8")).clones[`sessions/${tree}/app`];
         const earlier = await startService({ root, stateFile, repos: repos(false), mintToken });
         const old = (await earlier.call("POST", "/v1/clones", { rootSessionId: "tree-old", repo: "app" })).body.path;
         assert.equal(await git(["-C", old, "remote", "get-url", "origin"]), remote);
@@ -656,14 +660,22 @@ describe("push gateway: compatibility (4.7)", () => {
                 GIT_CONFIG_VALUE_0: `Authorization: Basic ${Buffer.from(`x-token:${tokens.mintToken()}`).toString("base64")}`,
             }),
         });
+        // Work from before the cutover, not pushed yet.
         await git(["-C", old, "switch", "-q", "-c", "agent/old"]);
-        await commitIn(old, "old.txt");
+        const oldSha = await commitIn(old, "old.txt");
         const refused = await tryGit(["-C", old, "push", "origin", "HEAD:refs/heads/agent/old"], { env: cutover.env });
         assert.equal(refused.ok, false);
-        assert.match(refused.stderr, /repo service: "app" now pushes through the repo service gateway.*Restore or recreate the session clone/);
+        assert.match(refused.stderr, /repo service: "app" now pushes through the repo service gateway.*moves to the gateway when a session next attaches to it/);
         const off = await cutover.call("POST", "/v1/token", { protocol: "https", host: "example.com", path: "team/direct.git" });
         assert.deepEqual([off.status, off.body.error.code], [403, "UPSTREAM_TOKENS_OFF"]);
-        assert.equal(minted, 0, "no upstream token left the service");
+
+        assert.equal((await lease(cutover, "tree-old")).body.ok, true);
+        assert.equal(await git(["-C", old, "remote", "get-url", "origin"]), `${cutover.base}/git/app.git`, "the next lease moves it to the gateway");
+        assert.equal(recordOf("tree-old").credentialHash, sha256(credentialOf(old)));
+        assert.ok(cutover.events.some((entry) => entry.event === "clone.migrated" && entry.checkout === "sessions/tree-old/app" && entry.gateway === true));
+        const pushedOld = await tryGit(["-C", old, "push", "origin", "HEAD:refs/heads/agent/old"], { env: cutover.env });
+        assert.equal(pushedOld.ok, true, pushedOld.stderr);
+        assert.equal(await git(["-C", fx.remote, "rev-parse", "refs/heads/agent/old"]), oldSha, "the work from before the cutover is not stranded");
 
         const fresh = (await cutover.call("POST", "/v1/clones", { rootSessionId: "tree-new", repo: "app" })).body.path;
         assert.equal(await git(["-C", fresh, "remote", "get-url", "origin"]), `${cutover.base}/git/app.git`);
@@ -672,5 +684,51 @@ describe("push gateway: compatibility (4.7)", () => {
         const pushed = await tryGit(["-C", fresh, "push", "origin", "HEAD:refs/heads/agent/new"], { env: cutover.env });
         assert.equal(pushed.ok, true, pushed.stderr);
         assert.equal(await git(["-C", fx.remote, "rev-parse", "refs/heads/agent/new"]), sha);
+        assert.equal(minted, 0, "no upstream token left the service");
+
+        // The rollback: the entry's gateway off and upstream tokens on. Each gateway clone moves back at its next lease.
+        await cutover.service.close();
+        let swapWhileMoving = null;
+        const rollback = await startService({
+            root, stateFile, repos: repos(false), mintToken,
+            runGit: async (args) => {
+                const out = await git(args);
+                if (swapWhileMoving && args[1] === swapWhileMoving && args.includes("set-url")) {
+                    fs.renameSync(path.join(swapWhileMoving, ".git"), path.join(swapWhileMoving, ".git.real"));
+                    fs.symlinkSync(path.join(swapWhileMoving, ".git.real"), path.join(swapWhileMoving, ".git"));
+                    swapWhileMoving = null;
+                }
+                return out;
+            },
+        });
+        const failures = (tree) => rollback.events.filter((entry) => entry.event === "clone.migrate_failed" && entry.checkout === `sessions/${tree}/app`);
+        const unlink = (clone) => {
+            fs.unlinkSync(path.join(clone, ".git"));
+            fs.renameSync(path.join(clone, ".git.real"), path.join(clone, ".git"));
+        };
+        // A session swaps its clone's .git for a link to another clone's: nothing changes through it.
+        fs.renameSync(path.join(fresh, ".git"), path.join(fresh, ".git.real"));
+        fs.symlinkSync(path.join(old, ".git"), path.join(fresh, ".git"));
+        assert.equal((await lease(rollback, "tree-new")).body.ok, true);
+        assert.equal(await git(["-C", old, "remote", "get-url", "origin"]), `${cutover.base}/git/app.git`, "the other clone is untouched");
+        assert.ok(recordOf("tree-new").credentialHash);
+        assert.match(failures("tree-new")[0]?.message ?? "", /not a plain folder/);
+        unlink(fresh);
+        // Or swaps it while the clone moves: the record stays as it was, for the next lease.
+        swapWhileMoving = old;
+        assert.equal((await lease(rollback, "tree-old")).body.ok, true);
+        assert.ok(recordOf("tree-old").credentialHash);
+        assert.match(failures("tree-old")[0]?.message ?? "", /changed while it moved/);
+        unlink(old);
+        for (const [tree, clone] of [["tree-old", old], ["tree-new", fresh]]) {
+            assert.equal((await lease(rollback, tree)).body.ok, true);
+            assert.equal(await git(["-C", clone, "remote", "get-url", "origin"]), remote, tree);
+            assert.equal(recordOf(tree).credentialHash, undefined, tree);
+        }
+        const after = await commitIn(fresh, "after.txt");
+        const direct = await tryGit(["-C", fresh, "push", "origin", "HEAD:refs/heads/agent/new"], { env: rollback.env });
+        assert.equal(direct.ok, true, direct.stderr);
+        assert.equal(await git(["-C", fx.remote, "rev-parse", "refs/heads/agent/new"]), after);
+        assert.ok(minted > 0, "pushed with an upstream token again");
     });
 });

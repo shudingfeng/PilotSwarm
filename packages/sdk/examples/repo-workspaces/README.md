@@ -354,8 +354,15 @@ session clone                    repo service (repo pod)                 reposit
   `{ username: "x-clone", password }`: a random push token for 15 minutes,
   bound to that clone and repo. A missing or another repo's credential is
   refused (403, with a reason git shows). A gateway repo's own remote never
-  gets an upstream token: a clone made before its repo moved to the gateway
-  fails its next push with a message to restore or recreate the clone.
+  gets an upstream token.
+- A clone follows its repo onto or off the gateway at its next lease (a
+  session's next turn), as the clone's uid. A clone made before its repo
+  moved to the gateway gets a credential and the gateway as origin, so the
+  commits it has not pushed yet go through the gateway; until then git shows
+  a message saying so. A clone of a repo that left the gateway gets the
+  repository back as origin, and its credential stops working. A clone whose
+  folder or `.git` is a link is not moved (`clone.migrate_failed`); a move
+  that fails is tried again at the next lease (`clone.migrated` when done).
 - `REPO_SERVICE_UPSTREAM_TOKENS=off` refuses minted upstream tokens for
   every repo, so none leaves the service. Sandbox tokens are not upstream
   tokens and are given as before.
@@ -530,7 +537,8 @@ await service.abortGatewayChange("app", { gateway: false });
   keeps its trusted settings, and a repo no longer served drops its record.
 - A repo leaving the gateway loses its push tokens at once and gets upstream
   tokens again, unless `REPO_SERVICE_UPSTREAM_TOKENS=off`: then it gets no
-  token at all, so turn upstream tokens on first.
+  token at all, so turn upstream tokens on first. Its clones follow at their
+  next lease ([Clones and tokens](#clones-and-tokens)).
 - Errors: `BAD_REQUEST` (400); `REPO_UNKNOWN` (404); `REPO_SANDBOX`,
   `REPO_ADDED` (a repo added at run time keeps the settings it was added
   with), `GATEWAY_FOR_ALL` (`gateway: false` while `REPO_SERVICE_GATEWAY=on`),
@@ -782,7 +790,8 @@ an entry's age decides. Proposal section 12.2 has the list.
 - `test/unit/repo-workspaces-gateway.test.mjs`: the push gateway's clone
   credentials and push tokens, forwarding and its refusals, pull requests,
   adoption with the gateway, changing a repo's gateway settings (and settling
-  an interrupted change at the next start), and unchanged behaviour without it.
+  an interrupted change at the next start), clones following their repo onto
+  and off the gateway, and unchanged behaviour without it.
 - `test/unit/repo-workspaces-gateway-recovery.test.mjs`: unclear and timed-out
   forwards, intents left by a restart, submodules through `repo-submodule`,
   and first-use mirroring in gateway mode.

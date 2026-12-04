@@ -44,6 +44,7 @@
  * Each gateway clone has a credential of its own (`.git/repo-service/credential`);
  * the service keeps only its SHA-256. No upstream token ever goes to a
  * gateway repo's clone, and `upstreamTokens: false` gives none for any repo.
+ * A clone follows its repo onto or off the gateway at its next lease.
  *
  * Worker pods, and so agent shells, can reach this port (section 5.2). The
  * two admin endpoints therefore need the admin token, which workers never
@@ -655,6 +656,8 @@ export function createRepoService(options) {
     // Managed mode's unprivileged lock cleanup awaits a child. Do not let a
     // competing attach or clone removal pass it before the new lease commits.
     const recoveringLocks = new Set();
+    // Clones being moved onto or off the gateway at a lease: checkout -> the move.
+    const migrations = new Map();
 
     let stateVersion = null;
     if (stateFile && fs.existsSync(stateFile)) {
@@ -1803,6 +1806,45 @@ export function createRepoService(options) {
     }
 
     /**
+     * Brings a clone in line with its repo's gateway setting, at a lease, as
+     * the clone's uid. A gateway repo's clone made before the repo moved to
+     * the gateway gets a credential and the gateway as origin; a clone of a
+     * repo that left the gateway gets the repository back as origin and
+     * loses its credential. Concurrent leases share one move; a failed move
+     * is logged and tried again at the next lease. Null when there is nothing
+     * to do.
+     */
+    function migrateClone(checkout, record) {
+        const config = Object.hasOwn(repos, record.repo) ? repos[record.repo] : null;
+        if (!config || config.sandbox) return null;
+        const onGateway = isGateway(config);
+        if (onGateway === Boolean(record.credentialHash)) return null;
+        let pending = migrations.get(checkout);
+        if (pending) return pending;
+        pending = (async () => {
+            if (!segmentsAreReal(root, checkout)) throw new ServiceError(409, "CHECKOUT_UNSAFE", `${checkout} or its .git is not a plain folder`);
+            let credentialHash;
+            if (onGateway) {
+                await readyGateway(record.repo);
+                credentialHash = digest(await writeCloneCredential(checkout)).toString("hex");
+            }
+            await cloneGit(["-C", path.join(root, checkout), "remote", "set-url", "origin", onGateway ? gatewayUrl(record.repo) : config.remote]);
+            // The clone may have gone, been made again or been swapped for a link meanwhile.
+            if (clones.get(checkout) !== record || !segmentsAreReal(root, checkout)) {
+                throw new ServiceError(409, "CLONE_CHANGED", `${checkout} changed while it moved`);
+            }
+            if (credentialHash) record.credentialHash = credentialHash;
+            else delete record.credentialHash;
+            persist();
+            emit("clone.migrated", { checkout, repo: record.repo, gateway: onGateway });
+        })().catch((error) => {
+            emit("clone.migrate_failed", { checkout, repo: record.repo, gateway: onGateway, message: error instanceof ServiceError ? error.message : gitSaid(error) });
+        }).finally(() => migrations.delete(checkout));
+        migrations.set(checkout, pending);
+        return pending;
+    }
+
+    /**
      * The record of a clone just made. After a removal it remembers who used
      * the old clone, so each of them is told once (tellAboutPrevious).
      * `tell` picks those sessions: all of them after a restore; all but the
@@ -2276,6 +2318,8 @@ export function createRepoService(options) {
             record.users = [...(record.users ?? []).filter((id) => id !== sessionId), sessionId].slice(-MAX_CLONE_USERS);
             const recreated = tellAboutPrevious(record, sessionId, turnIndex, purpose);
             persist();
+            // A clone made before its repo moved onto or off the gateway follows it now, under the new lease.
+            await migrateClone(checkout, record);
             return {
                 ok: true,
                 adopt: repos[record.repo]?.adopt ?? null,
@@ -2344,9 +2388,9 @@ export function createRepoService(options) {
             if (!match) return {};
             if (match[1].sandbox) return { username: "x-token", password: mintSandboxToken() };
             if (isGateway(match[1])) {
-                // A clone made before its repo moved to the gateway still names the repository itself.
+                // A clone made before its repo moved to the gateway still names the repository itself until its next lease.
                 throw new ServiceError(403, "GATEWAY_REMOTE_REQUIRED",
-                    `"${match[0]}" now pushes through the repo service gateway; this clone's origin still names the repository itself. Restore or recreate the session clone to get the gateway remote.`);
+                    `"${match[0]}" now pushes through the repo service gateway; this clone's origin still names the repository itself. The clone moves to the gateway when a session next attaches to it (its next turn); if it does not, restore or recreate the session clone.`);
             }
             if (!upstreamTokens) {
                 throw new ServiceError(403, "UPSTREAM_TOKENS_OFF", `this repo service gives out no upstream tokens, so "${match[0]}" cannot be pushed to directly`);
