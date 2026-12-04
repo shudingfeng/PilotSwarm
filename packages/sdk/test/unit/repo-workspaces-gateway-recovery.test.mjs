@@ -294,4 +294,15 @@ describe("push gateway: first-use mirroring in gateway mode (4.6)", () => {
         assert.equal(await git(["-C", made.body.path, "remote", "get-url", "origin"]), `${svc.base}/git/newrepo.git`);
         assert.ok(fs.existsSync(path.join(made.body.path, ".git", "repo-service", "credential")));
     });
+
+    it("keeps a committed credential rebind of a repo added at run time across a restart", async () => {
+        assert.deepEqual(await svc.service.beginCredentialRebind("newrepo", { credentialKey: "other-key", expectedCredentialKey: "shared-key" }),
+            { repo: "newrepo", from: "shared-key", to: "other-key", pending: true });
+        assert.deepEqual(await svc.service.commitCredentialRebind("newrepo", { credentialKey: "other-key" }),
+            { repo: "newrepo", credentialKey: "other-key", changed: true });
+        assert.equal(JSON.parse(fs.readFileSync(stateFile, "utf8")).registeredRepos.newrepo.credentialKey, "other-key");
+        await svc.service.close();
+        svc = await startService(options({ registerPrefixes: undefined }));
+        assert.equal(svc.service.getRepositoryConfig("newrepo").credentialKey, "other-key");
+    });
 });

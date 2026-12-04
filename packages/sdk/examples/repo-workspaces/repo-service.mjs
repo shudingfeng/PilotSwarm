@@ -1507,7 +1507,8 @@ export function createRepoService(options) {
         const saved = trustedRepositories.get(name);
         const next = { ...current, credentialKey };
         const trusted = saved ? new Map(trustedRepositories).set(name, { ...saved, definition: normalizedConfig(next) }) : trustedRepositories;
-        persist({ trusted, rebinds: withoutRebind(name) });
+        // A repo added at run time is restored from its state record: that record must name the new reference.
+        persist({ trusted, rebinds: withoutRebind(name), ...(current.registeredAt !== undefined ? { registered: [name, next] } : {}) });
         if (saved) trustedRepositories.set(name, trusted.get(name));
         pendingRebinds.delete(name);
         repos[name] = next;
