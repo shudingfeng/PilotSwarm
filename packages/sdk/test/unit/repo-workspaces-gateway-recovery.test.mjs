@@ -313,6 +313,43 @@ describe("push gateway: submodules through child clone credentials (4.6)", () =>
         assert.deepEqual(svc.service.state().childClones, {});
         assert.equal((await tokenAsk(svc, byUrl, childSecret)).status, 403, "gone with its parent");
     });
+
+    it("moves submodules back with their parent clone when their repo leaves the gateway, and drops their records", async () => {
+        const fresh = (await svc.call("POST", "/v1/clones", { rootSessionId: "tree-f", repo: "app" })).body.path;
+        const victim = (await svc.call("POST", "/v1/clones", { rootSessionId: "tree-v", repo: "app" })).body.path;
+        for (const sub of ["libs/lib", "libs/rel"]) {
+            const result = await runSubmodule(fresh, ["init", sub]);
+            assert.equal(result.ok, true, result.stderr);
+        }
+        // The session then names one submodule so that its git directory would be another tree's clone.
+        fs.writeFileSync(path.join(fresh, ".gitmodules"), [
+            `[submodule "lib"]\n\tpath = libs/lib\n\turl = https://contoso@dev.azure.com/contoso/project/_git/lib\n`,
+            `[submodule "../../../../tree-v/app/.git"]\n\tpath = libs/rel\n\turl = ../lib\n`,
+        ].join(""));
+        await git(["-C", fresh, "add", ".gitmodules"]);
+        await git(["-C", fresh, "commit", "-q", "-m", "rename a submodule"]);
+        const sub = path.join(fresh, "libs", "lib");
+        const childSecret = fs.readFileSync(path.join(await git(["-C", sub, "rev-parse", "--absolute-git-dir"]), "repo-service", "credential"), "utf8");
+        await svc.service.beginGatewayChange("lib", { gateway: false });
+        await svc.service.commitGatewayChange("lib", { gateway: false });
+
+        // A submodule's own git finds out first: its token request moves every child of lib in the clone.
+        const asked = await tokenAsk(svc, "git/lib.git", childSecret);
+        assert.deepEqual([asked.status, asked.body.error.code], [403, "GATEWAY_LEFT"]);
+        assert.match(asked.body.error.message, /Run the command again/);
+        assert.equal(await git(["-C", sub, "remote", "get-url", "origin"]), `${ADO}lib`);
+        assert.equal(await git(["-C", fresh, "config", "submodule.lib.url"]), `${ADO}lib`);
+        assert.equal((await tryGit(["-C", sub, "config", "--get-regexp", "^url\\..*\\.insteadof$"])).stdout, "", "no rewrite to the gateway is left");
+        assert.deepEqual(svc.service.state().childClones, {}, "their records, and so their credentials, are gone");
+        assert.ok(svc.service.state().clones["sessions/tree-f/app"].credentialHash, "the parent, still a gateway clone, keeps its own");
+        assert.equal(await git(["-C", victim, "remote", "get-url", "origin"]), `${svc.base}/git/app.git`, "nothing was written through the odd name");
+        assert.equal(await git(["-C", path.join(fresh, "libs", "rel"), "remote", "get-url", "origin"]), `${svc.base}/git/lib.git`,
+            "a submodule whose git directory the service cannot find keeps its configuration");
+        // The submodule now fetches from the repository itself (here a local copy, by the test's own rewrite).
+        const local = { ...adoRewrite(ado), GIT_CONFIG_COUNT: "2", GIT_CONFIG_KEY_1: "protocol.file.allow", GIT_CONFIG_VALUE_1: "always" };
+        const fetched = await tryGit(["-C", sub, "fetch", "origin"], { env: { ...svc.env, ...local } });
+        assert.equal(fetched.ok, true, fetched.stderr);
+    });
 });
 
 describe("push gateway: first-use mirroring in gateway mode (4.6)", () => {

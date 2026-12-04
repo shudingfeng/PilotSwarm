@@ -1882,14 +1882,65 @@ export function createRepoService(options) {
     }
 
     /**
-     * Points a clone's origin at `url`, as the clone's uid. The session may
-     * have renamed or removed origin, so the remote is written whole rather
-     * than changed.
+     * Points a clone's origin (or, with `gitDir`, a submodule's) at `url`, as
+     * the clone's uid. The session may have renamed or removed origin, so the
+     * remote is written whole rather than changed.
      */
-    async function setOrigin(checkout, url) {
-        const where = ["-C", path.join(root, checkout)];
+    async function setOrigin(checkout, url, { gitDir } = {}) {
+        const where = gitDir ? ["--git-dir", gitDir] : ["-C", path.join(root, checkout)];
         await cloneGit([...where, "config", "--replace-all", "remote.origin.url", url]);
         await cloneGit([...where, "config", "--replace-all", "remote.origin.fetch", "+refs/heads/*:refs/remotes/origin/*"]);
+    }
+
+    /** A .gitmodules URL as git resolves it in a clone of `parentConfig`'s repo: a relative one names a repository next to the parent's. */
+    function submoduleUrl(url, parentConfig) {
+        if (!/^\.\.?\//.test(url)) return url;
+        try { return new URL(url, `${parentConfig.remote.replace(/\/+$/, "")}/`).href; } catch { return null; }
+    }
+
+    /** The child clones of `checkout` whose repo is no longer a gateway repo, or no longer served. */
+    const childrenToMove = (checkout) => [...childClones].filter(([, child]) => child.parent === checkout
+        && !(Object.hasOwn(repos, child.repo) && isGateway(repos[child.repo])));
+
+    /**
+     * Moves a clone's submodule child clones whose repo left the gateway back
+     * to the repository, as the clone's uid: the submodule's origin, its
+     * by-url rewrites (they sent its own submodules' URLs to the gateway), and
+     * the parent's submodule.<name>.url. Then the child's record goes, and
+     * its credential with it. A child whose git directory the service cannot
+     * use (none, or a link) loses its record only; one whose configuration
+     * cannot be written keeps it for the next try.
+     */
+    async function moveChildren(checkout, record, children) {
+        const entries = await submodulesAt(checkout);
+        for (const [cloneId, child] of children) {
+            const entry = entries.find((candidate) => candidate.path === child.path);
+            const served = Object.hasOwn(repos, child.repo) && !repos[child.repo].sandbox ? repos[child.repo] : null;
+            const url = served?.remote ?? (entry?.url && Object.hasOwn(repos, record.repo) ? submoduleUrl(entry.url, repos[record.repo]) : null);
+            const name = entry?.name;
+            const usable = typeof name === "string" && !/[\\\u0000-\u001f]/.test(name)
+                && name.split("/").every((segment) => segment && segment !== "." && segment !== "..")
+                && segmentsAreReal(root, `${checkout}/.git/modules/${name}`, { withGit: false });
+            try {
+                if (url && usable) {
+                    const gitDir = path.join(root, checkout, ".git", "modules", ...name.split("/"));
+                    await setOrigin(checkout, url, { gitDir });
+                    const rewrites = await cloneGit(["--git-dir", gitDir, "config", "--null", "--name-only", "--get-regexp", "^url\\..*\\.insteadof$"]).catch(() => "");
+                    for (const key of new Set(String(rewrites).split("\0").filter((key) => key.startsWith(`url.${publicBase}/git/by-url/`)))) {
+                        await cloneGit(["--git-dir", gitDir, "config", "--unset-all", key]);
+                    }
+                    await cloneGit(["-C", path.join(root, checkout), "config", `submodule.${name}.url`, url]);
+                }
+                const next = new Map(childClones);
+                next.delete(cloneId);
+                persist({ children: next });
+                childClones = next;
+                revokePushTokens(cloneId);
+                emit("clone.migrated", { checkout: cloneId, repo: child.repo, gateway: false, ...(url && usable ? {} : { configured: false }) });
+            } catch (error) {
+                emit("clone.migrate_failed", { checkout: cloneId, repo: child.repo, gateway: false, message: error instanceof ServiceError ? error.message : gitSaid(error) });
+            }
+        }
     }
 
     /**
@@ -1897,19 +1948,23 @@ export function createRepoService(options) {
      * the clone's uid. A gateway repo's clone made before the repo moved to
      * the gateway gets a credential and the gateway as origin; a clone of a
      * repo that left the gateway gets the repository back as origin and
-     * loses its credential. Concurrent leases share one move; a failed move
+     * loses its credential; so do its submodules' child clones whose repo
+     * left (moveChildren). Concurrent leases share one move; a failed move
      * is logged and tried again at the next lease. Null when there is nothing
      * to do.
      */
     function migrateClone(checkout, record) {
         const config = Object.hasOwn(repos, record.repo) ? repos[record.repo] : null;
-        if (!config || config.sandbox) return null;
         const onGateway = isGateway(config);
-        if (onGateway === Boolean(record.credentialHash)) return null;
+        const moveClone = Boolean(config) && !config.sandbox && onGateway !== Boolean(record.credentialHash);
+        const children = childrenToMove(checkout);
+        if (!moveClone && children.length === 0) return null;
         let pending = migrations.get(checkout);
         if (pending) return pending;
         pending = (async () => {
             if (!segmentsAreReal(root, checkout)) throw new ServiceError(409, "CHECKOUT_UNSAFE", `${checkout} or its .git is not a plain folder`);
+            if (children.length > 0) await moveChildren(checkout, record, children);
+            if (!moveClone) return;
             let credentialHash;
             if (onGateway) {
                 await readyGateway(record.repo);
@@ -2554,10 +2609,7 @@ export function createRepoService(options) {
             const entry = (await submodulesAt(parent.cloneId)).find((candidate) => candidate.path === submodulePath);
             if (!entry?.url) throw new ServiceError(404, "SUBMODULE_UNKNOWN", `${submodulePath} is not a submodule in .gitmodules at the clone's HEAD`);
             // A relative URL names a repository next to the parent's own, as git resolves it.
-            let absolute = entry.url;
-            if (/^\.\.?\//.test(entry.url)) {
-                try { absolute = new URL(entry.url, `${repos[parent.record.repo].remote.replace(/\/+$/, "")}/`).href; } catch { absolute = null; }
-            }
+            const absolute = submoduleUrl(entry.url, repos[parent.record.repo]);
             const identity = absolute ? canonicalRepoUrl(absolute) : null;
             let resolved = identity ? resolveRepository(identity, { start: true }) : null;
             if (resolved?.preparing) {

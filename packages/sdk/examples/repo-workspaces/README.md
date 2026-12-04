@@ -502,7 +502,17 @@ node /app/packages/sdk/examples/repo-workspaces/repo-submodule.mjs init <path>
    submodule's git directory, so later fetches and pushes there work without
    global credentials. Pushes go through the gateway like the parent's.
 
-Removing the parent clone removes its child clones' records.
+Removing the parent clone removes its child clones' records. A child clone
+whose repo leaves the gateway (or is no longer served) moves back with its
+parent, at the parent's next lease or at the submodule's own first token
+request at its old gateway remote, as the clone's uid: the submodule's
+origin names the repository, its by-url rewrites go, the parent's
+`submodule.<name>.url` names the repository too, and the child's record,
+and so its credential, goes. The service finds the submodule's git
+directory at `.git/modules/<name>` of the parent, with the name from
+`.gitmodules` at the parent's HEAD; when it cannot (no such directory, a
+link, or a name with `..` or `\`), only the record goes. A child whose repo
+is still a gateway repo stays as it is, also when its parent's repo leaves.
 
 A repo added in gateway mode, by `POST /v1/repos` or on first use, gets the
 credential reference `REPO_SERVICE_REGISTER_CREDENTIAL_KEY`, the gateway, and
