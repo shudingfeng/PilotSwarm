@@ -1824,6 +1824,11 @@ export function createRepoService(options) {
         if (!request.gateway && gatewayAll) {
             throw new ServiceError(409, "GATEWAY_FOR_ALL", "the push gateway is on for every repository (REPO_SERVICE_GATEWAY=on); an entry cannot leave it");
         }
+        // Off the gateway a repo's clones push with upstream tokens, which this service then gives none of.
+        if (!request.gateway && !upstreamTokens) {
+            throw new ServiceError(409, "UPSTREAM_TOKENS_OFF",
+                `turn repository tokens on first (REPO_SERVICE_UPSTREAM_TOKENS): off the gateway, the clones of "${name}" would get no token to push with`);
+        }
         if (!stateFile) throw new ServiceError(409, "STATE_REQUIRED", "a gateway settings change requires stateFile");
         return { gateway: request.gateway, ...(prTargets ? { prTargets } : {}) };
     }

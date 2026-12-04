@@ -904,6 +904,12 @@ describe("push gateway: compatibility (4.7)", () => {
             .beginGatewayChange("app", { gateway: true }), { code: "BAD_REQUEST" }, "a gateway repository needs publicUrl");
         await assert.rejects(make({ gateway: true, repos: { app: { remote: "https://example.com/team/app.git" } } })
             .beginGatewayChange("app", { gateway: false }), { code: "GATEWAY_FOR_ALL" });
+        const tokensOff = make({ upstreamTokens: false, repos: { app: { remote: "https://example.com/team/app.git", gateway: true } } });
+        for (const operation of [tokensOff.beginGatewayChange, tokensOff.commitGatewayChange]) {
+            await assert.rejects(operation("app", { gateway: false }),
+                { status: 409, code: "UPSTREAM_TOKENS_OFF", message: /^turn repository tokens on first/ }, "off the gateway, its clones would get no token");
+        }
+        assert.equal((await tokensOff.beginGatewayChange("app", { gateway: true })).pending, false, "staying on the gateway needs no upstream token");
 
         const untouched = fs.readFileSync(stateFile, "utf8");
         assert.deepEqual(await service.beginGatewayChange("app", { gateway: false }), { repo: "app", from: { gateway: false }, to: { gateway: false }, pending: false });

@@ -636,13 +636,16 @@ await service.abortGatewayChange("app", { gateway: false });
   that record in the snapshot that removes the change, a change left behind
   rolls back.
 - A repo leaving the gateway loses its push tokens at once and gets upstream
-  tokens again, unless `REPO_SERVICE_UPSTREAM_TOKENS=off`: then it gets no
-  token at all, so turn upstream tokens on first. Its clones follow at their
-  next lease ([Clones and tokens](#clones-and-tokens)).
+  tokens again. With `REPO_SERVICE_UPSTREAM_TOKENS=off` it would get no
+  token at all, so a request to take it off the gateway is refused
+  (`UPSTREAM_TOKENS_OFF`): turn repository tokens on first. Its clones
+  follow at their next lease ([Clones and tokens](#clones-and-tokens)).
 - Errors: `BAD_REQUEST` (400); `REPO_UNKNOWN` (404); `REPO_SANDBOX` (a
   sandbox repo, configured or added without the gateway), `GATEWAY_FOR_ALL`
-  (`gateway: false` while `REPO_SERVICE_GATEWAY=on`), `STATE_REQUIRED`,
-  `REPO_BUSY`, `CHANGE_NOT_PENDING` and `STATE_CONFLICT` (409).
+  (`gateway: false` while `REPO_SERVICE_GATEWAY=on`), `UPSTREAM_TOKENS_OFF`
+  (`gateway: false` while `REPO_SERVICE_UPSTREAM_TOKENS=off`),
+  `STATE_REQUIRED`, `REPO_BUSY`, `CHANGE_NOT_PENDING` and `STATE_CONFLICT`
+  (409).
 
 ### State and records
 
