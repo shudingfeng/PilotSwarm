@@ -459,7 +459,10 @@ node /app/packages/sdk/examples/repo-workspaces/repo-submodule.mjs init <path>
    repo, with a credential of its own. Any session can clone any served
    repo already, so this adds no reach. While a first mirror is made it
    answers `REPO_PREPARING`, and the helper tries again for up to ten minutes.
-2. It runs `git submodule update --init <path>` with the gateway's
+2. It points the parent's `submodule.<name>.url` at the submodule repo's
+   gateway remote (the service returns both; a relative URL in `.gitmodules`
+   would otherwise name the parent's gateway), then runs
+   `git submodule update --init <path>` with the gateway's
    credential helper and URL rewrites (`url.<gateway>/git/by-url/dev.azure.com/<org>/.insteadOf`
    for each form of each organization the service knows) on the command
    line, which git hands to the submodule's own git processes.

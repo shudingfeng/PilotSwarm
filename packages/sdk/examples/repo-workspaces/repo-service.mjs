@@ -2201,7 +2201,8 @@ export function createRepoService(options) {
             revokePushTokens(cloneId);
             emit("clone.submodule_registered", { cloneId, rootSessionId: record.rootSessionId, repo, parent: parent.cloneId, path: submodulePath });
             // Any session can clone any served repo already: the credential adds no reach, only its own push tokens.
-            return { cloneId, repo, credential: secret, url: gatewayUrl(repo), rewrites: gatewayRewrites() };
+            // The submodule clones from `url`, whatever form .gitmodules gives (a relative one would name the parent's gateway).
+            return { cloneId, repo, name: entry.name, credential: secret, url: gatewayUrl(repo), rewrites: gatewayRewrites() };
         },
 
         async "POST /v1/pull-requests"(body) {

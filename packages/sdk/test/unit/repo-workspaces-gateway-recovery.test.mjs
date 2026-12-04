@@ -119,12 +119,16 @@ describe("push gateway: submodules through child clone credentials (4.6)", () =>
         const lib = await upstreamRepo(fx, ado, "lib");
         libMain = await git(["-C", lib, "rev-parse", "refs/heads/main"]);
         const app = await upstreamRepo(fx, ado, "app");
-        // The parent names its submodule with one of the Azure DevOps URL forms.
+        // The parent names its submodules with one of the Azure DevOps URL forms, and with a relative URL.
         const work = path.join(scratch("ps-gw-ado-work-"), "app");
         await git(["clone", "-q", app, work]);
-        fs.writeFileSync(path.join(work, ".gitmodules"), `[submodule "lib"]\n\tpath = libs/lib\n\turl = https://contoso@dev.azure.com/contoso/project/_git/lib\n`);
+        fs.writeFileSync(path.join(work, ".gitmodules"), [
+            `[submodule "lib"]\n\tpath = libs/lib\n\turl = https://contoso@dev.azure.com/contoso/project/_git/lib\n`,
+            `[submodule "rel"]\n\tpath = libs/rel\n\turl = ../lib\n`,
+        ].join(""));
         await git(["-C", work, "add", ".gitmodules"]);
         await git(["-C", work, "update-index", "--add", "--cacheinfo", `160000,${libMain},libs/lib`]);
+        await git(["-C", work, "update-index", "--add", "--cacheinfo", `160000,${libMain},libs/rel`]);
         await git(["-C", work, "commit", "-q", "-m", "lib as a submodule"]);
         await git(["-C", work, "push", "-q", "origin", "HEAD:refs/heads/main"]);
         const rewrite = adoRewrite(ado);
@@ -171,12 +175,27 @@ describe("push gateway: submodules through child clone credentials (4.6)", () =>
             "https://contoso.visualstudio.com/DefaultCollection/", "https://contoso.visualstudio.com/",
         ]);
         assert.deepEqual(fs.readdirSync(path.join(parent, ".git", "repo-service")), ["credential"], "the clone-time credential file is gone");
+        assert.equal(await git(["-C", sub, "remote", "get-url", "origin"]), `${svc.base}/git/lib.git`);
+        assert.equal(await git(["-C", parent, "config", "submodule.lib.url"]), `${svc.base}/git/lib.git`);
+    });
+
+    it("clones a submodule named by a relative URL from its own gateway remote, not next to the parent's", async () => {
+        const result = await runSubmodule(parent, ["init", "libs/rel"]);
+        assert.equal(result.ok, true, result.stderr);
+        assert.deepEqual(JSON.parse(result.stdout.trim().split("\n").at(-1)), { path: "libs/rel", repo: "lib", cloneId: "sessions/tree-s/app/libs/rel" });
+        const rel = path.join(parent, "libs", "rel");
+        assert.equal(await git(["-C", rel, "rev-parse", "HEAD"]), libMain);
+        assert.equal(await git(["-C", rel, "remote", "get-url", "origin"]), `${svc.base}/git/lib.git`);
     });
 
     it("the submodule later fetches and pushes with its own configuration only, and opens a pull request to its default branch", async () => {
         const sub = path.join(parent, "libs", "lib");
         const fetched = await tryGit(["-C", sub, "fetch", "origin"], { env: svc.env });
         assert.equal(fetched.ok, true, fetched.stderr);
+        // The rewrites send any of the repository's own URL forms to the gateway's by-url route.
+        const listed = await tryGit(["-C", sub, "ls-remote", "https://contoso@dev.azure.com/contoso/project/_git/lib", "refs/heads/main"], { env: svc.env });
+        assert.equal(listed.ok, true, listed.stderr);
+        assert.equal(listed.stdout.split(/\s+/)[0], libMain);
         await git(["-C", sub, "switch", "-q", "-c", "agent/sub"]);
         const change = await commitIn(sub, "sub.txt");
         const pushed = await tryGit(["-C", sub, "push", "origin", "HEAD:refs/heads/agent/sub"], { env: svc.env });

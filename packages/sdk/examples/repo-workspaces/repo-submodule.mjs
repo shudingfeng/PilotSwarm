@@ -13,9 +13,11 @@
  *      clone with a credential of its own. While a first mirror is made it
  *      answers REPO_PREPARING; this tries again for up to --wait seconds
  *      (default 600).
- *   2. git submodule update --init <path>, with the gateway's credential
- *      helper and URL rewrites on the command line: git hands them to the
- *      submodule's own git processes (GIT_CONFIG_PARAMETERS).
+ *   2. Points the parent's submodule.<name>.url at the submodule repo's
+ *      gateway remote (a relative URL in .gitmodules would name the parent's
+ *      gateway), then runs git submodule update --init <path>, with the
+ *      gateway's credential helper and URL rewrites on the command line: git
+ *      hands them to the submodule's own git processes (GIT_CONFIG_PARAMETERS).
  *   3. Writes the child credential, the helper, the rewrites,
  *      protocol.file.allow=never and submodule.recurse=false into the
  *      submodule's git directory, so later fetches and pushes in it work.
@@ -91,8 +93,15 @@ export async function initSubmodule({
     if (!credential) throw new Error("this clone has no repo service credential: it is not a clone of a push gateway repo");
     const child = await registerChild({ serviceUrl, credential, submodulePath: relative, waitMs, retryMs, log });
     if (typeof child?.credential !== "string" || !child.credential) throw new Error("the repo service gave no child clone credential");
+    if (typeof child.name !== "string" || !child.name || typeof child.url !== "string" || !child.url) {
+        throw new Error("the repo service gave no submodule name or gateway URL");
+    }
     const rewrites = Array.isArray(child.rewrites) ? child.rewrites : [];
     const helper = (file) => `!${shellQuote(process.execPath)} ${shellQuote(HELPER)}${file ? ` --credential-file ${shellQuote(file)}` : ""}`;
+    // The submodule clones from its own gateway remote, whatever form .gitmodules gives its URL in: a relative
+    // URL would resolve against the parent's gateway remote, which serves the parent only. `submodule update
+    // --init` keeps a URL that is set already.
+    await git(["config", `submodule.${child.name}.url`, child.url], { cwd: top, env });
     // Until the submodule has a git directory, the helper reads the child credential from here.
     const pending = path.join(gitDir, "repo-service", `submodule-${createHash("sha256").update(relative).digest("hex").slice(0, 16)}.credential`);
     writeSecret(pending, child.credential);
