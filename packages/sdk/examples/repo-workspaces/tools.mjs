@@ -59,7 +59,9 @@ export function createRepoTools({ serviceUrl, getCatalog }) {
                 + "under the prefixes list_repos shows; the service fetches it with its own credentials (never put a "
                 + "token in the URL). The first mirror of a large repo can take minutes: on status \"mirroring\", call "
                 + "add_repo again with the same arguments to keep waiting. An added repo's clones push to a sandbox "
-                + "remote on this deployment, never to the URL; its agents, skills and instructions are not loaded.",
+                + "remote, never to the URL, unless the deployment runs the push gateway (the repo then shows "
+                + "gateway: true and pushes reach the URL through the repo service, for gateway-prefix branches only); "
+                + "its agents, skills and instructions are not loaded.",
             parameters: {
                 type: "object",
                 properties: {

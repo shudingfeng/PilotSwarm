@@ -1,0 +1,479 @@
+/**
+ * The repo service's push gateway (examples/repo-workspaces/push-gateway.mjs),
+ * opt-in per repo or for every repo: clone credentials (4.1), push tokens
+ * bound to the clone's repo (4.2, 4.3), forwarding a session's push to a
+ * local upstream through the gateway's pre-receive hook (4.4), the pull
+ * request endpoint (4.5), and the default behaviour without the gateway
+ * (4.7). Local bare repositories and stub hooks only.
+ */
+import { describe, it, before, after } from "node:test";
+import assert from "node:assert/strict";
+import fs from "node:fs";
+import path from "node:path";
+import { createRepoService, createRepoServiceFromEnv } from "../../examples/repo-workspaces/repo-service.mjs";
+import {
+    GATEWAY_PRE_RECEIVE_MESSAGES as MESSAGES,
+    azureDevOpsOrganization,
+    branchName,
+    canonicalRepoUrl,
+    forwardOutcome,
+    parseGatewayBranchPrefix,
+    parsePrTargets,
+    upstreamMessages,
+} from "../../examples/repo-workspaces/push-gateway.mjs";
+import { git, tryGit } from "../helpers/git-fixture.mjs";
+import { startGitTokenServer } from "../helpers/git-token-server.mjs";
+import {
+    ISOLATED, commitIn, credentialOf, fixture, runCleanups, scratch, sha256, startService, tokenAsk, track, upstreamRepo,
+} from "../helpers/push-gateway-fixture.mjs";
+
+after(runCleanups);
+
+describe("push gateway: repository URLs and forward outcomes", () => {
+    it("names every Azure DevOps URL form of a repository the same way, and refuses other shapes", () => {
+        const expected = "https://dev.azure.com/contoso/project/_git/lib";
+        for (const form of [
+            expected,
+            "https://contoso@dev.azure.com/contoso/project/_git/lib",
+            "https://contoso.visualstudio.com/project/_git/lib",
+            "https://contoso.visualstudio.com/DefaultCollection/project/_git/lib",
+            "https://dev.azure.com/contoso/project/_git/lib.git",
+            "https://dev.azure.com/contoso/project/_git/lib/",
+        ]) assert.equal(canonicalRepoUrl(form)?.url, expected, form);
+        assert.equal(canonicalRepoUrl(expected).path, "dev.azure.com/contoso/project/_git/lib");
+        assert.equal(canonicalRepoUrl("https://dev.azure.com/Contoso/Project/_git/Lib").key, canonicalRepoUrl(expected).key,
+            "Azure DevOps names ignore case");
+        assert.equal(canonicalRepoUrl("https://dev.azure.com/contoso/My%20Project/_git/lib").path, "dev.azure.com/contoso/My%20Project/_git/lib");
+        assert.equal(canonicalRepoUrl("https://example.com/team/app.git").url, "https://example.com/team/app");
+        for (const bad of [
+            "http://dev.azure.com/contoso/project/_git/lib",
+            "https://user:secret@dev.azure.com/contoso/project/_git/lib",
+            "https://dev.azure.com/contoso/project/lib",
+            "https://dev.azure.com/contoso/project/_git/lib?version=1",
+            "https://dev.azure.com/contoso/project/_git/%2e%2e",
+            "https://dev.azure.com/contoso/project/_git/a%2Fb",
+            "https://example.com/team/a%5Cb",
+            "file:///srv/repos/lib.git",
+            "not a url",
+        ]) assert.equal(canonicalRepoUrl(bad), null, bad);
+        assert.equal(azureDevOpsOrganization("https://dev.azure.com/contoso/project/"), "contoso");
+        assert.equal(azureDevOpsOrganization("https://contoso.visualstudio.com/"), "contoso");
+        assert.equal(azureDevOpsOrganization("https://example.com/contoso/"), null);
+    });
+
+    it("reads a forward's outcome from git push --porcelain: landed, rejected or unclear", () => {
+        const ref = "refs/heads/agent/x";
+        const porcelain = (flag, summary, target = ref) => `To /srv/upstream.git\n${flag}\t0123abc:${target}\t${summary}\nDone\n`;
+        for (const [flag, summary] of [["*", "[new branch]"], [" ", "1234567..89abcde"], ["=", "[up to date]"]]) {
+            assert.equal(forwardOutcome({ code: 0, stdout: porcelain(flag, summary) }, ref).kind, "landed", summary);
+        }
+        for (const summary of ["[rejected] (non-fast-forward)", "[rejected] (fetch first)", "[remote rejected] (pre-receive hook declined)"]) {
+            assert.deepEqual(forwardOutcome({ code: 1, stdout: porcelain("!", summary) }, ref), { kind: "rejected", summary });
+        }
+        for (const result of [
+            { code: 1, stdout: porcelain("!", "[remote failure] (remote failed to report status)") },
+            { code: 128, stdout: "", stderr: "fatal: unable to access the upstream" },
+            { code: 0, stdout: porcelain("*", "[new branch]", "refs/heads/agent/other") },
+            { timedOut: true },
+            undefined,
+        ]) assert.equal(forwardOutcome(result, ref).kind, "unclear", JSON.stringify(result));
+        assert.deepEqual(upstreamMessages("remote: upstream-policy: no        \nremote: Authorization: Bearer abc\nerror: failed to push\nhint: pull first\n"),
+            ["upstream-policy: no"], "only the upstream's lines, never a credential");
+    });
+
+    it("takes branch prefixes and pull request targets as plain branch names only", () => {
+        assert.equal(parseGatewayBranchPrefix("dev/team-a/"), "dev/team-a/");
+        for (const bad of ["agent", "/agent/", "a..b/", "agent.lock/", "agent//"]) assert.throws(() => parseGatewayBranchPrefix(bad), /ending with "\/"/, bad);
+        assert.deepEqual(parsePrTargets(["main", "refs/heads/release/1", "main"]), ["main", "release/1"]);
+        for (const bad of [[], ["../x"], ["a b"], "main"]) assert.throws(() => parsePrTargets(bad), /prTargets/, JSON.stringify(bad));
+        assert.equal(branchName("refs/heads/agent/x"), "agent/x");
+        for (const bad of ["agent/", "agent/../x", "agent/x.lock", "-x", "agent/@{x}"]) assert.equal(branchName(bad), null, bad);
+    });
+});
+
+describe("push gateway: clone credentials and push tokens (4.1 to 4.3)", () => {
+    let svc;
+    let stateFile;
+    let lib;
+    let clock = 1_000_000;
+    let minted = 0;
+    const clones = {};
+    before(async () => {
+        const fx = await fixture();
+        lib = await upstreamRepo(fx, scratch("ps-gw-cred-up-"), "lib.git");
+        stateFile = path.join(scratch("ps-gw-cred-state-"), "state.json");
+        svc = await startService({
+            root: scratch("ps-gw-cred-"),
+            stateFile,
+            repos: {
+                app: { remote: "https://example.com/team/app.git", upstream: fx.remote, gateway: true },
+                lib: { remote: lib, gateway: true },
+                direct: { remote: "https://example.com/team/direct.git", upstream: fx.remote },
+                sbx: { upstream: fx.remote, sandbox: true },
+            },
+            mintToken: () => { minted += 1; return "upstream-token"; },
+            idleCloneMs: 60_000,
+            now: () => clock,
+        });
+        for (const repo of ["app", "lib", "direct"]) {
+            const made = await svc.call("POST", "/v1/clones", { rootSessionId: "tree-1", repo });
+            assert.equal(made.status, 200, JSON.stringify(made.body));
+            clones[repo] = made.body.path;
+        }
+    });
+
+    it("gives a gateway clone a credential of its own, keeps only its SHA-256, and points origin at the gateway", async () => {
+        for (const kind of ["", "--push"]) {
+            assert.equal(await git(["-C", clones.app, "remote", "get-url", ...(kind ? [kind] : []), "origin"]), `${svc.base}/git/app.git`);
+        }
+        const secret = credentialOf(clones.app);
+        assert.match(secret, /^[A-Za-z0-9_-]{43}$/, "32 random bytes");
+        if (process.platform !== "win32") {
+            assert.equal(fs.statSync(path.join(clones.app, ".git", "repo-service", "credential")).mode & 0o777, 0o600);
+        }
+        assert.equal(svc.service.state().clones["sessions/tree-1/app"].credentialHash, sha256(secret));
+        const saved = fs.readFileSync(stateFile, "utf8");
+        assert.ok(saved.includes(sha256(secret)) && !saved.includes(secret), "the state file keeps the hash, never the credential");
+        const listed = await svc.call("GET", "/v1/clones?rootSessionId=tree-1");
+        assert.ok(listed.body.clones.every((clone) => !("credentialHash" in clone)), "the API shows no credential hash");
+        assert.equal(fs.existsSync(path.join(clones.direct, ".git", "repo-service")), false, "a repo without the gateway gets no credential");
+        assert.equal(await git(["-C", clones.direct, "remote", "get-url", "origin"]), "https://example.com/team/direct.git");
+    });
+
+    it("gives a push token for the clone's own repo only, never an upstream token for a gateway repo", async () => {
+        const appSecret = credentialOf(clones.app);
+        const missing = await tokenAsk(svc, "git/app.git");
+        assert.deepEqual([missing.status, missing.body.error.code], [403, "CLONE_CREDENTIAL_REQUIRED"]);
+        // Another repo's credential, a stale or cut one, and odd lengths: all refused, none an error.
+        for (const wrong of [credentialOf(clones.lib), appSecret.slice(0, -1), "x", "y".repeat(500), "z".repeat(600)]) {
+            const refused = await tokenAsk(svc, "git/app.git", wrong);
+            assert.deepEqual([refused.status, refused.body.error.code], [403, "CLONE_CREDENTIAL_INVALID"], wrong.slice(0, 8));
+        }
+        const issued = await tokenAsk(svc, "git/app.git", appSecret);
+        assert.equal(issued.status, 200, JSON.stringify(issued.body));
+        assert.equal(issued.body.username, "x-clone");
+        assert.match(issued.body.password, /^[A-Za-z0-9_-]{43}$/);
+        const direct = await svc.call("POST", "/v1/token", { protocol: "https", host: "example.com", path: "team/app.git", cloneCredential: appSecret });
+        assert.deepEqual([direct.status, direct.body.error.code], [403, "GATEWAY_REMOTE_REQUIRED"], "the repository itself gets no token");
+        assert.match(direct.body.error.message, /Restore or recreate the session clone/);
+        assert.equal(minted, 0, "no upstream token was minted for a gateway repo");
+        // Repos without the gateway are served as before.
+        assert.deepEqual((await svc.call("POST", "/v1/token", { protocol: "https", host: "example.com", path: "team/direct.git" })).body,
+            { username: "x-token", password: "upstream-token" });
+        assert.equal(minted, 1);
+        assert.equal((await tokenAsk(svc, "git/sbx.git")).body.username, "x-token");
+    });
+
+    it("opens a gateway repo's git remote only with a push token given for that repo", async () => {
+        const infoRefs = async (repo, password) => {
+            const response = await fetch(`${svc.base}/git/${repo}.git/info/refs?service=git-upload-pack`, {
+                headers: password ? { authorization: `Basic ${Buffer.from(`x-clone:${password}`).toString("base64")}` } : {},
+            });
+            await response.arrayBuffer();
+            return response.status;
+        };
+        const appToken = (await tokenAsk(svc, "git/app.git", credentialOf(clones.app))).body.password;
+        const libToken = (await tokenAsk(svc, "git/lib.git", credentialOf(clones.lib))).body.password;
+        const sandboxToken = (await tokenAsk(svc, "git/sbx.git")).body.password;
+        assert.equal(await infoRefs("app"), 401);
+        assert.equal(await infoRefs("app", libToken), 401, "lib's token does not open app");
+        assert.equal(await infoRefs("app", sandboxToken), 401, "a sandbox token does not open a gateway repo");
+        assert.equal(await infoRefs("sbx", appToken), 401, "nor a push token a sandbox");
+        assert.equal(await infoRefs("app", appToken), 200);
+        const dumb = await fetch(`${svc.base}/git/app.git/HEAD`, { headers: { authorization: `Basic ${Buffer.from(`x-clone:${appToken}`).toString("base64")}` } });
+        assert.equal(dumb.status, 404, "only git's smart HTTP");
+        await dumb.arrayBuffer();
+    });
+
+    it("forwards a push with the default forward, and a restored clone's new credential replaces the old one", async () => {
+        await git(["-C", clones.lib, "switch", "-q", "-c", "agent/default"]);
+        const sha = await commitIn(clones.lib, "default.txt");
+        const pushed = await tryGit(["-C", clones.lib, "push", "origin", "HEAD:refs/heads/agent/default"], { env: svc.env });
+        assert.equal(pushed.ok, true, pushed.stderr);
+        assert.equal(await git(["-C", lib, "rev-parse", "refs/heads/agent/default"]), sha);
+        const fetched = await tryGit(["-C", clones.lib, "fetch", "origin"], { env: svc.env });
+        assert.equal(fetched.ok, true, fetched.stderr);
+
+        const oldSecret = credentialOf(clones.lib);
+        const oldToken = (await tokenAsk(svc, "git/lib.git", oldSecret)).body.password;
+        clock += 120_000;
+        assert.ok((await svc.service.removeIdleClones()).some((removal) => removal.checkout === "sessions/tree-1/lib"));
+        const restored = await svc.call("POST", "/v1/clones/restore", { rootSessionId: "tree-1", repo: "lib", sessionId: "s1" });
+        assert.equal(restored.body.restored, true, JSON.stringify(restored.body));
+        const newSecret = credentialOf(clones.lib);
+        assert.notEqual(newSecret, oldSecret);
+        assert.equal((await tokenAsk(svc, "git/lib.git", oldSecret)).status, 403, "the old credential stops working");
+        assert.equal((await tokenAsk(svc, "git/lib.git", newSecret)).status, 200);
+        const stale = await fetch(`${svc.base}/git/lib.git/info/refs?service=git-upload-pack`, {
+            headers: { authorization: `Basic ${Buffer.from(`x-clone:${oldToken}`).toString("base64")}` },
+        });
+        assert.equal(stale.status, 401, "and so do the push tokens given for it");
+        await stale.arrayBuffer();
+    });
+});
+
+describe("push gateway: forwarding (4.4) and pull requests (4.5)", () => {
+    let svc;
+    let upstream;
+    let root;
+    let clone;
+    let topic;
+    const pullRequests = [];
+    const active = new Map();
+    const push = (dir, ...args) => tryGit(["-C", dir, "push", ...args], { env: svc.env });
+    before(async () => {
+        const fx = await fixture();
+        root = scratch("ps-gw-fwd-");
+        upstream = await upstreamRepo(fx, scratch("ps-gw-fwd-up-"), "app.git");
+        svc = await startService({
+            root,
+            stateFile: path.join(scratch("ps-gw-fwd-state-"), "state.json"),
+            repos: { app: { remote: upstream, gateway: true, prTargets: ["main", "release/1"] } },
+            forwardPush: (request) => request.run(request.args, ISOLATED),
+            createPullRequest: async (request) => {
+                pullRequests.push(request);
+                // Long enough for two requests at once to overlap.
+                await new Promise((resolve) => setTimeout(resolve, 50));
+                const key = `${request.sourceRef} ${request.targetRef}`;
+                if (active.has(key)) return { ...active.get(key), existing: true };
+                const created = { pullRequestId: active.size + 1, url: `https://example.com/pr/${active.size + 1}`, createdBy: "writer-1" };
+                active.set(key, created);
+                return created;
+            },
+        });
+        clone = (await svc.call("POST", "/v1/clones", { rootSessionId: "tree-1", repo: "app" })).body.path;
+        await git(["-C", clone, "switch", "-q", "-c", "agent/topic"]);
+        topic = await commitIn(clone, "topic.txt");
+    });
+
+    it("forwards one branch under the prefix to the upstream, records it, and brings it into the mirror", async () => {
+        const pushed = await push(clone, "origin", "HEAD:refs/heads/agent/topic");
+        assert.equal(pushed.ok, true, pushed.stderr);
+        assert.ok(pushed.stderr.includes(`${MESSAGES.forwarded}: refs/heads/agent/topic`), pushed.stderr);
+        for (const repo of [upstream, path.join(root, "repos", "app.git"), path.join(root, "gateways", "app.git")]) {
+            assert.equal(await git(["-C", repo, "rev-parse", "refs/heads/agent/topic"]), topic, repo);
+        }
+        const state = svc.service.state();
+        assert.deepEqual(state.gatewayIntents, []);
+        assert.deepEqual(state.gatewayForwards.map(({ cloneId, rootSessionId, repo, ref, sha }) => ({ cloneId, rootSessionId, repo, ref, sha })),
+            [{ cloneId: "sessions/tree-1/app", rootSessionId: "tree-1", repo: "app", ref: "refs/heads/agent/topic", sha: topic }]);
+    });
+
+    it("refuses other prefixes, protected branches, several refs at once and deletions before anything leaves", async () => {
+        const before = await git(["-C", upstream, "for-each-ref"]);
+        for (const [args, message] of [
+            [["origin", "HEAD:refs/heads/feature/x"], MESSAGES.outsidePrefix],
+            [["origin", "HEAD:refs/heads/main"], MESSAGES.protectedBranch],
+            [["origin", "HEAD:refs/heads/release/2"], MESSAGES.protectedBranch],
+            [["origin", "HEAD:refs/heads/agent/a", "HEAD:refs/heads/agent/b"], MESSAGES.multipleRefs],
+            [["origin", "--delete", "agent/topic"], MESSAGES.deletion],
+            // Around the service, straight into the gateway repository: its hook takes nothing.
+            [[path.join(root, "gateways", "app.git"), "HEAD:refs/heads/agent/direct"], MESSAGES.notThroughService],
+        ]) {
+            const refused = await push(clone, ...args);
+            assert.equal(refused.ok, false, args.join(" "));
+            assert.ok(refused.stderr.includes(message), `${args.join(" ")}: ${refused.stderr}`);
+        }
+        assert.equal(await git(["-C", upstream, "for-each-ref"]), before, "the upstream is unchanged");
+        assert.equal((await tryGit(["-C", path.join(root, "gateways", "app.git"), "rev-parse", "--verify", "-q", "refs/heads/agent/direct"])).ok, false);
+        assert.deepEqual(svc.service.state().gatewayIntents, []);
+    });
+
+    it("passes the upstream's refusal back, also of a forced push the gateway itself would take", async () => {
+        const blocked = await push(clone, "origin", "HEAD:refs/heads/agent/blocked-1");
+        assert.equal(blocked.ok, false);
+        assert.ok(blocked.stderr.includes(`${MESSAGES.upstreamRejected}: refs/heads/agent/blocked-1 [remote rejected]`), blocked.stderr);
+        assert.match(blocked.stderr, /upstream: upstream-policy: refs\/heads\/agent\/blocked-1 is not allowed/);
+
+        await git(["-C", clone, "reset", "-q", "--hard", "HEAD~1"]);
+        await commitIn(clone, "rewritten.txt");
+        const forced = await push(clone, "--force", "origin", "HEAD:refs/heads/agent/topic");
+        assert.equal(forced.ok, false);
+        assert.ok(forced.stderr.includes(`${MESSAGES.upstreamRejected}: refs/heads/agent/topic [rejected]`), forced.stderr);
+        assert.equal(await git(["-C", upstream, "rev-parse", "refs/heads/agent/topic"]), topic, "never forced upstream");
+        assert.equal((await tryGit(["-C", upstream, "rev-parse", "--verify", "-q", "refs/heads/agent/blocked-1"])).ok, false);
+        assert.deepEqual(svc.service.state().gatewayForwards.map((record) => record.sha), [topic], "nothing new is recorded");
+        assert.deepEqual(svc.service.state().gatewayIntents, []);
+        await git(["-C", clone, "reset", "-q", "--hard", topic]);
+    });
+
+    it("opens a pull request only from the clone's own pushed branch that is still the upstream's tip, to an allowed target, once", async () => {
+        const credential = credentialOf(clone);
+        const pr = (body) => svc.call("POST", "/v1/pull-requests", { cloneCredential: credential, title: "Add the topic", ...body });
+        const other = (await svc.call("POST", "/v1/clones", { rootSessionId: "tree-2", repo: "app" })).body.path;
+        await git(["-C", other, "switch", "-q", "-c", "agent/other"]);
+        await commitIn(other, "other.txt");
+        assert.equal((await push(other, "origin", "HEAD:refs/heads/agent/other")).ok, true);
+
+        const refusals = [
+            [{ cloneCredential: "not-a-credential", sourceRef: "agent/topic", title: "x" }, 403, "CLONE_CREDENTIAL_INVALID"],
+            [{ cloneCredential: credential, sourceRef: "agent/other", targetRef: "main", title: "x" }, 403, "PR_SOURCE_NOT_PUSHED"],
+            [{ cloneCredential: credential, sourceRef: "agent/never", targetRef: "main", title: "x" }, 403, "PR_SOURCE_NOT_PUSHED"],
+            [{ cloneCredential: credential, sourceRef: "agent/topic", title: "x" }, 400, "PR_TARGET_REQUIRED"],
+            [{ cloneCredential: credential, sourceRef: "agent/topic", targetRef: "develop", title: "x" }, 400, "PR_TARGET_NOT_ALLOWED"],
+            [{ cloneCredential: credential, sourceRef: "agent/topic", targetRef: "main", title: "" }, 400, "BAD_REQUEST"],
+            [{ cloneCredential: credential, sourceRef: "agent/topic", targetRef: "main", title: "x", vote: 10 }, 400, "BAD_REQUEST"],
+        ];
+        for (const [body, status, code] of refusals) {
+            const refused = await svc.call("POST", "/v1/pull-requests", body);
+            assert.deepEqual([refused.status, refused.body.error?.code], [status, code], JSON.stringify(body));
+        }
+        assert.equal(pullRequests.length, 0, "no refused request reaches the hook");
+
+        const asked = { sourceRef: "refs/heads/agent/topic", targetRef: "main", description: "Adds the topic.", requestedBy: "ada@example.com", workItemIds: [7] };
+        const [first, second] = await Promise.all([pr(asked), pr(asked)]);
+        assert.equal(first.status, 200, JSON.stringify(first.body));
+        assert.deepEqual(first.body, { pullRequestId: 1, url: "https://example.com/pr/1", createdBy: "writer-1" });
+        assert.deepEqual(second.body, first.body);
+        assert.equal(pullRequests.length, 1, "two requests at once ask the upstream once");
+        const [request] = pullRequests;
+        assert.deepEqual(
+            [request.repo, request.url, request.sourceRef, request.targetRef, request.isDraft, request.workItemIds, request.cloneId, request.rootSessionId, request.requestedBy],
+            ["app", upstream, "refs/heads/agent/topic", "refs/heads/main", false, [7], "sessions/tree-1/app", "tree-1", "ada@example.com"],
+        );
+        assert.equal(request.description, "Adds the topic.\n\n---\nOpened through the repo service push gateway for session tree-1, requested by ada@example.com.");
+        const again = await pr({ sourceRef: "agent/topic", targetRef: "refs/heads/main" });
+        assert.deepEqual(again.body, { ...first.body, existing: true }, "the active pull request comes back");
+        assert.equal((await pr({ sourceRef: "agent/topic", targetRef: "release/1", isDraft: true })).status, 200);
+
+        // Someone moves the branch upstream, around the gateway: the clone's push is no longer its tip.
+        await git(["-C", other, "fetch", "-q", upstream, "refs/heads/agent/topic"]);
+        await git(["-C", other, "switch", "-q", "--detach", "FETCH_HEAD"]);
+        await commitIn(other, "elsewhere.txt");
+        await git(["-C", other, "push", "-q", upstream, "HEAD:refs/heads/agent/topic"]);
+        const moved = await pr({ sourceRef: "agent/topic", targetRef: "main" });
+        assert.deepEqual([moved.status, moved.body.error.code], [403, "PR_SOURCE_MOVED"]);
+    });
+
+    it("keeps the gateway's refs equal to the mirror's on refresh: branches made or deleted upstream follow", async () => {
+        const gateway = path.join(root, "gateways", "app.git");
+        await git(["-C", clone, "push", "-q", upstream, "HEAD:refs/heads/agent/upstream-only"]);
+        await git(["-C", upstream, "update-ref", "-d", "refs/heads/agent/other"]);
+        assert.ok(await git(["-C", gateway, "rev-parse", "--verify", "refs/heads/agent/other"]));
+        await svc.service.refresh();
+        assert.equal(await git(["-C", gateway, "rev-parse", "refs/heads/agent/upstream-only"]), topic);
+        assert.equal((await tryGit(["-C", gateway, "rev-parse", "--verify", "-q", "refs/heads/agent/other"])).ok, false);
+        assert.equal(await git(["-C", gateway, "rev-parse", "refs/heads/agent/topic"]), await git(["-C", upstream, "rev-parse", "refs/heads/agent/topic"]));
+    });
+});
+
+describe("push gateway: compatibility (4.7)", () => {
+    it("without the gateway nothing changes: no credential, the configured origin, no gateway state or routes", async () => {
+        const fx = await fixture();
+        const root = scratch("ps-gw-off-");
+        const stateFile = path.join(scratch("ps-gw-off-state-"), "state.json");
+        const svc = await startService({ root, stateFile, repos: { app: { remote: fx.remote } } });
+        const made = await svc.call("POST", "/v1/clones", { rootSessionId: "tree-0", repo: "app" });
+        assert.equal(await git(["-C", made.body.path, "remote", "get-url", "origin"]), fx.remote);
+        assert.equal(fs.existsSync(path.join(made.body.path, ".git", "repo-service")), false);
+        assert.equal(fs.existsSync(path.join(root, "gateways")), false);
+        const saved = JSON.parse(fs.readFileSync(stateFile, "utf8"));
+        assert.deepEqual(Object.keys(saved).sort(), ["clones", "leases", "registeredRepos", "removals", "trustedRepositories"]);
+        assert.equal("credentialHash" in saved.clones["sessions/tree-0/app"], false);
+        assert.deepEqual((await svc.call("GET", "/v1/repos")).body.repos.map((repo) => Object.keys(repo).sort()),
+            [["added", "defaultBranch", "repo", "sandbox", "upstream"]]);
+        for (const [pathname, body] of [
+            ["/v1/pull-requests", { cloneCredential: "x", sourceRef: "agent/x", title: "x" }],
+            ["/v1/clones/submodules", { cloneCredential: "x", path: "libs/lib" }],
+        ]) assert.equal((await svc.call("POST", pathname, body)).status, 403, pathname);
+        const byUrl = await svc.call("GET", "/git/by-url/dev.azure.com/contoso/project/_git/app/info/refs?service=git-upload-pack");
+        assert.deepEqual([byUrl.status, byUrl.body.error.code], [404, "NOT_FOUND"]);
+    });
+
+    it("adopts a prepared repository with the gateway, keeps it in the trusted definition, and serves it through the gateway", async () => {
+        const fx = await fixture();
+        const root = scratch("ps-gw-adopt-");
+        const stateFile = path.join(scratch("ps-gw-adopt-state-"), "state.json");
+        const definition = { remote: "https://example.com/team/app.git", sandbox: false, credentialKey: "shared-key", gateway: true, prTargets: ["main"] };
+        const preparer = createRepoService({ root, repos: { app: { remote: fx.remote } }, runGit: (args) => git(args), log: () => {} });
+        try { await preparer.prepare(); } finally { await preparer.close(); }
+        await git(["-C", path.join(root, "repos", "app.git"), "remote", "set-url", "origin", definition.remote]);
+        const svc = await startService({ root, stateFile, repos: {} });
+        for (const bad of [{ ...definition, gateway: "yes" }, { ...definition, prTargets: ["a b"] }]) {
+            await assert.rejects(svc.service.adoptPreparedRepository("app", bad), { code: "BAD_REQUEST" }, JSON.stringify(bad));
+        }
+        assert.deepEqual(await svc.service.adoptPreparedRepository("app", definition), { repo: "app", defaultBranch: "main" });
+        const expected = { ...definition, upstream: definition.remote, adopt: { agents: false, skills: false, instructions: false } };
+        assert.deepEqual(svc.service.getRepositoryConfig("app"), expected);
+        const made = await svc.call("POST", "/v1/clones", { rootSessionId: "tree-a", repo: "app" });
+        assert.equal(made.status, 200, JSON.stringify(made.body));
+        assert.equal(await git(["-C", made.body.path, "remote", "get-url", "origin"]), `${svc.base}/git/app.git`);
+        assert.ok(fs.existsSync(path.join(made.body.path, ".git", "repo-service", "credential")));
+        await svc.service.close();
+        const restarted = await startService({ root, stateFile, repos: {} });
+        assert.deepEqual(restarted.service.getRepositoryConfig("app"), expected, "restored from the trusted state");
+    });
+
+    it("checks the gateway settings at start", () => {
+        const root = scratch("ps-gw-settings-");
+        const remote = "https://example.com/team/app.git";
+        const make = (extra) => createRepoService({ root, publicUrl: "http://127.0.0.1:1", repos: {}, ...extra });
+        for (const [extra, message] of [
+            [{ repos: { app: { upstream: remote, sandbox: true, gateway: true } } }, /both a sandbox remote and the push gateway/],
+            [{ repos: { app: { remote, gateway: "yes" } } }, /gateway must be true or false/],
+            [{ repos: { app: { remote, gateway: true, prTargets: [] } } }, /prTargets/],
+            [{ gatewayBranchPrefix: "agent" }, /ending with "\/"/],
+            [{ registerCredentialKey: "not a reference" }, /opaque credential reference/],
+            [{ registerVolumePercent: 0 }, /1 to 100/],
+            [{ publicUrl: undefined, repos: { app: { remote, gateway: true } } }, /needs publicUrl/],
+            [{ publicUrl: undefined, gateway: true }, /needs publicUrl/],
+        ]) assert.throws(() => make(extra), message, JSON.stringify(extra));
+        const env = {
+            REPO_SERVICE_ROOT: root,
+            REPO_SERVICE_STATE_FILE: path.join(root, "state.json"),
+            REPO_SERVICE_PUBLIC_URL: "http://127.0.0.1:1",
+            REPO_SERVICE_REPOS: JSON.stringify({ app: { remote, gateway: true, prTargets: ["main"] } }),
+        };
+        assert.deepEqual(createRepoServiceFromEnv(env).getRepositoryConfig("app"), {
+            remote, upstream: remote, sandbox: false, adopt: { agents: false, skills: false, instructions: false }, gateway: true, prTargets: ["main"],
+        });
+        assert.throws(() => createRepoServiceFromEnv({ ...env, REPO_SERVICE_GATEWAY: "on", REPO_SERVICE_PUBLIC_URL: "" }), /needs publicUrl/,
+            "REPO_SERVICE_GATEWAY=on turns the gateway on");
+        assert.throws(() => createRepoServiceFromEnv({ ...env, REPO_SERVICE_GATEWAY: "yes" }), /REPO_SERVICE_GATEWAY must be on or off/);
+        assert.throws(() => createRepoServiceFromEnv({ ...env, REPO_SERVICE_UPSTREAM_TOKENS: "0" }), /REPO_SERVICE_UPSTREAM_TOKENS must be on or off/);
+        assert.throws(() => createRepoServiceFromEnv({ ...env, REPO_SERVICE_GATEWAY_BRANCH_PREFIX: "agent" }), /ending with "\/"/);
+    });
+
+    it("after the cutover a clone made before it fails its next push with a clear message, and a new clone pushes through the gateway", async () => {
+        const fx = await fixture();
+        const tokens = await startGitTokenServer({ projectRoot: fx.root });
+        track(() => tokens.close());
+        const remote = tokens.url("remotes/app.git");
+        const root = scratch("ps-gw-cutover-");
+        const stateFile = path.join(scratch("ps-gw-cutover-state-"), "state.json");
+        let minted = 0;
+        const repos = (gateway) => ({
+            app: { remote, upstream: fx.remote, ...(gateway ? { gateway: true } : {}) },
+            direct: { remote: "https://example.com/team/direct.git", upstream: fx.remote },
+        });
+        const mintToken = () => { minted += 1; return tokens.mintToken(); };
+        const earlier = await startService({ root, stateFile, repos: repos(false), mintToken });
+        const old = (await earlier.call("POST", "/v1/clones", { rootSessionId: "tree-old", repo: "app" })).body.path;
+        assert.equal(await git(["-C", old, "remote", "get-url", "origin"]), remote);
+        await earlier.service.close();
+
+        const cutover = await startService({
+            root, stateFile, repos: repos(true), mintToken, upstreamTokens: false,
+            // The deployment's forward adds its own credential, as a header, to the push.
+            forwardPush: (request) => request.run([
+                "-c", `http.extraHeader=Authorization: Basic ${Buffer.from(`x-token:${tokens.mintToken()}`).toString("base64")}`, ...request.args,
+            ], ISOLATED),
+        });
+        await git(["-C", old, "switch", "-q", "-c", "agent/old"]);
+        await commitIn(old, "old.txt");
+        const refused = await tryGit(["-C", old, "push", "origin", "HEAD:refs/heads/agent/old"], { env: cutover.env });
+        assert.equal(refused.ok, false);
+        assert.match(refused.stderr, /repo service: "app" now pushes through the repo service gateway.*Restore or recreate the session clone/);
+        const off = await cutover.call("POST", "/v1/token", { protocol: "https", host: "example.com", path: "team/direct.git" });
+        assert.deepEqual([off.status, off.body.error.code], [403, "UPSTREAM_TOKENS_OFF"]);
+        assert.equal(minted, 0, "no upstream token left the service");
+
+        const fresh = (await cutover.call("POST", "/v1/clones", { rootSessionId: "tree-new", repo: "app" })).body.path;
+        assert.equal(await git(["-C", fresh, "remote", "get-url", "origin"]), `${cutover.base}/git/app.git`);
+        await git(["-C", fresh, "switch", "-q", "-c", "agent/new"]);
+        const sha = await commitIn(fresh, "new.txt");
+        const pushed = await tryGit(["-C", fresh, "push", "origin", "HEAD:refs/heads/agent/new"], { env: cutover.env });
+        assert.equal(pushed.ok, true, pushed.stderr);
+        assert.equal(await git(["-C", fx.remote, "rev-parse", "refs/heads/agent/new"]), sha);
+    });
+});

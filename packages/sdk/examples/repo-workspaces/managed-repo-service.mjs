@@ -48,6 +48,7 @@ export function createManagedRepoService(env = process.env, repoServiceOptions =
         cloneUid: Number(REQUIRED_SETTINGS.REPO_SERVICE_CLONE_UID),
         stateFile: REQUIRED_SETTINGS.REPO_SERVICE_STATE_FILE,
         remotesDir: `${PRIVATE_ROOT}/remotes`,
+        gatewaysDir: `${PRIVATE_ROOT}/gateways`,
         operateOnClonesAsOwner: true, registerPrefixes: [],
     });
 }

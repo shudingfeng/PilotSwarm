@@ -20,13 +20,30 @@
  *   DELETE /v1/leases        { checkout, sessionId, workerNodeId, turnIndex }   only the holder's own entry
  *   POST   /v1/mirrors/fetch { repo }                    fetch the mirror from its remote        (admin token)
  *   POST   /v1/maintenance   { repo, operation }         a named maintenance operation           (admin token)
- *   POST   /v1/token         { protocol, host, path }    a token for a served repo's remote only
+ *   POST   /v1/token         { protocol, host, path, cloneCredential? }   a token for a served repo's remote only;
+ *                                                        for a gateway repo, a push token bound to the clone
  *   GET    /v1/repos                                     the repos served here, the ones being
  *                                                        added and the ones that failed to add
  *   POST   /v1/repos         { upstream, name? }         serve one more repo (only with registerPrefixes)
  *   GET/POST /git/<repo>.git/...                         a repo's sandbox remote (git smart HTTP,
  *                                                        token in HTTP Basic auth); only for repos
  *                                                        with `sandbox: true`
+ *
+ * The push gateway (opt-in: a repo's `gateway: true`, or `gateway` for
+ * every repo with a real remote) adds, for gateway repos only:
+ *
+ *   GET/POST /git/<repo>.git/...                         the repo's gateway remote: fetches come from
+ *                                                        the mirror, pushes are checked and forwarded
+ *   GET/POST /git/by-url/<host>/<path>/...               the same, named by the repository's URL
+ *                                                        (submodules); first use may mirror it
+ *   POST   /v1/clones/submodules { cloneCredential, path }   a child clone credential for a submodule
+ *   POST   /v1/pull-requests { cloneCredential, sourceRef, targetRef?, title, description?,
+ *                              isDraft?, workItemIds?, requestedBy? }   a pull request from a branch
+ *                                                        this clone pushed through the gateway
+ *
+ * Each gateway clone has a credential of its own (`.git/repo-service/credential`);
+ * the service keeps only its SHA-256. No upstream token ever goes to a
+ * gateway repo's clone, and `upstreamTokens: false` gives none for any repo.
  *
  * Worker pods, and so agent shells, can reach this port (section 5.2). The
  * two admin endpoints therefore need the admin token, which workers never
@@ -52,12 +69,29 @@
  * see startRepoService() at the end). Tests import createRepoService().
  */
 import { execFile } from "node:child_process";
-import { randomBytes, timingSafeEqual } from "node:crypto";
+import { createHash, randomBytes, timingSafeEqual } from "node:crypto";
 import fs from "node:fs";
 import http from "node:http";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
-import { createSandboxRemotes } from "./sandbox-remote.mjs";
+import {
+    CLONE_CREDENTIAL_PATH,
+    DEFAULT_FORWARD_TIMEOUT_MS,
+    GATEWAY_PRE_RECEIVE_MESSAGES,
+    azureDevOpsOrganization,
+    azureDevOpsRewrites,
+    branchName,
+    canonicalRepoUrl,
+    createGatewayRemotes,
+    createHookServer,
+    forwardOutcome,
+    parseGatewayBranchPrefix,
+    parsePrTargets,
+    sendGitError,
+    smartHttpRequest,
+    upstreamMessages,
+} from "./push-gateway.mjs";
+import { basicCredentials, createSandboxRemotes } from "./sandbox-remote.mjs";
 
 export const MARKER_FILE = ".pilotswarm-export";
 /** The hold window plus the eviction margin (section 5.3): an entry older than this is dead. */
@@ -86,9 +120,15 @@ export const DEFAULT_CHECKOUT_WORKERS = 16;
 const REGISTER_PROTOCOLS = new Set(["https:", "http:", "file:"]);
 const MIRROR_FETCH_REFS = ["+refs/heads/*:refs/heads/*", "+refs/tags/*:refs/tags/*"];
 const ADOPT_FIELDS = ["agents", "skills", "instructions"];
-const DEFINITION_FIELDS = ["remote", "upstream", "sandbox", "credentialKey", "adopt"];
+const DEFINITION_FIELDS = ["remote", "upstream", "sandbox", "credentialKey", "adopt", "gateway", "prTargets"];
 const CREDENTIAL_KEY = /^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$/;
 const RESERVED_REPO = /^(?:__proto__|prototype|constructor|con|prn|aux|nul|com[0-9]|lpt[0-9])(?:\.|$)/i;
+const SHA = /^(?:[a-f0-9]{40}|[a-f0-9]{64})$/;
+const SHA_HASH = /^[a-f0-9]{64}$/;
+/** Gateway adds (first use) stop once the repository volume is this full, in percent. */
+export const DEFAULT_REGISTER_VOLUME_PERCENT = 80;
+/** How many forwarded-push records the state keeps (the newest per branch). */
+const MAX_GATEWAY_FORWARDS = 5_000;
 
 function plainRecord(value) {
     return value !== null && typeof value === "object" && !Array.isArray(value)
@@ -114,7 +154,22 @@ function normalizedConfig(config) {
         sandbox: config.sandbox === true,
         ...(config.credentialKey !== undefined ? { credentialKey: config.credentialKey } : {}),
         adopt: Object.fromEntries(ADOPT_FIELDS.map((key) => [key, config.adopt?.[key] === true])),
+        // Only set gateway fields appear, so a definition without them keeps its exact shape.
+        ...(config.gateway === true ? { gateway: true } : {}),
+        ...(Array.isArray(config.prTargets) ? { prTargets: [...config.prTargets] } : {}),
     };
+}
+
+/** Checks a definition's gateway fields; returns the definition with its pull request targets normalized. */
+function gatewayFields(config, fail) {
+    if (config?.gateway !== undefined && typeof config.gateway !== "boolean") fail("gateway must be true or false");
+    if (config?.gateway === true && config.sandbox === true) fail("a repo cannot have both a sandbox remote and the push gateway");
+    if (config?.prTargets === undefined) return config;
+    try {
+        return { ...config, prTargets: parsePrTargets(config.prTargets) };
+    } catch (error) {
+        return fail(error.message);
+    }
 }
 
 function preparedDefinition(definition) {
@@ -141,7 +196,7 @@ function preparedDefinition(definition) {
         || Reflect.ownKeys(definition.adopt).some((key) => !ADOPT_FIELDS.includes(key) || typeof definition.adopt[key] !== "boolean"))) {
         bad("adopt may contain only boolean agents, skills and instructions");
     }
-    return normalizedConfig({ ...definition, remote, upstream });
+    return normalizedConfig(gatewayFields({ ...definition, remote, upstream }, bad));
 }
 
 function sameConfig(left, right) {
@@ -276,6 +331,33 @@ function defaultRunGit(args, opts = {}) {
     return runAs("git", args, opts);
 }
 
+/**
+ * Runs one forward's git and resolves its exit code and output, also when
+ * git fails: the caller reads the outcome from them. A timeout or an abort
+ * kills git and resolves with `timedOut`.
+ */
+function runForwardGit(args, { cwd, env, timeoutMs, signal }) {
+    return new Promise((resolve, reject) => {
+        execFile("git", args, { cwd, env, maxBuffer: 16 * 1024 * 1024, timeout: timeoutMs, killSignal: "SIGKILL", signal }, (error, stdout, stderr) => {
+            const stopped = Boolean(error && (error.killed || error.name === "AbortError"));
+            if (error && typeof error.code !== "number" && !stopped) { reject(error); return; }
+            resolve({ code: error ? (typeof error.code === "number" ? error.code : null) : 0, stdout: String(stdout ?? ""), stderr: String(stderr ?? ""), timedOut: stopped });
+        });
+    });
+}
+
+/** Writes a clone's credential as the clone's uid: argv is the folder and the file; the secret comes on stdin. */
+const WRITE_CREDENTIAL_SCRIPT = `
+const fs = require("node:fs");
+const [dir, file] = process.argv.slice(1);
+const secret = fs.readFileSync(0, "utf8");
+fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
+if (!fs.lstatSync(dir).isDirectory()) throw new Error("the credential folder is not a plain folder");
+const temporary = file + "." + process.pid + ".tmp";
+fs.writeFileSync(temporary, secret, { mode: 0o600, flag: "wx" });
+fs.renameSync(temporary, file);
+`;
+
 const MAX_LOCK_WALK_ENTRIES = 20_000;
 
 /**
@@ -338,6 +420,28 @@ export function removeStaleGitLocks(clonePath) {
  *        JSON line on stdout, which the cluster's log collector keeps
  * @param {() => number} [options.now]
  * @param {Function} [options.runGit]
+ * @param {boolean} [options.gateway]     the push gateway for every repo with a real remote (not
+ *        sandboxes); a repo's own `gateway: true` turns it on for that repo only. Off by default.
+ * @param {string} [options.gatewayBranchPrefix]  the branches gateway pushes may update, under
+ *        refs/heads/ (default "agent/")
+ * @param {string} [options.gatewaysDir]   where gateway repositories live (default: next to the
+ *        sandbox remotes, in "gateways")
+ * @param {number} [options.gatewayForwardTimeoutMs]  the longest one forward may take (default 10 minutes)
+ * @param {(request: object) => Promise<{ code: number|null, stdout: string, stderr: string, timedOut?: boolean, identity?: string }>} [options.forwardPush]
+ *        forwards one checked push to the repository with the deployment's credentials. The
+ *        request has { repo, url, config, ref, oldSha, newSha, cloneId, args, cwd, env, timeoutMs,
+ *        signal, run }; `run(args = request.args, extraEnv = {})` runs git in the push's
+ *        quarantine and returns its result. Default: `run()`, `git push --porcelain <url> <new>:<ref>`.
+ * @param {(request: object) => Promise<{ pullRequestId: number|string, url: string, createdBy?: unknown, existing?: boolean }>} [options.createPullRequest]
+ *        opens a pull request with the deployment's credentials, or returns the active one for
+ *        the same source and target (existing: true). Without it, POST /v1/pull-requests is off.
+ * @param {boolean} [options.upstreamTokens]  false: POST /v1/token gives out no minted upstream
+ *        token for any repo (default true)
+ * @param {string} [options.registerCredentialKey]  the credential reference repos added in
+ *        gateway mode get
+ * @param {number} [options.registerVolumePercent]  gateway-mode adds are refused once the repo
+ *        volume is this full (default 80; 100 = never)
+ * @param {(dir: string) => { blocks: number, bfree: number, bavail: number }} [options.statfs]
  */
 export function createRepoService(options) {
     const root = path.resolve(options.root);
@@ -362,12 +466,31 @@ export function createRepoService(options) {
         : cloneCommand("rm", ["-rf", "--", target]);
     const rootName = options.rootName ?? "a";
     const publicBase = options.publicUrl ? String(options.publicUrl).replace(/\/+$/, "") : null;
+    const gatewayAll = options.gateway === true;
+    // A gateway repo pushes through this service; a sandbox repo never pushes upstream at all.
+    const isGateway = (config) => Boolean(config) && !config.sandbox && (config.gateway === true || gatewayAll);
     // A sandbox repo's remote is this service; fill it in from publicUrl.
-    const repos = Object.fromEntries(Object.entries(options.repos ?? {}).map(([name, config]) => {
+    const repos = Object.fromEntries(Object.entries(options.repos ?? {}).map(([name, raw]) => {
+        const config = gatewayFields(raw, (message) => { throw new Error(`repo "${name}": ${message}`); });
         if (!config?.sandbox) return [name, normalizedConfig(config)];
         if (!publicBase) throw new Error(`repo "${name}" has a sandbox remote, which needs publicUrl`);
         return [name, normalizedConfig({ ...config, remote: `${publicBase}/git/${name}.git` })];
     }));
+    if (!publicBase && (gatewayAll || Object.values(repos).some(isGateway))) {
+        throw new Error("the push gateway needs publicUrl: a gateway repo's clones push to this service");
+    }
+    const gatewayBranchPrefix = parseGatewayBranchPrefix(options.gatewayBranchPrefix);
+    const gatewayForwardTimeoutMs = options.gatewayForwardTimeoutMs ?? DEFAULT_FORWARD_TIMEOUT_MS;
+    if (!(gatewayForwardTimeoutMs > 0)) throw new Error(`gatewayForwardTimeoutMs must be a positive number, not "${gatewayForwardTimeoutMs}"`);
+    const upstreamTokens = options.upstreamTokens !== false;
+    if (options.registerCredentialKey !== undefined && (typeof options.registerCredentialKey !== "string" || !CREDENTIAL_KEY.test(options.registerCredentialKey))) {
+        throw new Error("registerCredentialKey must be an opaque credential reference, not a credential");
+    }
+    const registerVolumePercent = options.registerVolumePercent ?? DEFAULT_REGISTER_VOLUME_PERCENT;
+    if (!(registerVolumePercent > 0 && registerVolumePercent <= 100)) {
+        throw new Error(`registerVolumePercent must be a number from 1 to 100, not "${registerVolumePercent}"`);
+    }
+    const statfs = options.statfs ?? ((dir) => fs.statfsSync(dir));
     const registerPrefixes = parseRegisterPrefixes(options.registerPrefixes ?? []);
     if (registerPrefixes.length > 0 && !publicBase) throw new Error("adding repos (registerPrefixes) needs publicUrl: an added repo gets a sandbox remote");
     const registerMax = options.registerMax ?? DEFAULT_REGISTER_MAX;
@@ -414,6 +537,21 @@ export function createRepoService(options) {
             return typeof expiry === "number" && expiry > now();
         },
     }));
+    // The push gateway's repositories, next to the sandbox remotes unless set.
+    const gatewaysDir = path.resolve(options.gatewaysDir
+        ?? path.join(path.dirname(path.resolve(options.remotesDir ?? path.join(root, "remotes"))), "gateways"));
+    let gatewayRemotes = null;
+    const gateways = () => (gatewayRemotes ??= createGatewayRemotes({ dir: gatewaysDir, runGit: (args) => runGit(args) }));
+    // Gateway push tokens: SHA-256 of the token -> { cloneId, rootSessionId, repo, expiry }; in memory only.
+    const pushTokens = new Map();
+    // Pushes receive-pack is running: SHA-256 of the push's one-time key -> { cloneId, rootSessionId, repo }.
+    const pushContexts = new Map();
+    // The forwards running now (operation ids), so a reconciliation pass leaves them alone.
+    const forwardsInFlight = new Set();
+    const refLocks = new Map();
+    const pullRequestsInFlight = new Map();
+    const ensuredGateways = new Map();
+    const hookServer = createHookServer((body) => receiveGatewayPush(body));
     const idleCloneMs = options.idleCloneMs ?? DEFAULT_IDLE_CLONE_MS;
     const removalRecordMs = options.removalRecordMs ?? DEFAULT_REMOVAL_RECORD_MS;
     const iso = (ms) => new Date(ms).toISOString();
@@ -436,15 +574,23 @@ export function createRepoService(options) {
             emit("mirror.pack_refs_failed", { repo, message: String(error?.message ?? error) });
         }
     };
-    // clones: checkout -> { rootSessionId, repo, createdAt, lastUsedAt, users, previous? }
+    // clones: checkout -> { rootSessionId, repo, createdAt, lastUsedAt, users, previous?, credentialHash? }
     //   users     the sessions that took a lease on it, newest last
     //   previous  set when the clone was made again after a removal: the
     //             removal, the sessions still to tell, and the turn each was told in
+    //   credentialHash  a gateway clone's credential, as SHA-256 hex
     // leases: checkout -> Map(sessionId -> { sessionId, rootSessionId, workerNodeId, turnIndex, time })
     // removals: removal records, oldest first
+    // childClones: a gateway clone's submodule -> { rootSessionId, repo, parent, path, credentialHash, createdAt },
+    //   by its folder (the parent's folder, "/", the submodule's path)
+    // gatewayIntents: forwards begun and not yet settled -> { opId, cloneId, rootSessionId, repo, ref, old, new, startedAt }
+    // gatewayForwards: settled forwards, the newest per repo and branch last
     const clones = new Map();
     const leases = new Map();
     let removals = [];
+    let childClones = new Map();
+    let gatewayIntents = new Map();
+    let gatewayForwards = [];
     // Checkouts being made, made again or removed: one operation at a time each.
     const busy = new Map();
     // Managed mode's unprivileged lock cleanup awaits a child. Do not let a
@@ -459,8 +605,9 @@ export function createRepoService(options) {
             throw new ServiceError(500, "STATE_INVALID", "repository service state is not valid JSON");
         }
         if (!plainRecord(saved)
-            || ["clones", "leases", "registeredRepos", "trustedRepositories", "credentialRebinds"].some((key) => saved[key] !== undefined && !plainRecord(saved[key]))
-            || (saved.removals !== undefined && !Array.isArray(saved.removals))) {
+            || ["clones", "leases", "registeredRepos", "trustedRepositories", "credentialRebinds", "childClones", "gatewayIntents"]
+                .some((key) => saved[key] !== undefined && !plainRecord(saved[key]))
+            || ["removals", "gatewayForwards"].some((key) => saved[key] !== undefined && !Array.isArray(saved[key]))) {
             throw new ServiceError(500, "STATE_INVALID", "invalid repository service state");
         }
         const interrupted = new Map();
@@ -522,7 +669,44 @@ export function createRepoService(options) {
                 emit("repo.registered_skipped", { repo: name, message: "an added repo needs publicUrl for its sandbox remote" });
                 continue;
             }
+            if (record.gateway === true) {
+                // Added in gateway mode: it stays a gateway repo, whatever the switch says now.
+                let config;
+                try {
+                    config = gatewayFields({ gateway: true, prTargets: record.prTargets }, (message) => { throw new Error(message); });
+                    if (record.credentialKey !== undefined && (typeof record.credentialKey !== "string" || !CREDENTIAL_KEY.test(record.credentialKey))) {
+                        throw new Error("invalid credential reference");
+                    }
+                } catch (error) {
+                    emit("repo.registered_skipped", { repo: name, message: `invalid gateway record: ${error.message}` });
+                    continue;
+                }
+                repos[name] = {
+                    remote: record.upstream, upstream: record.upstream, sandbox: false, gateway: true,
+                    ...(record.credentialKey !== undefined ? { credentialKey: record.credentialKey } : {}),
+                    ...(config.prTargets ? { prTargets: config.prTargets } : {}),
+                    registeredAt: record.registeredAt ?? now(),
+                };
+                continue;
+            }
             repos[name] = { upstream: record.upstream, sandbox: true, remote: `${publicBase}/git/${name}.git`, registeredAt: record.registeredAt ?? now() };
+        }
+        const invalid = (what) => new ServiceError(500, "STATE_INVALID", `invalid ${what} record`);
+        const text = (value) => typeof value === "string" && value.length > 0 && value.length <= 4096;
+        for (const [cloneId, record] of Object.entries(saved.childClones ?? {})) {
+            if (!plainRecord(record) || ![cloneId, record.rootSessionId, record.repo, record.parent, record.path].every(text)
+                || !SHA_HASH.test(String(record.credentialHash)) || cloneId !== `${record.parent}/${record.path}`) throw invalid("child clone");
+            childClones.set(cloneId, { ...record });
+        }
+        for (const [opId, intent] of Object.entries(saved.gatewayIntents ?? {})) {
+            if (!plainRecord(intent) || intent.opId !== opId || ![intent.cloneId, intent.rootSessionId, intent.repo, intent.ref].every(text)
+                || !SHA.test(String(intent.old)) || !SHA.test(String(intent.new))) throw invalid("gateway intent");
+            gatewayIntents.set(opId, { ...intent });
+        }
+        for (const record of saved.gatewayForwards ?? []) {
+            if (!plainRecord(record) || ![record.cloneId, record.rootSessionId, record.repo, record.ref].every(text)
+                || !SHA.test(String(record.sha)) || typeof record.forwardedAt !== "number") throw invalid("gateway forward");
+            gatewayForwards.push({ ...record });
         }
         for (const [name, intent] of interrupted) {
             if (trustedRepositories.has(name)) continue;
@@ -533,7 +717,20 @@ export function createRepoService(options) {
         settledRebinds = interrupted.size > 0;
     }
     if (Object.values(repos).some((config) => config?.sandbox)) sandboxRemotes();
-    const persist = ({ trusted = trustedRepositories, registered, rebinds = pendingRebinds } = {}) => {
+    /** An added repo as the state file keeps it. */
+    const registeredRecord = (config) => ({
+        upstream: config.upstream,
+        registeredAt: config.registeredAt,
+        ...(config.gateway === true ? {
+            gateway: true,
+            ...(config.credentialKey !== undefined ? { credentialKey: config.credentialKey } : {}),
+            ...(config.prTargets ? { prTargets: config.prTargets } : {}),
+        } : {}),
+    });
+    const persist = ({
+        trusted = trustedRepositories, registered, rebinds = pendingRebinds,
+        children = childClones, intents = gatewayIntents, forwards = gatewayForwards,
+    } = {}) => {
         if (!stateFile) return;
         const data = {
             clones: Object.fromEntries(clones),
@@ -543,7 +740,11 @@ export function createRepoService(options) {
             ...(rebinds.size > 0 ? { credentialRebinds: Object.fromEntries(rebinds) } : {}),
             registeredRepos: Object.fromEntries([...Object.entries(repos), ...(registered ? [registered] : [])]
                 .filter(([, config]) => config?.registeredAt !== undefined)
-                .map(([name, config]) => [name, { upstream: config.upstream, registeredAt: config.registeredAt }])),
+                .map(([name, config]) => [name, registeredRecord(config)])),
+            // The gateway's records appear only once there are any: a service without the gateway writes what it always wrote.
+            ...(children.size > 0 ? { childClones: Object.fromEntries(children) } : {}),
+            ...(intents.size > 0 ? { gatewayIntents: Object.fromEntries(intents) } : {}),
+            ...(forwards.length > 0 ? { gatewayForwards: forwards } : {}),
         };
         fs.mkdirSync(path.dirname(stateFile), { recursive: true });
         // Synchronous commits snapshot the current clone/lease maps after any
@@ -612,6 +813,505 @@ export function createRepoService(options) {
             throw new ServiceError(403, "ADMIN_REQUIRED", "this endpoint needs the repo service admin token");
         }
     };
+
+    // The push gateway. Everything below is used only for gateway repos.
+    const digest = (value) => createHash("sha256").update(String(value)).digest();
+    const gatewayActive = () => gatewayAll || Object.values(repos).some(isGateway);
+    const gatewayUrl = (repo) => `${publicBase}/git/${repo}.git`;
+
+    /** Makes the mirror and the gateway repository once; a failed attempt is tried again by the next caller. */
+    function ensureGateway(repo) {
+        let pending = ensuredGateways.get(repo);
+        if (!pending) {
+            pending = ensureMirror(repo).then((mirror) => gateways().ensure(repo, mirror));
+            pending.catch(() => { if (ensuredGateways.get(repo) === pending) ensuredGateways.delete(repo); });
+            ensuredGateways.set(repo, pending);
+        }
+        return pending;
+    }
+
+    const mintPushToken = (binding) => {
+        for (const [key, entry] of pushTokens) if (entry.expiry <= now()) pushTokens.delete(key);
+        const token = randomBytes(32).toString("base64url");
+        pushTokens.set(digest(token).toString("hex"), { ...binding, expiry: now() + tokenTtlMs });
+        return token;
+    };
+    const livePushToken = (token) => {
+        if (typeof token !== "string" || token.length === 0) return null;
+        const entry = pushTokens.get(digest(token).toString("hex"));
+        return entry && entry.expiry > now() ? entry : null;
+    };
+    /** Drops the push tokens of a clone and its submodules: its credential changed, or it is gone. */
+    const revokePushTokens = (cloneId) => {
+        for (const [key, entry] of pushTokens) {
+            if (entry.cloneId === cloneId || entry.cloneId.startsWith(`${cloneId}/`)) pushTokens.delete(key);
+        }
+    };
+
+    /**
+     * The clone a credential belongs to (of `repo`, when given): a session
+     * clone or a submodule's child clone. The SHA-256 of the presented value
+     * is compared with every stored one in constant time, whatever its length.
+     */
+    function cloneByCredential(presented, repo) {
+        if (typeof presented !== "string" || presented.length === 0 || presented.length > 512) return null;
+        const hash = digest(presented);
+        let found = null;
+        const check = (cloneId, record) => {
+            if (typeof record?.credentialHash !== "string" || (repo !== undefined && record.repo !== repo)) return;
+            const stored = Buffer.from(record.credentialHash, "hex");
+            if (stored.length === hash.length && timingSafeEqual(stored, hash) && !found) found = { cloneId, record };
+        };
+        for (const [checkout, record] of clones) check(checkout, record);
+        for (const [cloneId, record] of childClones) check(cloneId, record);
+        return found;
+    }
+
+    /**
+     * Gives a new gateway clone its credential: 32 random bytes in
+     * .git/repo-service/credential, mode 0600, owned by the clone's uid.
+     * The service keeps only the SHA-256.
+     */
+    async function writeCloneCredential(checkout) {
+        const secret = randomBytes(32).toString("base64url");
+        const folder = `${checkout}/.git/${path.posix.dirname(CLONE_CREDENTIAL_PATH)}`;
+        const dir = path.join(root, folder);
+        const file = path.join(root, checkout, ".git", CLONE_CREDENTIAL_PATH);
+        if (options.cloneUid === undefined) {
+            if (!segmentsAreReal(root, checkout)) throw new ServiceError(409, "CHECKOUT_UNSAFE", `${checkout} or its .git is not a plain folder`);
+            fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
+            if (!segmentsAreReal(root, folder, { withGit: false })) throw new ServiceError(409, "CHECKOUT_UNSAFE", `${folder} is not a plain folder`);
+            const temporary = `${file}.${randomBytes(6).toString("hex")}.tmp`;
+            fs.writeFileSync(temporary, secret, { mode: 0o600, flag: "wx" });
+            fs.renameSync(temporary, file);
+        } else {
+            // As the clone's uid: the service's own privileges never write into a session's folder.
+            await cloneCommand(process.execPath, ["-e", WRITE_CREDENTIAL_SCRIPT, dir, file], { input: secret });
+        }
+        return secret;
+    }
+
+    /** The rewrites that send each Azure DevOps organization the gateway knows to its by-url route. */
+    const gatewayRewrites = () => azureDevOpsRewrites(publicBase, [
+        ...Object.values(repos).filter(isGateway).flatMap((config) => [config.remote, config.upstream]),
+        ...registerPrefixes,
+    ].map(azureDevOpsOrganization).filter(Boolean));
+
+    /**
+     * The repo a repository URL names: a served repo; a repo being added
+     * ({ preparing }); with `start`, in gateway mode and under an allowed
+     * prefix, one added now (first use); null for anything else.
+     */
+    function resolveRepository(identity, { start = false } = {}) {
+        for (const [name, config] of Object.entries(repos)) {
+            if ([config.remote, config.upstream].some((value) => canonicalRepoUrl(value)?.key === identity.key)) return { repo: name };
+        }
+        for (const [name, entry] of registering) {
+            if (canonicalRepoUrl(entry.upstream)?.key === identity.key) return { preparing: name, done: entry.done };
+        }
+        if (!start || !gatewayAll || registerPrefixes.length === 0) return null;
+        let started;
+        try {
+            started = registerRepo({ upstream: identity.url }, { firstUse: true });
+        } catch (error) {
+            if (error?.code === "REGISTER_NOT_ALLOWED") return null;
+            throw error;
+        }
+        return started.answer ? { repo: started.answer.repo } : { preparing: started.repo, done: started.done };
+    }
+
+    /** The repo a credential helper asks about through the gateway: /git/<repo>.git or /git/by-url/...; null otherwise. */
+    function gatewayRepoAsked(asked) {
+        let base;
+        try {
+            const url = new URL(publicBase);
+            base = `${url.protocol.replace(/:$/, "")}://${url.host}${url.pathname.replace(/\/+$/, "")}/git/`;
+        } catch { return null; }
+        if (!asked.startsWith(base)) return null;
+        const rest = asked.slice(base.length);
+        if (!rest.startsWith("by-url/")) {
+            return Object.hasOwn(repos, rest) && isGateway(repos[rest]) ? { repo: rest } : null;
+        }
+        const identity = canonicalRepoUrl(`https://${rest.slice("by-url/".length)}`);
+        const resolved = identity ? resolveRepository(identity) : null;
+        if (resolved?.preparing) throw new ServiceError(409, "REPO_PREPARING", `"${resolved.preparing}" is being mirrored; retry shortly`);
+        if (!resolved || !isGateway(repos[resolved.repo])) throw new ServiceError(404, "REPO_UNKNOWN", "no gateway repo is served at that URL");
+        return resolved;
+    }
+
+    /** A push token for a gateway repo, for the holder of a clone credential of that repo. */
+    function issuePushToken(repo, cloneCredential) {
+        if (cloneCredential === undefined || cloneCredential === null || cloneCredential === "") {
+            throw new ServiceError(403, "CLONE_CREDENTIAL_REQUIRED",
+                `"${repo}" pushes through the repo service gateway, which needs the clone's credential: restore or recreate the session clone`);
+        }
+        const clone = cloneByCredential(cloneCredential, repo);
+        if (!clone) {
+            throw new ServiceError(403, "CLONE_CREDENTIAL_INVALID", `the clone credential is not valid for "${repo}": restore or recreate the session clone`);
+        }
+        return { username: "x-clone", password: mintPushToken({ cloneId: clone.cloneId, rootSessionId: clone.record.rootSessionId, repo }) };
+    }
+
+    /** Runs `fn` with no other forward of the same repo and branch running. */
+    async function withRefLock(key, fn) {
+        let release;
+        const gate = new Promise((resolve) => { release = resolve; });
+        const previous = refLocks.get(key) ?? Promise.resolve();
+        const current = previous.then(() => gate);
+        refLocks.set(key, current);
+        await previous;
+        try {
+            return await fn();
+        } finally {
+            release();
+            if (refLocks.get(key) === current) refLocks.delete(key);
+        }
+    }
+
+    /**
+     * The environment that lets a forward read a push's objects: receive-pack's
+     * quarantine, a new folder right inside the gateway repository's objects.
+     * Null when the hook names anything else.
+     */
+    function quarantineEnv(repo, quarantine) {
+        const objects = path.resolve(gateways().gatewayPath(repo), "objects");
+        let realObjects = objects;
+        try { realObjects = fs.realpathSync(objects); } catch { /* checked below */ }
+        const same = (left, right) => (process.platform === "win32" ? left.toLowerCase() === right.toLowerCase() : left === right);
+        const objectDirectory = typeof quarantine?.objectDirectory === "string" ? quarantine.objectDirectory : "";
+        const quarantinePath = typeof quarantine?.quarantinePath === "string" ? quarantine.quarantinePath : "";
+        if (!objectDirectory || !same(path.resolve(objectDirectory), path.resolve(quarantinePath))) return null;
+        const folder = path.resolve(objectDirectory);
+        if (![objects, realObjects].some((parent) => same(path.dirname(folder), parent))
+            || /^(?:info|pack|[0-9a-f]{2})$/i.test(path.basename(folder))) return null;
+        try {
+            const stat = fs.lstatSync(folder);
+            if (!stat.isDirectory()) return null;
+        } catch { return null; }
+        return { GIT_OBJECT_DIRECTORY: folder, GIT_QUARANTINE_PATH: folder, GIT_ALTERNATE_OBJECT_DIRECTORIES: objects };
+    }
+
+    /** The commit the repository's `ref` names now, read with the service's git; null when it has none. */
+    async function readUpstreamRef(repo, config, ref) {
+        const out = await runGit(["-C", mirrorPath(repo), "ls-remote", config.remote, ref], { env: networkGitEnv(), timeoutMs: gatewayForwardTimeoutMs });
+        for (const line of String(out).split("\n")) {
+            const [sha, name] = line.trim().split(/\s+/);
+            if (name === ref && SHA.test(sha ?? "")) return sha;
+        }
+        return null;
+    }
+
+    /** Brings a forwarded branch into the mirror, so the gateway's refs, which follow the mirror, keep it. */
+    async function fetchIntoMirror(repo, ref) {
+        try {
+            await runGit(["-C", mirrorPath(repo), "fetch", "-q", "origin", `+${ref}:${ref}`], { env: networkGitEnv(), timeoutMs: gatewayForwardTimeoutMs });
+        } catch (error) {
+            emit("gateway.mirror_fetch_failed", { repo, ref, message: String(error?.message ?? error) });
+        }
+    }
+
+    /** The newest forward of a repo's branch. */
+    const latestForward = (repo, ref) => {
+        for (let i = gatewayForwards.length - 1; i >= 0; i -= 1) {
+            if (gatewayForwards[i].repo === repo && gatewayForwards[i].ref === ref) return gatewayForwards[i];
+        }
+        return null;
+    };
+
+    /** Drops a settled intent. A failed write leaves it for the next reconciliation, which settles it the same way. */
+    function dropIntent(opId) {
+        const intents = new Map(gatewayIntents);
+        intents.delete(opId);
+        try {
+            persist({ intents });
+            gatewayIntents = intents;
+        } catch (error) {
+            emit("gateway.intent_write_failed", { opId, message: String(error?.message ?? error) });
+        }
+    }
+
+    /** Records a forward that landed and drops its intent, in one write; only then is it a gateway push. */
+    function recordForward(intent, identity) {
+        const record = {
+            cloneId: intent.cloneId, rootSessionId: intent.rootSessionId, repo: intent.repo,
+            ref: intent.ref, sha: intent.new, identity: identity ?? null, forwardedAt: now(),
+        };
+        const forwards = [...gatewayForwards.filter((entry) => entry.repo !== record.repo || entry.ref !== record.ref), record]
+            .filter((entry) => now() - entry.forwardedAt <= removalRecordMs)
+            .slice(-MAX_GATEWAY_FORWARDS);
+        const intents = new Map(gatewayIntents);
+        intents.delete(intent.opId);
+        persist({ intents, forwards });
+        gatewayIntents = intents;
+        gatewayForwards = forwards;
+        emit("gateway.push_forwarded", {
+            repo: record.repo, ref: record.ref, sha: record.sha, cloneId: record.cloneId,
+            rootSessionId: record.rootSessionId, ...(identity ? { identity } : {}),
+        });
+        return record;
+    }
+
+    /**
+     * Forwards one push to the repository: `git push --porcelain <remote>
+     * <new>:<ref>`, never forced and never --atomic, through the injected
+     * forwardPush. It pushes to the URL, not a named remote: git updates no
+     * ref while the objects are in quarantine, and a URL push updates none.
+     */
+    async function forward(repo, config, intent, quarantine) {
+        const cwd = gateways().gatewayPath(repo);
+        const args = ["push", "--porcelain", config.remote, `${intent.new}:${intent.ref}`];
+        const env = { ...networkGitEnv(), ...quarantine, GIT_DIR: cwd };
+        const controller = new AbortController();
+        const run = (runArgs = args, extraEnv = {}) => runForwardGit(runArgs, {
+            cwd, env: { ...env, ...extraEnv }, timeoutMs: gatewayForwardTimeoutMs, signal: controller.signal,
+        });
+        const forwardPush = options.forwardPush ?? ((request) => request.run());
+        let timer;
+        let result;
+        try {
+            result = await Promise.race([
+                Promise.resolve().then(() => forwardPush({
+                    repo, url: config.remote, config: normalizedConfig(config), ref: intent.ref, oldSha: intent.old,
+                    newSha: intent.new, cloneId: intent.cloneId, args, cwd, env, timeoutMs: gatewayForwardTimeoutMs,
+                    signal: controller.signal, run,
+                })),
+                new Promise((resolve) => { timer = setTimeout(() => resolve({ timedOut: true }), gatewayForwardTimeoutMs); timer.unref?.(); }),
+            ]);
+        } catch (error) {
+            return { kind: "unclear", reason: `the forward failed: ${String(error?.message ?? error)}`, messages: [], identity: null };
+        } finally {
+            clearTimeout(timer);
+            // Whatever is still running is stopped before anyone reads the upstream.
+            controller.abort();
+        }
+        return {
+            ...forwardOutcome(result, intent.ref),
+            messages: upstreamMessages(result?.stderr),
+            identity: typeof result?.identity === "string" ? result.identity : null,
+        };
+    }
+
+    /**
+     * Checks a push the gateway's hook hands over, and forwards it: one
+     * branch under the prefix, no deletion, no protected branch. Answers the
+     * hook with { ok, message }.
+     */
+    async function receiveGatewayPush(body) {
+        const messages = GATEWAY_PRE_RECEIVE_MESSAGES;
+        const context = typeof body?.push === "string" ? pushContexts.get(digest(body.push).toString("hex")) : undefined;
+        if (!context) return { ok: false, message: messages.notThroughService };
+        const config = repos[context.repo];
+        if (!isGateway(config)) return { ok: false, message: `${messages.notThroughService}: "${context.repo}" is not a gateway repo` };
+        const updates = Array.isArray(body.updates) ? body.updates : [];
+        if (updates.length !== 1) return { ok: false, message: `${messages.multipleRefs} (this push updates ${updates.length})` };
+        const { old: oldSha, new: newSha, ref } = updates[0] ?? {};
+        if (typeof ref !== "string" || !SHA.test(String(oldSha)) || !SHA.test(String(newSha))) {
+            return { ok: false, message: `${messages.notThroughService}: malformed ref update` };
+        }
+        if (/^0+$/.test(newSha)) return { ok: false, message: `${messages.deletion}: ${ref}` };
+        if (/^refs\/heads\/(?:main|master|release\/.+)$/.test(ref)) return { ok: false, message: `${messages.protectedBranch}: ${ref}` };
+        if (!ref.startsWith(`refs/heads/${gatewayBranchPrefix}`) || branchName(ref) === null) {
+            return { ok: false, message: `${messages.outsidePrefix} (refs/heads/${gatewayBranchPrefix}...): ${ref}` };
+        }
+        const quarantine = quarantineEnv(context.repo, body.quarantine);
+        if (!quarantine) return { ok: false, message: `${messages.notThroughService}: the pushed objects are not in this repo's quarantine` };
+        return withRefLock(`${context.repo}\n${ref}`, () => forwardGatewayPush(context, config, { ref, old: oldSha, new: newSha }, quarantine));
+    }
+
+    async function forwardGatewayPush(context, config, update, quarantine) {
+        const messages = GATEWAY_PRE_RECEIVE_MESSAGES;
+        const { repo, cloneId, rootSessionId } = context;
+        const intent = { opId: randomBytes(12).toString("hex"), cloneId, rootSessionId, repo, ref: update.ref, old: update.old, new: update.new, startedAt: now() };
+        // The intent is on disk before anything leaves: a restart settles it from the upstream.
+        try {
+            persist({ intents: new Map(gatewayIntents).set(intent.opId, intent) });
+        } catch (error) {
+            return { ok: false, message: `${messages.notLanded}: the push could not be recorded (${String(error?.message ?? error)})` };
+        }
+        gatewayIntents.set(intent.opId, intent);
+        forwardsInFlight.add(intent.opId);
+        const fields = { repo, ref: intent.ref, sha: intent.new, cloneId, rootSessionId };
+        try {
+            const outcome = await forward(repo, config, intent, quarantine);
+            if (outcome.kind === "rejected") {
+                dropIntent(intent.opId);
+                emit("gateway.push_rejected", { ...fields, summary: outcome.summary });
+                return {
+                    ok: false,
+                    message: [`${messages.upstreamRejected}: ${intent.ref} ${outcome.summary}`, ...outcome.messages.map((line) => `upstream: ${line}`)].join("\n"),
+                };
+            }
+            if (outcome.kind !== "landed") {
+                // Unclear: the upstream's ref decides.
+                let tip;
+                try {
+                    tip = await readUpstreamRef(repo, config, intent.ref);
+                } catch (error) {
+                    emit("gateway.push_unknown", { ...fields, reason: outcome.reason, message: String(error?.message ?? error) });
+                    return { ok: false, message: `${messages.unknown} (${outcome.reason}); fetch, then push again` };
+                }
+                if (tip !== intent.new) {
+                    dropIntent(intent.opId);
+                    emit("gateway.push_failed", { ...fields, reason: outcome.reason });
+                    return { ok: false, message: `${messages.notLanded}: ${outcome.reason}` };
+                }
+            }
+            try {
+                recordForward(intent, outcome.identity);
+            } catch (error) {
+                emit("gateway.push_unrecorded", { ...fields, message: String(error?.message ?? error) });
+                return { ok: false, message: `${messages.notRecorded} (${String(error?.message ?? error)}); push again` };
+            }
+            await fetchIntoMirror(repo, intent.ref);
+            return { ok: true, message: `${messages.forwarded}: ${intent.ref}` };
+        } finally {
+            forwardsInFlight.delete(intent.opId);
+        }
+    }
+
+    /**
+     * Settles every intent left by a forward that did not finish (a restart,
+     * or an upstream that could not be read): landed when the upstream's ref
+     * holds the pushed commit, else dropped. Running forwards are left alone.
+     */
+    async function reconcileGatewayIntents() {
+        for (const intent of [...gatewayIntents.values()]) {
+            if (forwardsInFlight.has(intent.opId)) continue;
+            const config = repos[intent.repo];
+            const fields = { repo: intent.repo, ref: intent.ref, sha: intent.new, cloneId: intent.cloneId };
+            if (!isGateway(config)) {
+                dropIntent(intent.opId);
+                emit("gateway.intent_reconciled", { ...fields, outcome: "dropped" });
+                continue;
+            }
+            let tip;
+            try {
+                tip = await readUpstreamRef(intent.repo, config, intent.ref);
+            } catch (error) {
+                emit("gateway.intent_reconcile_failed", { ...fields, message: String(error?.message ?? error) });
+                continue;
+            }
+            if (forwardsInFlight.has(intent.opId) || !gatewayIntents.has(intent.opId)) continue;
+            if (tip !== intent.new) {
+                dropIntent(intent.opId);
+                emit("gateway.intent_reconciled", { ...fields, outcome: "not_landed" });
+                continue;
+            }
+            try {
+                recordForward(intent, null);
+            } catch (error) {
+                emit("gateway.intent_reconcile_failed", { ...fields, message: String(error?.message ?? error) });
+                continue;
+            }
+            emit("gateway.intent_reconciled", { ...fields, outcome: "landed" });
+            await fetchIntoMirror(intent.repo, intent.ref);
+        }
+    }
+
+    /**
+     * Serves a gateway repo's git smart HTTP: /git/<repo>.git/... and
+     * /git/by-url/<host>/<path>/.... Each request needs a push token for
+     * that repo. Returns false for any other path, which the sandboxes or
+     * the API answer as before.
+     */
+    async function gatewayHttp(req, res) {
+        const url = new URL(req.url, "http://repo-service");
+        if (!url.pathname.startsWith("/git/")) return false;
+        const raw = url.pathname.slice("/git/".length);
+        const refuse = (status, message, { advertise } = {}) => {
+            req.resume();
+            sendGitError(res, { service: advertise, status, message });
+            return true;
+        };
+        let repo;
+        let request;
+        if (raw.startsWith("by-url/")) {
+            const match = /^by-url\/(.+)\/(info\/refs|git-upload-pack|git-receive-pack)$/.exec(raw);
+            request = match ? smartHttpRequest(match[2], url.searchParams, req.method) : null;
+            const identity = match ? canonicalRepoUrl(`https://${match[1]}`) : null;
+            if (!request || !identity) return refuse(404, "not a repository the gateway serves");
+            const advertise = request.rest === "info/refs" ? request.service : undefined;
+            let resolved;
+            try {
+                resolved = resolveRepository(identity, { start: request.service === "git-upload-pack" });
+            } catch (error) {
+                return refuse(error?.status ?? 500, String(error?.message ?? error), { advertise });
+            }
+            if (resolved?.preparing) return refuse(503, "being mirrored; retry shortly", { advertise });
+            if (!resolved || !isGateway(repos[resolved.repo])) return refuse(404, "not a repository the gateway serves");
+            repo = resolved.repo;
+        } else {
+            const match = /^([^/]+)\.git\/(.+)$/.exec(raw);
+            if (!match || !Object.hasOwn(repos, match[1]) || !isGateway(repos[match[1]])) return false;
+            repo = match[1];
+            request = smartHttpRequest(match[2], url.searchParams, req.method);
+            if (!request) return refuse(404, "only git's smart HTTP is served here");
+        }
+        const credentials = basicCredentials(req.headers.authorization);
+        const token = credentials ? livePushToken(credentials.password) : null;
+        // A push token works for the repo it was given for, and no other.
+        if (!token || token.repo !== repo) {
+            req.resume();
+            res.writeHead(401, { "WWW-Authenticate": 'Basic realm="pilotswarm-gateway"', "Content-Type": "text/plain" });
+            res.end("authentication required\n");
+            return true;
+        }
+        try {
+            await ensureGateway(repo);
+        } catch (error) {
+            return refuse(502, `the gateway repository is not ready: ${String(error?.message ?? error)}`);
+        }
+        let env = {};
+        let onClose;
+        if (request.rest === "git-receive-pack") {
+            // The hook proves it runs for this push with a one-time key, bound to the pushing clone.
+            const push = randomBytes(32).toString("base64url");
+            const key = digest(push).toString("hex");
+            pushContexts.set(key, { cloneId: token.cloneId, rootSessionId: token.rootSessionId, repo });
+            onClose = () => pushContexts.delete(key);
+            try {
+                env = {
+                    REPO_SERVICE_GATEWAY_HOOK_URL: await hookServer.url(),
+                    REPO_SERVICE_GATEWAY_PUSH: push,
+                    // The hook's node needs it on Windows.
+                    ...(process.env.SYSTEMROOT ? { SYSTEMROOT: process.env.SYSTEMROOT } : {}),
+                };
+            } catch (error) {
+                onClose();
+                return refuse(502, `the gateway cannot take pushes now: ${String(error?.message ?? error)}`);
+            }
+        }
+        gateways().serve(req, res, { repo, rest: request.rest, user: credentials.user, env, onClose });
+        return true;
+    }
+
+    /** A gateway clone's submodules, from .gitmodules at its HEAD, read as the clone's uid: [{ name, path, url }]. */
+    async function submodulesAt(folder) {
+        const env = {
+            PATH: process.env.PATH ?? "/usr/bin:/bin",
+            HOME: "/nonexistent",
+            GIT_CONFIG_GLOBAL: "/dev/null",
+            GIT_CONFIG_NOSYSTEM: "1",
+            GIT_TERMINAL_PROMPT: "0",
+        };
+        let out;
+        try {
+            out = await cloneGit(["-C", path.join(root, folder), "-c", "core.fsmonitor=false", "config", "--blob", "HEAD:.gitmodules",
+                "--null", "--get-regexp", "^submodule\\..*\\.(path|url)$"], { env, timeoutMs: INSPECT_TIMEOUT_MS });
+        } catch {
+            return [];
+        }
+        const entries = new Map();
+        for (const item of String(out).split("\0")) {
+            const newline = item.indexOf("\n");
+            const match = newline > 0 ? /^submodule\.(.+)\.(path|url)$/.exec(item.slice(0, newline)) : null;
+            if (!match) continue;
+            const entry = entries.get(match[1]) ?? { name: match[1] };
+            entry[match[2]] = item.slice(newline + 1);
+            entries.set(match[1], entry);
+        }
+        return [...entries.values()];
+    }
 
     async function isLive(entry) {
         if (now() - entry.time > entryTtlMs) return false;
@@ -701,6 +1401,7 @@ export function createRepoService(options) {
             repositoryName(name);
             const config = preparedDefinition(definition);
             if (!stateFile) throw new ServiceError(409, "STATE_REQUIRED", "prepared repository adoption requires stateFile");
+            if (isGateway(config) && !publicBase) throw new ServiceError(400, "BAD_REQUEST", "a gateway repository needs publicUrl: its clones push to this service");
             const conflict = () => new ServiceError(409, "REPO_EXISTS", `repository "${name}" conflicts with an existing or pending definition`);
             const pending = adopting.get(name);
             if (pending) {
@@ -852,9 +1553,11 @@ export function createRepoService(options) {
     /** Clones the mirror into the checkout, as the session uid. The caller keeps the record. */
     async function makeClone(repo, checkout) {
         const config = repoConfig(repo);
+        const gateway = isGateway(config);
         const target = path.join(root, checkout);
         if (fs.existsSync(target)) throw new ServiceError(409, "CHECKOUT_EXISTS", `${checkout} exists but is not a clone this service made`);
         const mirror = await ensureMirror(repo);
+        if (gateway) await ensureGateway(repo);
         // sessions/<tree> belongs to the session uid, so the clone step (as that uid) can write in it.
         if (options.cloneUid === undefined) fs.mkdirSync(path.dirname(target), { recursive: true });
         else await cloneCommand("mkdir", ["-p", path.dirname(target)]);
@@ -883,7 +1586,8 @@ export function createRepoService(options) {
             const alternates = `${path.relative(objectsDir, path.join(mirror, "objects"))}\n`;
             if (cloneFsUid === undefined) fs.writeFileSync(alternatesFile, alternates);
             else await cloneCommand("tee", ["--", alternatesFile], { input: alternates });
-            await cloneGit(["-C", target, "remote", "set-url", "origin", config.remote]);
+            // A gateway clone's origin, for fetch and push, is this service.
+            await cloneGit(["-C", target, "remote", "set-url", "origin", gateway ? gatewayUrl(repo) : config.remote]);
             if (options.credentialHelper) {
                 // An empty helper first clears every inherited one, URL-scoped
                 // ones from a shared HOME included; then only this clone's helper.
@@ -891,6 +1595,8 @@ export function createRepoService(options) {
                 await cloneGit(["-C", target, "config", "--add", "credential.helper", options.credentialHelper]);
                 await cloneGit(["-C", target, "config", "credential.useHttpPath", "true"]);
             }
+            const credentialHash = gateway ? digest(await writeCloneCredential(checkout)).toString("hex") : undefined;
+            return { target, credentialHash };
         } catch (error) {
             // A half-made clone would refuse every later try (CHECKOUT_EXISTS),
             // and a restore runs without anyone to clean up. The tree folder
@@ -898,7 +1604,6 @@ export function createRepoService(options) {
             await removeCheckout(target).catch(() => undefined);
             throw error;
         }
-        return target;
     }
 
     /**
@@ -907,13 +1612,15 @@ export function createRepoService(options) {
      * `tell` picks those sessions: all of them after a restore; all but the
      * caller when a session made the clone itself and saw the answer.
      */
-    function recordNewClone(rootSessionId, repo, checkout, removal, tell) {
-        const record = { rootSessionId, repo, createdAt: now(), lastUsedAt: now(), users: [] };
+    function recordNewClone(rootSessionId, repo, checkout, removal, tell, credentialHash) {
+        const record = { rootSessionId, repo, createdAt: now(), lastUsedAt: now(), users: [], ...(credentialHash ? { credentialHash } : {}) };
         if (removal && !removal.recreatedAt) {
             removal.recreatedAt = now();
             record.previous = { removal: publicRemoval(removal), pending: (removal.users ?? []).filter(tell), told: {} };
         }
         clones.set(checkout, record);
+        // A new credential: tokens given for an earlier one stop working.
+        revokePushTokens(checkout);
         persist();
         return record;
     }
@@ -1014,6 +1721,9 @@ export function createRepoService(options) {
             };
             clones.delete(checkout);
             leases.delete(checkout);
+            // Its submodules' child clones went with it, and so do the push tokens given to any of them.
+            for (const cloneId of [...childClones.keys()]) if (cloneId.startsWith(`${checkout}/`)) childClones.delete(cloneId);
+            revokePushTokens(checkout);
             removals.push(removal);
             pruneRemovals();
             persist();
@@ -1052,14 +1762,42 @@ export function createRepoService(options) {
         defaultBranch: null,
         added: config?.registeredAt !== undefined,
         ...(config?.registeredAt !== undefined ? { addedAt: iso(config.registeredAt) } : {}),
+        ...(isGateway(config) ? { gateway: true } : {}),
     });
 
+    /** Gateway-mode adds stop once the repo volume is registerVolumePercent full. */
+    function checkVolume() {
+        if (registerVolumePercent >= 100) return;
+        let stats;
+        try { stats = statfs(root); } catch (error) {
+            emit("repo.volume_unknown", { message: String(error?.message ?? error) });
+            return;
+        }
+        const used = Number(stats.blocks) - Number(stats.bfree);
+        const total = used + Number(stats.bavail);
+        const percent = total > 0 ? (used / total) * 100 : 0;
+        if (percent >= registerVolumePercent) {
+            throw new ServiceError(409, "REGISTER_VOLUME_FULL",
+                `the repo volume is ${Math.floor(percent)}% full; repos are not added from ${registerVolumePercent}%`);
+        }
+    }
+
+    /** A first-use repo's name: the URL's last segment made safe, with a short hash of the URL when that name is taken. */
+    function firstUseName(href) {
+        const base = repoNameFromUrl(href).replace(/[^A-Za-z0-9._-]+/g, "-").replace(/^[^A-Za-z0-9]+/, "").replace(/[.-]+$/, "").slice(0, 100) || "repo";
+        const taken = [...Object.keys(repos), ...registering.keys(), ...adopting.keys()].map((name) => name.toLowerCase());
+        if (SEGMENT.test(base) && !RESERVED_REPO.test(base) && !taken.includes(base.toLowerCase())) return base;
+        return `${base}-${createHash("sha256").update(canonicalRepoUrl(href)?.key ?? href).digest("hex").slice(0, 8)}`;
+    }
+
     /**
-     * Adds a repo (POST /v1/repos). Returns { answer } when the repo is
-     * already served, else { repo, upstream, done }: `done` settles when the
-     * mirror and the sandbox are ready and the repo is served.
+     * Adds a repo (POST /v1/repos, or a gateway's first use). Returns
+     * { answer } when the repo is already served, else { repo, upstream,
+     * done }: `done` settles when the mirror and the repo's remote are ready
+     * and the repo is served. With the gateway on, the repo pushes through
+     * the gateway; otherwise it gets a sandbox remote.
      */
-    function registerRepo({ upstream, name }) {
+    function registerRepo({ upstream, name }, { firstUse = false } = {}) {
         if (registerPrefixes.length === 0) {
             throw new ServiceError(403, "REGISTER_DISABLED", "adding repos is off here: only the deployment's repos are served");
         }
@@ -1072,10 +1810,13 @@ export function createRepoService(options) {
         // Azure DevOps clone URLs carry the organization as user name; it is not a credential.
         url.username = "";
         const href = url.href;
-        if (!registerPrefixes.some((prefix) => href.startsWith(prefix))) {
+        // Azure DevOps names ignore case; a submodule's URL may spell them differently.
+        const allowed = (prefix) => href.startsWith(prefix)
+            || (firstUse && href.toLowerCase().startsWith("https://dev.azure.com/") && href.toLowerCase().startsWith(prefix.toLowerCase()));
+        if (!registerPrefixes.some(allowed)) {
             throw new ServiceError(403, "REGISTER_NOT_ALLOWED", `repos can be added only from ${registerPrefixes.join(", ")}`);
         }
-        const repo = name === undefined || name === null || name === "" ? repoNameFromUrl(href) : String(name);
+        const repo = name === undefined || name === null || name === "" ? (firstUse ? firstUseName(href) : repoNameFromUrl(href)) : String(name);
         if (!SEGMENT.test(repo) || RESERVED_REPO.test(repo) || repo.endsWith(".")) {
             throw new ServiceError(400, "BAD_REQUEST", `"${repo}" cannot be a repo name: use letters, digits, ".", "_" and "-"; pass name`);
         }
@@ -1097,12 +1838,21 @@ export function createRepoService(options) {
         if (runtimeRepoCount() >= registerMax) {
             throw new ServiceError(409, "REGISTER_FULL", `${registerMax} repos have been added already; an operator must remove one first`);
         }
-        const config = { upstream: href, sandbox: true, remote: `${publicBase}/git/${repo}.git`, registeredAt: now() };
+        // Gateway mode: the repo's clones push through the gateway, with the deployment's credential reference.
+        const gatewayAdd = gatewayAll;
+        if (gatewayAdd) checkVolume();
+        const config = gatewayAdd
+            ? {
+                remote: href, upstream: href, sandbox: false, gateway: true,
+                ...(options.registerCredentialKey !== undefined ? { credentialKey: options.registerCredentialKey } : {}),
+                registeredAt: now(),
+            }
+            : { upstream: href, sandbox: true, remote: `${publicBase}/git/${repo}.git`, registeredAt: now() };
         const done = (async () => {
             const mirror = mirrorPath(repo);
-            const sandboxDir = sandboxRemotes().sandboxPath(repo);
+            const remoteDir = gatewayAdd ? gateways().gatewayPath(repo) : sandboxRemotes().sandboxPath(repo);
             let madeMirror = false;
-            let madeSandbox = false;
+            let madeRemote = false;
             try {
                 if (fs.existsSync(mirror)) {
                     // Left from an earlier run: reused only when it mirrors the same URL.
@@ -1117,18 +1867,26 @@ export function createRepoService(options) {
                     madeMirror = true;
                     await ensureMirror(repo, config, { timeoutMs: registerTimeoutMs });
                 }
-                madeSandbox = !fs.existsSync(sandboxDir);
-                await sandboxRemotes().ensure(repo, mirror);
-                await sandboxRemotes().syncFromMirror(repo, mirror);
+                madeRemote = !fs.existsSync(remoteDir);
+                if (gatewayAdd) {
+                    // Pull requests target the default branch the repo had when it was added.
+                    const branch = await defaultBranch(repo).catch(() => null);
+                    if (branch && branchName(branch)) config.prTargets = [branch];
+                    await gateways().ensure(repo, mirror);
+                } else {
+                    await sandboxRemotes().ensure(repo, mirror);
+                    await sandboxRemotes().syncFromMirror(repo, mirror);
+                }
             } catch (error) {
                 // A half-made mirror would be taken as ready by the next try.
                 if (madeMirror) await fs.promises.rm(mirror, { recursive: true, force: true }).catch(() => undefined);
-                if (madeSandbox) await fs.promises.rm(sandboxDir, { recursive: true, force: true }).catch(() => undefined);
+                if (madeRemote) await fs.promises.rm(remoteDir, { recursive: true, force: true }).catch(() => undefined);
                 if (error instanceof ServiceError) throw error;
                 throw new ServiceError(502, "REPO_FETCH_FAILED", `could not mirror ${href}: ${String(error?.message ?? error)}`);
             }
             persist({ registered: [repo, config] });
             repos[repo] = config;
+            if (gatewayAdd) ensuredGateways.set(repo, Promise.resolve(remoteDir));
             return describeRepo(repo, config);
         })();
         registering.set(repo, { upstream: href, startedAt: now(), done });
@@ -1184,8 +1942,8 @@ export function createRepoService(options) {
             const checkout = checkoutFolder(rootSessionId, repo);
             const made = await exclusive(checkout, "make", async () => {
                 if (clones.has(checkout)) return { created: false };
-                await makeClone(repo, checkout);
-                const record = recordNewClone(rootSessionId, repo, checkout, latestRemoval(checkout), (id) => id !== sessionId);
+                const { credentialHash } = await makeClone(repo, checkout);
+                const record = recordNewClone(rootSessionId, repo, checkout, latestRemoval(checkout), (id) => id !== sessionId, credentialHash);
                 emit("clone.created", {
                     checkout, rootSessionId, repo,
                     ...(typeof sessionId === "string" ? { sessionId } : {}),
@@ -1214,8 +1972,9 @@ export function createRepoService(options) {
                 if (!removal || removal.reason !== "idle" || removal.recreatedAt) {
                     throw new ServiceError(404, "NOT_RESTORABLE", `${checkout} was not removed by idle cleanup`);
                 }
-                await makeClone(repo, checkout);
-                recordNewClone(rootSessionId, repo, checkout, removal, () => true);
+                // A restored gateway clone gets a new credential; the old one stops working.
+                const { credentialHash } = await makeClone(repo, checkout);
+                recordNewClone(rootSessionId, repo, checkout, removal, () => true, credentialHash);
                 emit("clone.restored", {
                     checkout, rootSessionId, repo,
                     ...(typeof sessionId === "string" ? { sessionId } : {}),
@@ -1231,7 +1990,7 @@ export function createRepoService(options) {
             const list = [];
             for (const [checkout, record] of clones) {
                 if (!mine(record)) continue;
-                const { users: _users, previous, createdAt, lastUsedAt, ...rest } = record;
+                const { users: _users, previous, createdAt, lastUsedAt, credentialHash: _credentialHash, ...rest } = record;
                 const inUse = (await liveEntries(checkout)).length > 0;
                 const usedAt = lastUsedAt ?? createdAt;
                 list.push({
@@ -1363,10 +2122,13 @@ export function createRepoService(options) {
             return { ran: operation };
         },
 
-        async "POST /v1/token"({ protocol, host, path: repoPath }) {
+        async "POST /v1/token"({ protocol, host, path: repoPath, cloneCredential }) {
             // Only a configured remote gets a token, so a push to any other
             // host cannot carry one out (section 5.4).
             const asked = `${protocol}://${host}/${String(repoPath || "").replace(/^\/+/, "")}`.replace(/\.git$/, "");
+            // A gateway remote (this service): a push token bound to the asking clone, never an upstream token.
+            const viaGateway = publicBase && gatewayActive() ? gatewayRepoAsked(asked) : null;
+            if (viaGateway) return issuePushToken(viaGateway.repo, cloneCredential);
             const match = Object.entries(repos).find(([, config]) => {
                 try {
                     const url = new URL(config.remote);
@@ -1375,9 +2137,149 @@ export function createRepoService(options) {
             });
             if (!match) return {};
             if (match[1].sandbox) return { username: "x-token", password: mintSandboxToken() };
+            if (isGateway(match[1])) {
+                // A clone made before its repo moved to the gateway still names the repository itself.
+                throw new ServiceError(403, "GATEWAY_REMOTE_REQUIRED",
+                    `"${match[0]}" now pushes through the repo service gateway; this clone's origin still names the repository itself. Restore or recreate the session clone to get the gateway remote.`);
+            }
+            if (!upstreamTokens) {
+                throw new ServiceError(403, "UPSTREAM_TOKENS_OFF", `this repo service gives out no upstream tokens, so "${match[0]}" cannot be pushed to directly`);
+            }
             if (!options.mintToken) return {};
             const token = await options.mintToken({ repo: match[0], url: match[1].remote, config: normalizedConfig(match[1]) });
             return token ? { username: "x-token", password: token } : {};
+        },
+
+        async "POST /v1/clones/submodules"({ cloneCredential, path: submodulePath }) {
+            const parent = cloneByCredential(cloneCredential);
+            if (!parent || !isGateway(repos[parent.record.repo])) {
+                throw new ServiceError(403, "CLONE_CREDENTIAL_INVALID", "submodules need the credential of a gateway clone");
+            }
+            if (typeof submodulePath !== "string" || submodulePath.length > 1024 || /[\u0000-\u001f\u007f\\]/.test(submodulePath)
+                || path.posix.isAbsolute(submodulePath) || path.posix.normalize(submodulePath) !== submodulePath
+                || submodulePath.split("/").some((segment) => !segment || segment === "." || segment === ".." || segment.toLowerCase() === ".git")) {
+                throw new ServiceError(400, "BAD_REQUEST", "path must be the submodule's path in the clone, relative and without \"..\"");
+            }
+            if (!segmentsAreReal(root, parent.cloneId, { withGit: false })) {
+                throw new ServiceError(409, "CHECKOUT_UNSAFE", `${parent.cloneId} is not a plain folder`);
+            }
+            const entry = (await submodulesAt(parent.cloneId)).find((candidate) => candidate.path === submodulePath);
+            if (!entry?.url) throw new ServiceError(404, "SUBMODULE_UNKNOWN", `${submodulePath} is not a submodule in .gitmodules at the clone's HEAD`);
+            // A relative URL names a repository next to the parent's own, as git resolves it.
+            let absolute = entry.url;
+            if (/^\.\.?\//.test(entry.url)) {
+                try { absolute = new URL(entry.url, `${repos[parent.record.repo].remote.replace(/\/+$/, "")}/`).href; } catch { absolute = null; }
+            }
+            const identity = absolute ? canonicalRepoUrl(absolute) : null;
+            let resolved = identity ? resolveRepository(identity, { start: true }) : null;
+            if (resolved?.preparing) {
+                let timer;
+                const settled = await Promise.race([
+                    resolved.done.then(() => true),
+                    new Promise((resolve) => { timer = setTimeout(() => resolve(false), registerWaitMs); timer.unref?.(); }),
+                ]).finally(() => clearTimeout(timer));
+                if (!settled) throw new ServiceError(409, "REPO_PREPARING", `"${resolved.preparing}" is being mirrored; retry shortly`);
+                resolved = { repo: resolved.preparing };
+            }
+            if (!resolved || !isGateway(repos[resolved.repo])) {
+                throw new ServiceError(404, "SUBMODULE_NOT_SERVED", `${entry.url} is not a repository this gateway serves`);
+            }
+            const repo = resolved.repo;
+            await ensureGateway(repo);
+            const cloneId = `${parent.cloneId}/${submodulePath}`;
+            const secret = randomBytes(32).toString("base64url");
+            const record = {
+                rootSessionId: parent.record.rootSessionId, repo, parent: parent.cloneId, path: submodulePath,
+                credentialHash: digest(secret).toString("hex"), createdAt: now(),
+            };
+            const children = new Map(childClones).set(cloneId, record);
+            persist({ children });
+            childClones = children;
+            revokePushTokens(cloneId);
+            emit("clone.submodule_registered", { cloneId, rootSessionId: record.rootSessionId, repo, parent: parent.cloneId, path: submodulePath });
+            // Any session can clone any served repo already: the credential adds no reach, only its own push tokens.
+            return { cloneId, repo, credential: secret, url: gatewayUrl(repo), rewrites: gatewayRewrites() };
+        },
+
+        async "POST /v1/pull-requests"(body) {
+            const fields = ["cloneCredential", "sourceRef", "targetRef", "title", "description", "isDraft", "workItemIds", "requestedBy"];
+            if (!dataFields(body, fields)) throw new ServiceError(400, "BAD_REQUEST", `a pull request takes only ${fields.join(", ")}`);
+            const clone = cloneByCredential(body.cloneCredential);
+            const config = clone ? repos[clone.record.repo] : undefined;
+            if (!clone || !isGateway(config)) throw new ServiceError(403, "CLONE_CREDENTIAL_INVALID", "pull requests need the credential of a gateway clone");
+            if (!options.createPullRequest) throw new ServiceError(403, "PULL_REQUESTS_DISABLED", "this repo service opens no pull requests");
+            const repo = clone.record.repo;
+            const bad = (message) => new ServiceError(400, "BAD_REQUEST", message);
+            const source = branchName(body.sourceRef);
+            if (!source) throw bad("sourceRef must be a branch, for example refs/heads/agent/topic");
+            const title = typeof body.title === "string" ? body.title.trim() : "";
+            if (!title || title.length > 400) throw bad("title must be 1 to 400 characters");
+            if (body.description !== undefined && (typeof body.description !== "string" || body.description.length > 4000)) {
+                throw bad("description must be text of at most 4000 characters");
+            }
+            if (body.isDraft !== undefined && typeof body.isDraft !== "boolean") throw bad("isDraft must be true or false");
+            if (body.workItemIds !== undefined && (!Array.isArray(body.workItemIds) || body.workItemIds.length > 50
+                || !body.workItemIds.every((id) => Number.isSafeInteger(id) && id > 0))) {
+                throw bad("workItemIds must be up to 50 positive whole numbers");
+            }
+            if (body.requestedBy !== undefined && (typeof body.requestedBy !== "string" || !body.requestedBy.trim()
+                || body.requestedBy.length > 256 || /[\u0000-\u001f\u007f]/.test(body.requestedBy))) {
+                throw bad("requestedBy must be one line of at most 256 characters");
+            }
+            const sourceRef = `refs/heads/${source}`;
+            // The source must be this clone's own push through the gateway (and, below, still the upstream's tip).
+            const forwarded = latestForward(repo, sourceRef);
+            if (!forwarded || forwarded.cloneId !== clone.cloneId) {
+                throw new ServiceError(403, "PR_SOURCE_NOT_PUSHED", `${sourceRef} was not pushed through the gateway by this clone`);
+            }
+            const targets = config.prTargets ?? [await defaultBranch(repo).catch(() => null)].filter(Boolean);
+            let target;
+            if (body.targetRef === undefined || body.targetRef === null || body.targetRef === "") {
+                if (targets.length !== 1) throw new ServiceError(400, "PR_TARGET_REQUIRED", `name targetRef: one of ${targets.join(", ") || "(none)"}`);
+                [target] = targets;
+            } else {
+                target = branchName(body.targetRef);
+                if (!target || !targets.includes(target)) {
+                    throw new ServiceError(400, "PR_TARGET_NOT_ALLOWED", `pull requests from this clone may target ${targets.join(", ") || "(none)"}`);
+                }
+            }
+            const targetRef = `refs/heads/${target}`;
+            const requestedBy = body.requestedBy?.trim();
+            const footer = `---\nOpened through the repo service push gateway for session ${clone.record.rootSessionId}`
+                + `${requestedBy ? `, requested by ${requestedBy}` : ""}.`;
+            const key = `${repo}\n${sourceRef}\n${targetRef}`;
+            // The same pull request asked for twice at once is asked of the upstream once.
+            const running = pullRequestsInFlight.get(key);
+            if (running) return running;
+            const created = (async () => {
+                let tip;
+                try { tip = await readUpstreamRef(repo, config, sourceRef); } catch (error) {
+                    throw new ServiceError(502, "UPSTREAM_UNAVAILABLE", `could not read ${sourceRef} upstream: ${String(error?.message ?? error)}`);
+                }
+                if (tip !== forwarded.sha) {
+                    throw new ServiceError(403, "PR_SOURCE_MOVED", `the upstream's ${sourceRef} is no longer the commit this clone pushed`);
+                }
+                const answer = await options.createPullRequest({
+                    repo, url: config.remote, config: normalizedConfig(config), sourceRef, targetRef, title,
+                    description: body.description ? `${body.description}\n\n${footer}` : footer,
+                    isDraft: body.isDraft === true, workItemIds: body.workItemIds ?? [],
+                    cloneId: clone.cloneId, rootSessionId: clone.record.rootSessionId,
+                    ...(requestedBy ? { requestedBy } : {}),
+                });
+                if (!answer || !["number", "string"].includes(typeof answer.pullRequestId) || typeof answer.url !== "string") {
+                    throw new ServiceError(502, "PR_CREATE_FAILED", "the pull request hook gave no pull request");
+                }
+                emit("gateway.pull_request", {
+                    repo, sourceRef, targetRef, pullRequestId: answer.pullRequestId, cloneId: clone.cloneId,
+                    rootSessionId: clone.record.rootSessionId, existing: answer.existing === true,
+                });
+                return {
+                    pullRequestId: answer.pullRequestId, url: answer.url, createdBy: answer.createdBy ?? null,
+                    ...(answer.existing === true ? { existing: true } : {}),
+                };
+            })().finally(() => pullRequestsInFlight.delete(key));
+            pullRequestsInFlight.set(key, created);
+            return created;
         },
     };
 
@@ -1397,7 +2299,11 @@ export function createRepoService(options) {
         }
     }
 
-    /** Mirrors every repo, and makes its sandbox; at start, before the first clone asks. */
+    /**
+     * Mirrors every repo, and makes its sandbox or gateway repository; then
+     * settles the forwards a restart cut short. At start, before the first
+     * clone asks.
+     */
     async function prepare() {
         await eachRepo("prepare", async (repo, config) => {
             const existed = fs.existsSync(mirrorPath(repo));
@@ -1407,10 +2313,19 @@ export function createRepoService(options) {
                 await sandboxRemotes().ensure(repo, mirror);
                 await sandboxRemotes().syncFromMirror(repo, mirror);
             }
+            if (isGateway(config)) {
+                // Rewrites the hook and settings each start, so a change to either does not stay.
+                const target = await gateways().ensure(repo, mirror);
+                ensuredGateways.set(repo, Promise.resolve(target));
+            }
         });
+        await reconcileGatewayIntents();
     }
 
-    /** Fetches every mirror from its upstream, then brings each sandbox's protected branches up to date. */
+    /**
+     * Fetches every mirror from its upstream, then brings each sandbox's
+     * protected branches, and each gateway repository's refs, up to date.
+     */
     async function refresh() {
         await eachRepo("refresh", async (repo, config) => {
             const mirror = mirrorPath(repo);
@@ -1418,10 +2333,22 @@ export function createRepoService(options) {
             await runGit(["-C", mirror, "fetch", "-q", "--prune", "origin"], { env: networkGitEnv() });
             await packMirrorRefs(repo, mirror);
             if (config?.sandbox) await sandboxRemotes().syncFromMirror(repo, mirror);
+            if (isGateway(config)) await gateways().syncFromMirror(repo, mirror);
         });
+        await reconcileGatewayIntents();
     }
 
     const server = http.createServer(async (req, res) => {
+        if (gatewayActive()) {
+            try {
+                if (await gatewayHttp(req, res)) return;
+            } catch (error) {
+                req.resume();
+                if (!res.headersSent) res.writeHead(500, { "Content-Type": "text/plain" });
+                res.end(`push-gateway: ${String(error?.message ?? error)}\n`);
+                return;
+            }
+        }
         if (sandboxes && sandboxes.handle(req, res)) return;
         const url = new URL(req.url, "http://repo-service");
         const handler = handlers[`${req.method} ${url.pathname}`];
@@ -1483,6 +2410,9 @@ export function createRepoService(options) {
             clones: Object.fromEntries(clones),
             leases: Object.fromEntries([...leases].map(([checkout, entries]) => [checkout, [...entries.values()]])),
             removals: removals.map((removal) => ({ ...removal })),
+            childClones: Object.fromEntries([...childClones].map(([cloneId, record]) => [cloneId, { ...record }])),
+            gatewayIntents: [...gatewayIntents.values()].map((intent) => ({ ...intent })),
+            gatewayForwards: gatewayForwards.map((record) => ({ ...record })),
         }),
         async listen(port = 0, host = "127.0.0.1") {
             await new Promise((resolve) => server.listen(port, host, resolve));
@@ -1496,6 +2426,7 @@ export function createRepoService(options) {
             idleTimer = null;
             server.closeAllConnections?.();
             await new Promise((resolve) => server.close(resolve));
+            await hookServer.close();
         },
     };
 }
@@ -1522,8 +2453,20 @@ export function createRepoService(options) {
  *   REPO_SERVICE_REGISTER_MAX       how many repos may be added (default 50)
  *   REPO_SERVICE_CHECKOUT_WORKERS   how many processes write a new clone's files (default 16;
  *                            git's checkout.workers, kept in the clone's config)
- * Token minting and the worker registry are deployment-specific; wire them
- * in a wrapper that calls createRepoService() with mintToken and isWorkerAlive.
+ *   REPO_SERVICE_GATEWAY     on: every repo with a real remote pushes through the push gateway,
+ *                            and repos added at run time are gateway repos (default off; a repo's
+ *                            own "gateway": true turns it on for that repo)
+ *   REPO_SERVICE_GATEWAY_BRANCH_PREFIX  the branches gateway pushes may update (default agent/)
+ *   REPO_SERVICE_GATEWAY_FORWARD_TIMEOUT_S  the longest one forward may take (default 600)
+ *   REPO_SERVICE_UPSTREAM_TOKENS    off: POST /v1/token gives out no minted upstream token for
+ *                            any repo (default on)
+ *   REPO_SERVICE_REGISTER_CREDENTIAL_KEY  the credential reference repos added in gateway mode get
+ *   REPO_SERVICE_REGISTER_VOLUME_PERCENT  gateway-mode adds stop once the repo volume is this full
+ *                            (default 80; 100 = never)
+ * Token minting, the gateway's forwardPush and createPullRequest, and the
+ * worker registry are deployment-specific; wire them in a wrapper that
+ * calls createRepoService() with mintToken, forwardPush, createPullRequest
+ * and isWorkerAlive.
  */
 /** REPO_SERVICE_IDLE_CLONE_HOURS in milliseconds: unset = 7 days, 0 = never. */
 export function idleCloneMsFromEnv(value) {
@@ -1531,6 +2474,15 @@ export function idleCloneMsFromEnv(value) {
     const hours = Number(value);
     if (!Number.isFinite(hours) || hours < 0) throw new Error(`REPO_SERVICE_IDLE_CLONE_HOURS must be a number of hours (0 = never), not "${value}"`);
     return Math.round(hours * 60 * 60 * 1000);
+}
+
+/** An on/off setting: unset = `fallback`; anything but on or off stops the service. */
+export function onOffFromEnv(value, name, fallback) {
+    if (value === undefined || String(value).trim() === "") return fallback;
+    const setting = String(value).trim().toLowerCase();
+    if (setting === "on") return true;
+    if (setting === "off") return false;
+    throw new Error(`${name} must be on or off, not "${value}"`);
 }
 
 export function createRepoServiceFromEnv(env, serviceOptions) {
@@ -1547,6 +2499,12 @@ export function createRepoServiceFromEnv(env, serviceOptions) {
         registerPrefixes: env.REPO_SERVICE_REGISTER_PREFIXES || undefined,
         registerMax: env.REPO_SERVICE_REGISTER_MAX ? Number(env.REPO_SERVICE_REGISTER_MAX) : undefined,
         checkoutWorkers: env.REPO_SERVICE_CHECKOUT_WORKERS ? Number(env.REPO_SERVICE_CHECKOUT_WORKERS) : undefined,
+        gateway: onOffFromEnv(env.REPO_SERVICE_GATEWAY, "REPO_SERVICE_GATEWAY", false),
+        gatewayBranchPrefix: env.REPO_SERVICE_GATEWAY_BRANCH_PREFIX || undefined,
+        gatewayForwardTimeoutMs: env.REPO_SERVICE_GATEWAY_FORWARD_TIMEOUT_S ? Number(env.REPO_SERVICE_GATEWAY_FORWARD_TIMEOUT_S) * 1000 : undefined,
+        upstreamTokens: onOffFromEnv(env.REPO_SERVICE_UPSTREAM_TOKENS, "REPO_SERVICE_UPSTREAM_TOKENS", true),
+        registerCredentialKey: env.REPO_SERVICE_REGISTER_CREDENTIAL_KEY || undefined,
+        registerVolumePercent: env.REPO_SERVICE_REGISTER_VOLUME_PERCENT ? Number(env.REPO_SERVICE_REGISTER_VOLUME_PERCENT) : undefined,
         ...serviceOptions,
     });
 }

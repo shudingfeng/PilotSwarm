@@ -113,7 +113,8 @@ test("managed construction cannot read service state before mount validation and
             starts++;
             assert.deepEqual(storage, {
                 root: "/ws/a", rootName: "a", cloneUid: 1000, stateFile: "/var/lib/repo-service/state.json",
-                remotesDir: "/var/lib/repo-service/remotes", operateOnClonesAsOwner: true, registerPrefixes: [],
+                remotesDir: "/var/lib/repo-service/remotes", gatewaysDir: "/var/lib/repo-service/gateways",
+                operateOnClonesAsOwner: true, registerPrefixes: [],
             });
             throw new Error("failed after acquiring");
         },
