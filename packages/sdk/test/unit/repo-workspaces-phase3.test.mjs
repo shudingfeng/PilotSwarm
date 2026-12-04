@@ -651,9 +651,11 @@ describe("a clone made as another uid than the mirror's owner", () => {
             root,
             rootName: "a",
             repos: { app: { remote: fixture.remote } },
-            runGit: (args) => {
+            runGit: (args) => git(args),
+            // Git in the clone, as another uid would run it.
+            runCloneGit: (args, opts = {}) => {
                 calls.push(args);
-                return git(args, args.includes("clone") ? { env: knob } : {});
+                return git(args, { env: { ...opts.env, ...(args.includes("clone") ? knob : {}) } });
             },
         });
         base = await service.listen(0);

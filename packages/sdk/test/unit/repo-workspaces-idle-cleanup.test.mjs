@@ -210,9 +210,9 @@ describe("repo service: idle cleanup", () => {
         cleanups.push(() => { delete process.env.PS_TEST_SERVICE_ONLY; });
         const statusEnvs = [];
         const svc = await serviceFor(fx, {
-            runGit: (args, opts = {}) => {
+            runCloneGit: (args, opts = {}) => {
                 if (args.includes("status")) statusEnvs.push(opts.env);
-                return git(args);
+                return git(args, { env: opts.env });
             },
         });
         const clone = (await svc.call("POST", "/v1/clones", { rootSessionId: "tree-a", repo: "app" })).body.path;
@@ -231,10 +231,10 @@ describe("repo service: idle cleanup", () => {
         const marker = path.join(fx.root, "markers", "filter-ran-unread");
         let statuses = 0;
         const svc = await serviceFor(fx, {
-            runGit: (args) => {
+            runCloneGit: (args, opts = {}) => {
                 if (args.includes("--list")) return Promise.reject(new Error("the configuration could not be read"));
                 if (args.includes("status")) statuses += 1;
-                return git(args);
+                return git(args, { env: opts.env });
             },
         });
         const clone = (await svc.call("POST", "/v1/clones", { rootSessionId: "tree-a", repo: "app" })).body.path;
@@ -252,7 +252,8 @@ describe("repo service: idle cleanup", () => {
         { skip: GIT_BEFORE_2_44 && "GIT_NO_LAZY_FETCH needs git 2.44 or later" }, async () => {
             const fx = await fixture();
             const marker = path.join(fx.root, "markers", "lazy-fetch-ran");
-            const svc = await serviceFor(fx, { runGit: (args, opts = {}) => git(args, { env: opts.env }) });
+            // The service's own runner for git in the clone: the clone uid's fixed environment.
+            const svc = await serviceFor(fx);
             const clone = (await svc.call("POST", "/v1/clones", { rootSessionId: "tree-a", repo: "app" })).body.path;
             // The session commits, deletes that commit's object, and names a promisor
             // remote whose transport runs a command.
@@ -338,12 +339,12 @@ describe("repo service: idle cleanup", () => {
         let cloneReached = null;
         const reachedStatus = new Promise((resolve) => { reached = resolve; });
         const svc = await serviceFor(fx, {
-            runGit: async (args) => {
+            runCloneGit: async (args, opts = {}) => {
                 // Hold the removal inside its look at the clone.
                 if (hold && args.includes("status")) { reached(); await hold; }
                 // Hold a restore inside its clone step.
                 if (holdClone && args[0] === "clone") { cloneReached?.(); await holdClone; }
-                return git(args);
+                return git(args, { env: opts.env });
             },
         });
         await svc.call("POST", "/v1/clones", { rootSessionId: "tree-a", repo: "app" });
@@ -395,7 +396,7 @@ describe("repo service: idle cleanup", () => {
         const fx = await fixture();
         let failClone = false;
         const svc = await serviceFor(fx, {
-            runGit: async (args) => {
+            runCloneGit: async (args, opts = {}) => {
                 if (failClone && args[0] === "clone") {
                     failClone = false;
                     const target = args.at(-1);
@@ -403,7 +404,7 @@ describe("repo service: idle cleanup", () => {
                     fs.writeFileSync(path.join(target, "partial"), "");
                     throw new Error("the network went away");
                 }
-                return git(args);
+                return git(args, { env: opts.env });
             },
         });
         await svc.call("POST", "/v1/clones", { rootSessionId: "tree-a", repo: "app" });

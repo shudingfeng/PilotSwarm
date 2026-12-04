@@ -157,6 +157,33 @@ describe("push gateway: clone credentials and push tokens (4.1 to 4.3)", () => {
         assert.equal(await git(["-C", clones.direct, "remote", "get-url", "origin"]), "https://example.com/team/direct.git");
     });
 
+    it("writes a credential as the clone uid with none of the service's environment", {
+        skip: (process.platform !== "linux" || process.getuid?.() === 0) && "needs a Unix uid other than root",
+    }, async () => {
+        const fx = await fixture();
+        // Any node process that inherits the service's environment loads this file, which leaves a mark.
+        const marker = path.join(scratch("ps-gw-env-mark-"), "loaded");
+        const preload = path.join(scratch("ps-gw-env-preload-"), "preload.cjs");
+        fs.writeFileSync(preload, `require("node:fs").appendFileSync(${JSON.stringify(marker)}, "loaded\\n");\n`);
+        const own = await startService({
+            root: scratch("ps-gw-env-"),
+            repos: { app: { remote: "https://example.com/team/app.git", upstream: fx.remote, gateway: true } },
+            cloneUid: process.getuid(),
+        });
+        const saved = process.env.NODE_OPTIONS;
+        process.env.NODE_OPTIONS = `--require ${preload}`;
+        let made;
+        try {
+            made = await own.call("POST", "/v1/clones", { rootSessionId: "tree-env", repo: "app" });
+        } finally {
+            if (saved === undefined) delete process.env.NODE_OPTIONS;
+            else process.env.NODE_OPTIONS = saved;
+        }
+        assert.equal(made.status, 200, JSON.stringify(made.body));
+        assert.match(credentialOf(made.body.path), /^[A-Za-z0-9_-]{43}$/);
+        assert.equal(fs.existsSync(marker), false, "the credential writer got none of the service's environment");
+    });
+
     it("gives a push token for the clone's own repo only, never an upstream token for a gateway repo", async () => {
         const appSecret = credentialOf(clones.app);
         const missing = await tokenAsk(svc, "git/app.git");
@@ -691,8 +718,8 @@ describe("push gateway: compatibility (4.7)", () => {
         let swapWhileMoving = null;
         const rollback = await startService({
             root, stateFile, repos: repos(false), mintToken,
-            runGit: async (args) => {
-                const out = await git(args);
+            runCloneGit: async (args, opts = {}) => {
+                const out = await git(args, { env: opts.env });
                 if (swapWhileMoving && args[1] === swapWhileMoving && args.includes("set-url")) {
                     fs.renameSync(path.join(swapWhileMoving, ".git"), path.join(swapWhileMoving, ".git.real"));
                     fs.symlinkSync(path.join(swapWhileMoving, ".git.real"), path.join(swapWhileMoving, ".git"));

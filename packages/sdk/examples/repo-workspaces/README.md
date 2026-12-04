@@ -683,8 +683,10 @@ configures is switched off for the status (a clone whose configuration
 cannot be read first, or whose driver name has an `=`, gets no dirty check),
 submodules are not looked into, the file system monitor stays off, and a
 missing object is never fetched (`GIT_NO_LAZY_FETCH`, git 2.44 or later).
-That git gets a fixed environment: `PATH`, no home, no global or system git
-configuration.
+Every command the service runs on a clone, git or not, runs as the clone's
+uid with a fixed environment: `PATH`, no home, no global or system git
+configuration. Git there never goes through the deployment's `runGit`,
+which may add credentials.
 
 Where to look afterwards:
 

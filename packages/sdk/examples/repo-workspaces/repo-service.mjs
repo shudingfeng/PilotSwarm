@@ -465,7 +465,9 @@ export function removeStaleGitLocks(clonePath) {
  * @param {(entry: object) => void} [options.log]  one call per clone event; by default one
  *        JSON line on stdout, which the cluster's log collector keeps
  * @param {() => number} [options.now]
- * @param {Function} [options.runGit]
+ * @param {Function} [options.runGit]    the service's own git: mirrors and gateway repositories
+ * @param {Function} [options.runCloneGit]  tests only: git in a session clone, which by default
+ *        runs as `cloneUid` with a fixed environment and never through `runGit`
  * @param {boolean} [options.gateway]     the push gateway for every repo with a real remote (not
  *        sandboxes); a repo's own `gateway: true` turns it on for that repo only. Off by default.
  * @param {string} [options.gatewayBranchPrefix]  the branches gateway pushes may update, under
@@ -499,11 +501,11 @@ export function createRepoService(options) {
         throw new Error("operateOnClonesAsOwner requires a non-root cloneUid");
     }
     const cloneFsUid = options.operateOnClonesAsOwner ? options.cloneUid : undefined;
-    // Worktree-configured Git filters can execute as the clone owner. Git run
-    // in a clone, in every mode, inherits neither writer credentials nor the
-    // service's system/global Git configuration, and never fetches a missing
-    // object: a session-configured promisor remote names a command to run
-    // (git 2.44 or later honours GIT_NO_LAZY_FETCH).
+    // Worktree-configured Git filters can execute as the clone owner. Every
+    // command run on a clone, in every mode, inherits neither writer
+    // credentials nor the service's system/global Git configuration, and git
+    // there never fetches a missing object: a session-configured promisor
+    // remote names a command to run (git 2.44 or later honours GIT_NO_LAZY_FETCH).
     const cloneEnv = {
         PATH: process.env.PATH ?? "/usr/bin:/bin",
         HOME: "/nonexistent",
@@ -513,9 +515,8 @@ export function createRepoService(options) {
         GIT_NO_LAZY_FETCH: "1",
         ...(process.env.SYSTEMROOT ? { SYSTEMROOT: process.env.SYSTEMROOT } : {}),
     };
-    const cloneFsEnv = cloneFsUid === undefined ? undefined : cloneEnv;
     const cloneCommand = (command, args, extra) =>
-        runAs(command, args, { ...extra, uid: options.cloneUid, env: cloneFsEnv });
+        runAs(command, args, { ...extra, uid: options.cloneUid, env: cloneEnv });
     // Never use service privileges to change a worker-controlled clone path.
     const removeCheckout = (target) => cloneFsUid === undefined
         ? fs.promises.rm(target, { recursive: true, force: true })
@@ -570,8 +571,11 @@ export function createRepoService(options) {
     const entryTtlMs = options.entryTtlMs ?? DEFAULT_ENTRY_TTL_MS;
     const now = options.now ?? (() => Date.now());
     const runGit = options.runGit ?? defaultRunGit;
-    const cloneGit = (args, extra) => runGit(args, {
-        uid: options.cloneUid, ...extra, env: cloneEnv,
+    // Git in a clone runs as the clone's uid with cloneEnv (plus what a call
+    // adds), never through the deployment's runGit, which may add credentials.
+    const runCloneGit = options.runCloneGit ?? defaultRunGit;
+    const cloneGit = (args, { env, ...extra } = {}) => runCloneGit(args, {
+        ...extra, uid: options.cloneUid, env: { ...cloneEnv, ...env },
     });
     const isWorkerAlive = options.isWorkerAlive ?? (() => true);
     const stateFile = options.stateFile ?? null;
