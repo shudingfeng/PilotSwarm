@@ -16,6 +16,7 @@ import { createRepoService, createRepoServiceFromEnv } from "../../examples/repo
 import {
     GATEWAY_PRE_RECEIVE_MESSAGES as MESSAGES,
     azureDevOpsOrganization,
+    branchFallback,
     branchName,
     canonicalRepoUrl,
     createHookServer,
@@ -122,6 +123,7 @@ describe("push gateway: repository URLs and forward outcomes", () => {
     });
 
     it("takes branch prefixes and pull request targets as plain branch names only", () => {
+        for (const none of [undefined, "", "  "]) assert.equal(parseGatewayBranchPrefix(none), "", "no prefix: any branch but the protected ones");
         assert.equal(parseGatewayBranchPrefix("dev/team-a/"), "dev/team-a/");
         for (const bad of ["agent", "/agent/", "a..b/", "agent.lock/", "agent//"]) assert.throws(() => parseGatewayBranchPrefix(bad), /ending with "\/"/, bad);
         assert.deepEqual(parsePrTargets(["main", "refs/heads/release/1", "main"]), ["main", "release/1"]);
@@ -322,6 +324,7 @@ describe("push gateway: forwarding (4.4) and pull requests (4.5)", () => {
     let root;
     let clone;
     let topic;
+    let automation;
     const pullRequests = [];
     const active = new Map();
     const push = (dir, ...args) => tryGit(["-C", dir, "push", ...args], { env: svc.env });
@@ -350,7 +353,7 @@ describe("push gateway: forwarding (4.4) and pull requests (4.5)", () => {
         topic = await commitIn(clone, "topic.txt");
     });
 
-    it("forwards one branch under the prefix to the upstream, records it, and brings it into the mirror", async () => {
+    it("forwards one branch to the upstream, records it, and brings it into the mirror", async () => {
         const pushed = await push(clone, "origin", "HEAD:refs/heads/agent/topic");
         assert.equal(pushed.ok, true, pushed.stderr);
         assert.ok(pushed.stderr.includes(`${MESSAGES.forwarded}: refs/heads/agent/topic`), pushed.stderr);
@@ -363,12 +366,13 @@ describe("push gateway: forwarding (4.4) and pull requests (4.5)", () => {
             [{ cloneId: "sessions/tree-1/app", rootSessionId: "tree-1", repo: "app", ref: "refs/heads/agent/topic", sha: topic }]);
     });
 
-    it("refuses other prefixes, protected branches, several refs at once and deletions before anything leaves", async () => {
+    it("refuses protected branches in any letter case, a tag, several refs at once and deletions before anything leaves", async () => {
         const before = await git(["-C", upstream, "for-each-ref"]);
         for (const [args, message] of [
-            [["origin", "HEAD:refs/heads/feature/x"], MESSAGES.outsidePrefix],
             [["origin", "HEAD:refs/heads/main"], MESSAGES.protectedBranch],
+            [["origin", "HEAD:refs/heads/Master"], MESSAGES.protectedBranch],
             [["origin", "HEAD:refs/heads/release/2"], MESSAGES.protectedBranch],
+            [["origin", "HEAD:refs/tags/v1"], MESSAGES.notBranch],
             [["origin", "HEAD:refs/heads/agent/a", "HEAD:refs/heads/agent/b"], MESSAGES.multipleRefs],
             [["origin", "--delete", "agent/topic"], MESSAGES.deletion],
             // Around the service, straight into the gateway repository: its hook takes nothing.
@@ -383,22 +387,78 @@ describe("push gateway: forwarding (4.4) and pull requests (4.5)", () => {
         assert.deepEqual(svc.service.state().gatewayIntents, []);
     });
 
+    it("tells a session refused a protected branch to ask the person, then go through a pull request", async () => {
+        const refused = await push(clone, "origin", "HEAD:refs/heads/main");
+        assert.equal(refused.ok, false);
+        for (const line of [`${MESSAGES.protectedBranch}: refs/heads/main`, ...branchFallback("main")]) {
+            assert.ok(refused.stderr.includes(line), `${line}\n${refused.stderr}`);
+        }
+        assert.match(refused.stderr, /Ask the person first/);
+    });
+
     it("passes the upstream's refusal back, also of a forced push the gateway itself would take", async () => {
         const blocked = await push(clone, "origin", "HEAD:refs/heads/agent/blocked-1");
         assert.equal(blocked.ok, false);
         assert.ok(blocked.stderr.includes(`${MESSAGES.upstreamRejected}: refs/heads/agent/blocked-1 [remote rejected]`), blocked.stderr);
         assert.match(blocked.stderr, /upstream: upstream-policy: refs\/heads\/agent\/blocked-1 is not allowed/);
+        // A policy's refusal: the way on is a pull request, with the person's consent.
+        for (const line of branchFallback("agent/blocked-1")) assert.ok(blocked.stderr.includes(line), `${line}\n${blocked.stderr}`);
 
         await git(["-C", clone, "reset", "-q", "--hard", "HEAD~1"]);
         await commitIn(clone, "rewritten.txt");
         const forced = await push(clone, "--force", "origin", "HEAD:refs/heads/agent/topic");
         assert.equal(forced.ok, false);
         assert.ok(forced.stderr.includes(`${MESSAGES.upstreamRejected}: refs/heads/agent/topic [rejected]`), forced.stderr);
+        assert.ok(forced.stderr.includes(MESSAGES.branchMoved), forced.stderr);
+        assert.doesNotMatch(forced.stderr, /Ask the person first/, "not a fast-forward is the session's own to sort out");
         assert.equal(await git(["-C", upstream, "rev-parse", "refs/heads/agent/topic"]), topic, "never forced upstream");
         assert.equal((await tryGit(["-C", upstream, "rev-parse", "--verify", "-q", "refs/heads/agent/blocked-1"])).ok, false);
         assert.deepEqual(svc.service.state().gatewayForwards.map((record) => record.sha), [topic], "nothing new is recorded");
         assert.deepEqual(svc.service.state().gatewayIntents, []);
         await git(["-C", clone, "reset", "-q", "--hard", topic]);
+    });
+
+    it("takes a fast-forward commit onto a branch someone else made, as a developer's push would", async () => {
+        // An automation opens a branch of its own in the repository, around the gateway.
+        automation = path.join(scratch("ps-gw-fwd-auto-"), "work");
+        await git(["clone", "-q", upstream, automation]);
+        await git(["-C", automation, "switch", "-q", "-c", "automation/update"]);
+        const theirs = await commitIn(automation, "automation.txt");
+        await git(["-C", automation, "push", "-q", "origin", "HEAD:refs/heads/automation/update"]);
+        await svc.service.refresh();
+        const fetched = await tryGit(["-C", clone, "fetch", "-q", "origin"], { env: svc.env });
+        assert.equal(fetched.ok, true, fetched.stderr);
+        await git(["-C", clone, "switch", "-q", "-c", "automation/update", "origin/automation/update"]);
+        const correction = await commitIn(clone, "correction.txt");
+        const pushed = await push(clone, "origin", "HEAD:refs/heads/automation/update");
+        assert.equal(pushed.ok, true, pushed.stderr);
+        assert.ok(pushed.stderr.includes(`${MESSAGES.forwarded}: refs/heads/automation/update`), pushed.stderr);
+        assert.deepEqual([await git(["-C", upstream, "rev-parse", "refs/heads/automation/update"]),
+            await git(["-C", upstream, "rev-parse", "refs/heads/automation/update~1"])], [correction, theirs]);
+        assert.equal(svc.service.state().gatewayForwards.find((record) => record.ref === "refs/heads/automation/update")?.cloneId, "sessions/tree-1/app");
+    });
+
+    it("brings a branch the upstream refused as not a fast-forward into the mirror and the gateway, for the session's next fetch", async () => {
+        // The automation adds to its branch again; the session's next commit is not on top of it.
+        await git(["-C", automation, "pull", "-q", "--ff-only", "origin", "automation/update"]);
+        const theirs = await commitIn(automation, "automation-2.txt");
+        await git(["-C", automation, "push", "-q", "origin", "HEAD:refs/heads/automation/update"]);
+        await commitIn(clone, "correction-2.txt");
+        const refused = await push(clone, "origin", "HEAD:refs/heads/automation/update");
+        assert.equal(refused.ok, false);
+        assert.ok(refused.stderr.includes(`${MESSAGES.upstreamRejected}: refs/heads/automation/update [rejected]`), refused.stderr);
+        assert.ok(refused.stderr.includes(MESSAGES.branchMoved), refused.stderr);
+        for (const repo of [path.join(root, "repos", "app.git"), path.join(root, "gateways", "app.git")]) {
+            assert.equal(await git(["-C", repo, "rev-parse", "refs/heads/automation/update"]), theirs, repo);
+        }
+        const fetched = await tryGit(["-C", clone, "fetch", "-q", "origin"], { env: svc.env });
+        assert.equal(fetched.ok, true, fetched.stderr);
+        assert.equal(await git(["-C", clone, "rev-parse", "origin/automation/update"]), theirs, "the session's next fetch has the new tip");
+        await git(["-C", clone, "rebase", "-q", "origin/automation/update"]);
+        const pushed = await push(clone, "origin", "HEAD:refs/heads/automation/update");
+        assert.equal(pushed.ok, true, pushed.stderr);
+        assert.equal(await git(["-C", upstream, "rev-parse", "refs/heads/automation/update~1"]), theirs);
+        await git(["-C", clone, "switch", "-q", "agent/topic"]);
     });
 
     it("opens a pull request only from the clone's own pushed branch that is still the upstream's tip, to an allowed target, once", async () => {
@@ -465,6 +525,72 @@ describe("push gateway: forwarding (4.4) and pull requests (4.5)", () => {
         assert.equal(await git(["-C", gateway, "rev-parse", "refs/heads/agent/upstream-only"]), topic);
         assert.equal((await tryGit(["-C", gateway, "rev-parse", "--verify", "-q", "refs/heads/agent/other"])).ok, false);
         assert.equal(await git(["-C", gateway, "rev-parse", "refs/heads/agent/topic"]), await git(["-C", upstream, "rev-parse", "refs/heads/agent/topic"]));
+    });
+});
+
+describe("push gateway: a developer's branches (any branch but the protected ones)", () => {
+    let svc;
+    let upstream;
+    let root;
+    let clone;
+    const push = (dir, ...args) => tryGit(["-C", dir, "push", ...args], { env: svc.env });
+    /** A bare upstream whose default branch is trunk. */
+    const trunkUpstream = async (fx, dir) => {
+        const target = await upstreamRepo(fx, dir, "app.git");
+        await git(["-C", target, "branch", "trunk", "main"]);
+        await git(["-C", target, "symbolic-ref", "HEAD", "refs/heads/trunk"]);
+        return target;
+    };
+    before(async () => {
+        const fx = await fixture();
+        root = scratch("ps-gw-dev-");
+        upstream = await trunkUpstream(fx, scratch("ps-gw-dev-up-"));
+        svc = await startService({
+            root,
+            stateFile: path.join(scratch("ps-gw-dev-state-"), "state.json"),
+            repos: { app: { remote: upstream, gateway: true } },
+            forwardPush: (request) => request.run(request.args, ISOLATED),
+        });
+        clone = (await svc.call("POST", "/v1/clones", { rootSessionId: "tree-dev", repo: "app" })).body.path;
+        await commitIn(clone, "dev.txt");
+    });
+
+    it("refuses the repo's default branch, also one not named main, and every push while the mirror's HEAD names no branch", async () => {
+        for (const ref of ["refs/heads/trunk", "refs/heads/Trunk"]) {
+            const refused = await push(clone, "origin", `HEAD:${ref}`);
+            assert.equal(refused.ok, false, ref);
+            assert.ok(refused.stderr.includes(`${MESSAGES.defaultBranch}: ${ref}`), refused.stderr);
+        }
+        const mirror = path.join(root, "repos", "app.git");
+        await git(["-C", mirror, "update-ref", "--no-deref", "HEAD", await git(["-C", mirror, "rev-parse", "HEAD"])]);
+        const unknown = await push(clone, "origin", "HEAD:refs/heads/feature/x");
+        assert.equal(unknown.ok, false);
+        assert.ok(unknown.stderr.includes(`${MESSAGES.defaultBranchUnknown}: refs/heads/feature/x`), unknown.stderr);
+        assert.ok(svc.events.some((entry) => entry.event === "gateway.default_branch_unknown"));
+        await git(["-C", mirror, "symbolic-ref", "HEAD", "refs/heads/trunk"]);
+        const pushed = await push(clone, "origin", "HEAD:refs/heads/feature/x");
+        assert.equal(pushed.ok, true, pushed.stderr);
+        assert.equal(await git(["-C", upstream, "rev-parse", "refs/heads/feature/x"]), await git(["-C", clone, "rev-parse", "HEAD"]));
+        assert.equal(await git(["-C", upstream, "rev-parse", "refs/heads/trunk"]), await git(["-C", upstream, "rev-parse", "refs/heads/main"]));
+    });
+
+    it("keeps a deployment's branch prefix as a limit, and says how to change a branch outside it", async () => {
+        const fx = await fixture();
+        const limited = await startService({
+            root: scratch("ps-gw-prefix-"),
+            repos: { app: { remote: await trunkUpstream(fx, scratch("ps-gw-prefix-up-")), gateway: true } },
+            gatewayBranchPrefix: "agent/",
+            forwardPush: (request) => request.run(request.args, ISOLATED),
+        });
+        const work = (await limited.call("POST", "/v1/clones", { rootSessionId: "tree-prefix", repo: "app" })).body.path;
+        await commitIn(work, "prefix.txt");
+        const outside = await tryGit(["-C", work, "push", "origin", "HEAD:refs/heads/feature/x"], { env: limited.env });
+        assert.equal(outside.ok, false);
+        for (const line of [`${MESSAGES.outsidePrefix} (agent/...): refs/heads/feature/x`, ...branchFallback("feature/x", "agent/")]) {
+            assert.ok(outside.stderr.includes(line), `${line}\n${outside.stderr}`);
+        }
+        const inside = await tryGit(["-C", work, "push", "origin", "HEAD:refs/heads/agent/x"], { env: limited.env });
+        assert.equal(inside.ok, true, inside.stderr);
     });
 });
 
@@ -848,6 +974,7 @@ describe("push gateway: compatibility (4.7)", () => {
             [{ publicUrl: undefined, repos: { app: { remote, gateway: true } } }, /needs publicUrl/],
             [{ publicUrl: undefined, gateway: true }, /needs publicUrl/],
         ]) assert.throws(() => make(extra), message, JSON.stringify(extra));
+        assert.doesNotThrow(() => make({ gatewayBranchPrefix: "" }), "an empty prefix: any branch but the protected ones");
         const env = {
             REPO_SERVICE_ROOT: root,
             REPO_SERVICE_STATE_FILE: path.join(root, "state.json"),

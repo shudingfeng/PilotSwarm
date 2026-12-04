@@ -60,7 +60,8 @@ export function createRepoTools({ serviceUrl, getCatalog }) {
                 + "token in the URL). The first mirror of a large repo can take minutes: on status \"mirroring\", call "
                 + "add_repo again with the same arguments to keep waiting. An added repo's clones push to a sandbox "
                 + "remote, never to the URL, unless the deployment runs the push gateway (the repo then shows "
-                + "gateway: true and pushes reach the URL through the repo service, for gateway-prefix branches only); "
+                + "gateway: true and pushes reach the URL through the repo service, to any branch but its default "
+                + "branch, main, master and release/*); "
                 + "its agents, skills and instructions are not loaded.",
             parameters: {
                 type: "object",

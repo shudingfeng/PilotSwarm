@@ -82,6 +82,7 @@ import {
     GATEWAY_PRE_RECEIVE_MESSAGES,
     azureDevOpsOrganization,
     azureDevOpsRewrites,
+    branchFallback,
     branchName,
     canonicalRepoUrl,
     createGatewayRemotes,
@@ -127,6 +128,8 @@ const CREDENTIAL_KEY = /^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$/;
 const RESERVED_REPO = /^(?:__proto__|prototype|constructor|con|prn|aux|nul|com[0-9]|lpt[0-9])(?:\.|$)/i;
 const SHA = /^(?:[a-f0-9]{40}|[a-f0-9]{64})$/;
 const SHA_HASH = /^[a-f0-9]{64}$/;
+/** Branches no gateway push may update, in any letter case; nor may one update the repo's default branch. */
+const PROTECTED_BRANCH = /^(?:main|master|release\/.+)$/i;
 /** Gateway adds (first use) stop once the repository volume is this full, in percent. */
 export const DEFAULT_REGISTER_VOLUME_PERCENT = 80;
 /** How many forwarded-push records the state keeps (the newest per branch). */
@@ -490,8 +493,9 @@ export function removeStaleGitLocks(clonePath) {
  *        createRepoServiceFromEnv and createManagedRepoService never pass it on.
  * @param {boolean} [options.gateway]     the push gateway for every repo with a real remote (not
  *        sandboxes); a repo's own `gateway: true` turns it on for that repo only. Off by default.
- * @param {string} [options.gatewayBranchPrefix]  the branches gateway pushes may update, under
- *        refs/heads/ (default "agent/")
+ * @param {string} [options.gatewayBranchPrefix]  a deployment's limit on the branches gateway pushes
+ *        may update, under refs/heads/, such as "agent/" (default "": any branch but the repo's
+ *        default branch, main, master and release/*)
  * @param {string} [options.gatewaysDir]   where gateway repositories live (default: next to the
  *        sandbox remotes, in "gateways")
  * @param {number} [options.gatewayForwardTimeoutMs]  the longest one forward may take (default 10 minutes)
@@ -1180,13 +1184,38 @@ export function createRepoService(options) {
         return null;
     }
 
-    /** Brings a forwarded branch into the mirror, so the gateway's refs, which follow the mirror, keep it. */
+    /** Brings a forwarded branch into the mirror, so the gateway's refs, which follow the mirror, keep it. True when fetched. */
     async function fetchIntoMirror(repo, ref) {
         try {
             await upstreamGit(["-C", mirrorPath(repo), "fetch", "-q", "origin", `+${ref}:${ref}`], { env: networkGitEnv(), timeoutMs: gatewayForwardTimeoutMs });
+            return true;
         } catch (error) {
             emit("gateway.mirror_fetch_failed", { repo, ref, message: gitSaid(error) });
+            return false;
         }
+    }
+
+    /**
+     * Fetches one branch from the repository into the mirror, then into the
+     * gateway repository, where a session's next fetch finds it. True when
+     * both have it now.
+     */
+    async function refetchBranch(repo, ref) {
+        if (!await fetchIntoMirror(repo, ref)) return false;
+        try {
+            await gateways().syncRef(repo, mirrorPath(repo), ref);
+            return true;
+        } catch (error) {
+            emit("gateway.ref_sync_failed", { repo, ref, message: gitSaid(error) });
+            return false;
+        }
+    }
+
+    /** The repo's default branch as its mirror's HEAD names it; throws when HEAD names no branch. */
+    async function defaultBranchName(repo) {
+        const ref = await runGit(["-C", mirrorPath(repo), "symbolic-ref", "-q", "HEAD"], { timeoutMs: INSPECT_TIMEOUT_MS });
+        if (!ref.startsWith("refs/heads/") || ref.length === "refs/heads/".length) throw new Error("the mirror's HEAD names no branch");
+        return ref.slice("refs/heads/".length);
     }
 
     /** The newest forward of a repo's branch. */
@@ -1282,8 +1311,11 @@ export function createRepoService(options) {
 
     /**
      * Checks a push the gateway's hook hands over, and forwards it: one
-     * branch under the prefix, no deletion, no protected branch. Answers the
-     * hook with { ok, message }.
+     * branch, no deletion, not the repo's default branch nor main, master or
+     * release/* (in any letter case), under the deployment's prefix when it
+     * names one. Any other branch is the session's to name, also one someone
+     * else made; the upstream takes fast-forwards only. Answers the hook with
+     * { ok, message }.
      */
     async function receiveGatewayPush(body, key) {
         const messages = GATEWAY_PRE_RECEIVE_MESSAGES;
@@ -1298,10 +1330,21 @@ export function createRepoService(options) {
             return { ok: false, message: `${messages.notThroughService}: malformed ref update` };
         }
         if (/^0+$/.test(newSha)) return { ok: false, message: `${messages.deletion}: ${ref}` };
-        if (/^refs\/heads\/(?:main|master|release\/.+)$/.test(ref)) return { ok: false, message: `${messages.protectedBranch}: ${ref}` };
-        if (!ref.startsWith(`refs/heads/${gatewayBranchPrefix}`) || branchName(ref) === null) {
-            return { ok: false, message: `${messages.outsidePrefix} (refs/heads/${gatewayBranchPrefix}...): ${ref}` };
+        const branch = ref.startsWith("refs/heads/") ? branchName(ref) : null;
+        if (branch === null) return { ok: false, message: `${messages.notBranch}: ${ref}` };
+        // A branch this session may not push to takes changes through a pull request, with the person's consent.
+        const refused = (message) => ({ ok: false, message: [`${message}: ${ref}`, ...branchFallback(branch, gatewayBranchPrefix)].join("\n") });
+        if (PROTECTED_BRANCH.test(branch)) return refused(messages.protectedBranch);
+        if (!branch.startsWith(gatewayBranchPrefix)) return refused(`${messages.outsidePrefix} (${gatewayBranchPrefix}...)`);
+        // Read at each push: a mirror whose HEAD names no branch lets no push through.
+        let head;
+        try {
+            head = await defaultBranchName(context.repo);
+        } catch (error) {
+            emit("gateway.default_branch_unknown", { repo: context.repo, ref, message: error?.stderr ? gitSaid(error) : String(error?.message ?? error) });
+            return { ok: false, message: `${messages.defaultBranchUnknown}: ${ref}` };
         }
+        if (head.toLowerCase() === branch.toLowerCase()) return refused(messages.defaultBranch);
         const quarantine = quarantineEnv(context.repo, body.quarantine);
         if (!quarantine) return { ok: false, message: `${messages.notThroughService}: the pushed objects are not in this repo's quarantine` };
         return withRefLock(`${context.repo}\n${ref}`, () => forwardGatewayPush(context, config, { ref, old: oldSha, new: newSha }, quarantine));
@@ -1325,10 +1368,15 @@ export function createRepoService(options) {
             if (outcome.kind === "rejected") {
                 dropIntent(intent.opId);
                 emit("gateway.push_rejected", { ...fields, summary: outcome.summary });
-                return {
-                    ok: false,
-                    message: [`${messages.upstreamRejected}: ${intent.ref} ${outcome.summary}`, ...outcome.messages.map((line) => `upstream: ${line}`)].join("\n"),
-                };
+                const lines = [`${messages.upstreamRejected}: ${intent.ref} ${outcome.summary}`, ...outcome.messages.map((line) => `upstream: ${line}`)];
+                if (/^\[rejected\]/.test(outcome.summary)) {
+                    // Not a fast-forward: the branch has commits the session lacks, which its next fetch then gets.
+                    if (await refetchBranch(repo, intent.ref)) lines.push(messages.branchMoved);
+                } else {
+                    // The upstream's own refusal (a branch policy or a permission): the way on is a pull request.
+                    lines.push(...branchFallback(branchName(intent.ref), gatewayBranchPrefix));
+                }
+                return { ok: false, message: lines.join("\n") };
             }
             if (outcome.kind !== "landed") {
                 // Unclear: the upstream's ref decides.
@@ -2969,7 +3017,8 @@ export function createRepoService(options) {
  *   REPO_SERVICE_GATEWAY     on: every repo with a real remote pushes through the push gateway,
  *                            and repos added at run time are gateway repos (default off; a repo's
  *                            own "gateway": true turns it on for that repo)
- *   REPO_SERVICE_GATEWAY_BRANCH_PREFIX  the branches gateway pushes may update (default agent/)
+ *   REPO_SERVICE_GATEWAY_BRANCH_PREFIX  a limit on the branches gateway pushes may update, such as
+ *                            agent/ (default: none, any branch but the protected ones)
  *   REPO_SERVICE_GATEWAY_FORWARD_TIMEOUT_S  the longest one forward may take (default 600)
  *   REPO_SERVICE_UPSTREAM_TOKENS    off: POST /v1/token gives out no minted upstream token for
  *                            any repo (default on)

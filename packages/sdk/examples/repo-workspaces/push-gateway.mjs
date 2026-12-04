@@ -26,17 +26,36 @@ export const GATEWAY_PRE_RECEIVE_MESSAGES = Object.freeze({
     notThroughService: "push-gateway: this push did not come through the repo service",
     multipleRefs: "push-gateway: push one branch at a time; the upstream may not take several refs at once",
     deletion: "push-gateway: deleting a branch is not allowed",
+    notBranch: "push-gateway: only a branch with a plain name can be pushed (refs/heads/<name>)",
     protectedBranch: "push-gateway: pushes to a protected branch are not allowed",
+    defaultBranch: "push-gateway: pushes to the repo's default branch are not allowed",
+    defaultBranchUnknown: "push-gateway: the repo's default branch cannot be read now, so no push is taken; try again shortly",
     outsidePrefix: "push-gateway: only branches under the gateway prefix can be pushed",
     upstreamRejected: "push-gateway: the upstream refused the push",
+    branchMoved: "push-gateway: the branch has commits this push does not have; `git fetch origin` brings them now: merge or rebase onto them, then push again",
     notLanded: "push-gateway: the push did not reach the upstream",
     unknown: "push-gateway: the push's outcome at the upstream is not known; it is checked again later",
     notRecorded: "push-gateway: the upstream took the push, but the service could not record it",
     forwarded: "push-gateway: forwarded to the upstream",
 });
 
-/** Branches sessions may push through the gateway when the deployment names no prefix. */
-export const DEFAULT_GATEWAY_BRANCH_PREFIX = "agent/";
+/**
+ * What a session is told when it cannot push to `branch` itself (the gateway
+ * protects it, or the upstream refused the push): ask the person, then go
+ * through a pull request. With a branch prefix, the new branch needs it too.
+ */
+export function branchFallback(branch, prefix = "") {
+    return [
+        `push-gateway: ${branch} takes no direct push from this session. Ask the person first; if they agree:`,
+        `push-gateway:   1. create a new branch from ${branch}${prefix ? ` (its name starting with ${prefix})` : ""},`,
+        "push-gateway:   2. commit there, and push that branch,",
+        `push-gateway:   3. open a pull request from it into ${branch},`,
+        `push-gateway:   4. merge it into ${branch} by asking for auto-complete; ${branch}'s policies still decide.`,
+    ];
+}
+
+/** Branches sessions may push through the gateway when the deployment names no prefix: any, but the protected ones. */
+export const DEFAULT_GATEWAY_BRANCH_PREFIX = "";
 /** The longest a forward may take before the gateway reads the upstream ref to settle it. */
 export const DEFAULT_FORWARD_TIMEOUT_MS = 10 * 60 * 1000;
 /** Where a clone keeps its credential, relative to its git directory. */
@@ -59,11 +78,15 @@ export function branchName(value) {
     return branchSegmentsOk(name) ? name : null;
 }
 
-/** The gateway's branch prefix: branch segments ending with "/", such as "agent/". */
+/**
+ * The gateway's branch prefix: "" (any branch but the protected ones), or
+ * branch segments ending with "/", such as "agent/", as a deployment's limit.
+ */
 export function parseGatewayBranchPrefix(value = DEFAULT_GATEWAY_BRANCH_PREFIX) {
-    const prefix = String(value).trim();
+    const prefix = String(value ?? "").trim();
+    if (prefix === "") return "";
     if (!prefix.endsWith("/") || !branchSegmentsOk(prefix.slice(0, -1))) {
-        throw new Error(`gateway branch prefix "${value}" must be branch name segments ending with "/", for example "agent/"`);
+        throw new Error(`gateway branch prefix "${value}" must be empty (any branch) or branch name segments ending with "/", for example "agent/"`);
     }
     return prefix;
 }
@@ -275,6 +298,13 @@ export function createGatewayRemotes(options) {
         if (head) await options.runGit(["-C", target, "symbolic-ref", "HEAD", head]);
     }
 
+    /** One ref as the mirror has it now, ahead of the next full sync: a branch the service just fetched. */
+    async function syncRef(repo, mirror, ref) {
+        const target = gatewayPath(repo);
+        if (!fs.existsSync(target)) throw new Error(`no gateway repository for ${repo}`);
+        await options.runGit(["-C", target, "fetch", "-q", mirror, `+${ref}:${ref}`]);
+    }
+
     /** Serves one checked smart HTTP request for a gateway repository. */
     function serve(req, res, { repo, rest, user, env, onClose }) {
         serveGitHttp(req, res, {
@@ -287,7 +317,7 @@ export function createGatewayRemotes(options) {
         });
     }
 
-    return { gatewaysDir, gatewayPath, ensure, syncFromMirror, serve };
+    return { gatewaysDir, gatewayPath, ensure, syncFromMirror, syncRef, serve };
 }
 
 /** The most a hook may send: one push's ref updates and its quarantine's location. */

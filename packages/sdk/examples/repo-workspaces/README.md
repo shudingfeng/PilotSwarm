@@ -108,7 +108,9 @@ REPO_SERVICE_CHECKOUT_WORKERS=16            optional: how many processes write a
 REPO_SERVICE_GATEWAY=on                     optional: every repo with a real remote pushes through
                                             the push gateway, and repos added at run time are
                                             gateway repos (default off; see The push gateway)
-REPO_SERVICE_GATEWAY_BRANCH_PREFIX=agent/   optional: the branches gateway pushes may update
+REPO_SERVICE_GATEWAY_BRANCH_PREFIX=agent/   optional: limits gateway pushes to branches under this
+                                            prefix (default: none; any branch but the default
+                                            branch, main, master and release/*)
 REPO_SERVICE_GATEWAY_FORWARD_TIMEOUT_S=600  optional: the longest one forward may take
 REPO_SERVICE_UPSTREAM_TOKENS=off            optional: /v1/token gives out no minted upstream token
                                             for any repo (default on)
@@ -331,9 +333,9 @@ tokens, state and routes are as before.
 
 ```text
 session clone                    repo service (repo pod)                 repository
-  git push origin agent/x  --->  /git/<repo>.git  (push token, this repo)
+  git push origin fix/x    --->  /git/<repo>.git  (push token, this repo)
                                  gateway repo's pre-receive hook
-                                   one branch, under the prefix, no deletion
+                                   one branch, not a protected one, no deletion
                                    intent written to the state file
                                    forwardPush: git push --porcelain <remote> <new>:<ref>  --->
                                    outcome; unclear: read the remote's ref        <---
@@ -392,10 +394,16 @@ reach, with a one-time key bound to the pushing clone. The key travels in a
 header and is checked before the request's body is read; a body over 256 KiB
 is refused unread:
 
-1. A push that updates more than one ref, deletes one, or names a branch
-   outside `refs/heads/<REPO_SERVICE_GATEWAY_BRANCH_PREFIX>` (default
-   `agent/`), `main`, `master` or `release/*` is refused before anything
-   leaves.
+1. Sessions name their branches as a developer does. A push is refused
+   before anything leaves when it updates more than one ref, deletes one,
+   or names anything but a branch, or one of the protected branches: the
+   repo's default branch (its mirror's `HEAD`, read at each push; while it
+   names no branch, no push is taken), `main`, `master` and `release/*`, in
+   any letter case. A deployment may also limit pushes to the branches under
+   `REPO_SERVICE_GATEWAY_BRANCH_PREFIX` (such as `agent/`; unset or empty:
+   no limit). Any other branch can be pushed, also one someone else made,
+   such as an automation's pull request branch: a commit on top of it is a
+   fast-forward, and the upstream takes nothing else.
 2. One forward per repo and branch runs at a time. Its intent
    `{ opId, cloneId, rootSessionId, repo, ref, old, new }` is written to the
    state file first.
@@ -406,7 +414,10 @@ is refused unread:
    objects are in quarantine, and the upstream refuses what is not a
    fast-forward.
 4. A definite refusal (`[rejected]`, `[remote rejected]`) fails the push
-   with the upstream's own messages and keeps nothing.
+   with the upstream's own messages and keeps nothing. Not a fast-forward
+   (`[rejected]`): the branch is fetched into the mirror and the gateway
+   repository first, so the session's next `git fetch` brings the commits
+   its push did not have, to merge or rebase onto.
 5. A timeout (`REPO_SERVICE_GATEWAY_FORWARD_TIMEOUT_S`, 10 minutes) or any
    unclear outcome reads the remote's ref: when it holds the pushed commit
    the push succeeded, otherwise it fails. When the remote cannot be read,
@@ -415,6 +426,18 @@ is refused unread:
 6. A push that landed is recorded `{ cloneId, rootSessionId, repo, ref, sha,
    identity, forwardedAt }` (the newest per branch, at most 5,000) and its
    branch is fetched into the mirror. Pull requests trust these records only.
+
+A push to a branch B the session may not push to itself, refused by the
+gateway (a protected branch, or one outside the prefix) or by the upstream
+for a permission or a policy (`[remote rejected]`), ends with the way on:
+
+```text
+remote: push-gateway: B takes no direct push from this session. Ask the person first; if they agree:
+remote: push-gateway:   1. create a new branch from B,
+remote: push-gateway:   2. commit there, and push that branch,
+remote: push-gateway:   3. open a pull request from it into B,
+remote: push-gateway:   4. merge it into B by asking for auto-complete; B's policies still decide.
+```
 
 The deployment injects the forward. `forwardPush(request)` gets `{ repo,
 url, config, ref, oldSha, newSha, cloneId, args, cwd, env, timeoutMs,
@@ -618,6 +641,12 @@ keep the pod's own credentials away from that uid too:
   credential rebinds or gateway settings changes over a local socket keeps
   that socket root-only: owned by root, mode 0600, in a folder only root can
   enter.
+- **The forwarding identity.** Gateway pushes are not confined to a branch
+  prefix unless `REPO_SERVICE_GATEWAY_BRANCH_PREFIX` names one: a session can
+  update any branch but the protected ones, including branches people and
+  automations push to. The repository's branch policies guard the rest, so
+  the identity `forwardPush` and `createPullRequest` use must not be able to
+  bypass branch policies, force-push or delete branches upstream.
 
 ## What `adopt` does
 
@@ -861,7 +890,10 @@ the push gateway on also needs its
   another credential reference, its refusals, and settling an interrupted
   rebind at the next start.
 - `test/unit/repo-workspaces-gateway.test.mjs`: the push gateway's clone
-  credentials and push tokens, forwarding and its refusals, pull requests,
+  credentials and push tokens, forwarding and its refusals, a developer's
+  branch rules (any branch but the protected ones, a correction on someone
+  else's branch, a branch refused as not a fast-forward fetched for the
+  session, a prefix as a deployment's limit), pull requests,
   adoption with the gateway, changing a repo's gateway settings (and settling
   an interrupted change at the next start), clones following their repo onto
   and off the gateway, and unchanged behaviour without it.
