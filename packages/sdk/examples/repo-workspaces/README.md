@@ -580,6 +580,32 @@ Log lines: `gateway.push_forwarded`, `gateway.push_rejected`,
 `gateway.push_failed`, `gateway.push_unknown`, `gateway.intent_reconciled`,
 `gateway.pull_request` and `clone.submodule_registered`, among others.
 
+### Deployment settings with the gateway on
+
+With the gateway on, the repo service's pod holds the deployment's write
+credentials, while git and other commands on session files run in that same
+pod as the clone uid (1000), on configuration a session wrote. The service
+keeps those processes away from its credentials (a fixed environment, no
+credential on a command line, a key-checked hook port); the deployment must
+keep the pod's own credentials away from that uid too:
+
+- **Workload identity token.** Kubernetes writes the projected service
+  account token that workload identity exchanges with mode 0600 only when
+  every container in the pod has the same `runAsUser`. Otherwise the file is
+  0644, and uid 1000 could read it and exchange it for the write identities.
+  Give every container in the repo service's pod the same `runAsUser`.
+- **Instance metadata.** Deny pods egress to the instance metadata endpoint
+  (169.254.169.254), so no process in them gets a node's identity.
+- **Egress allow-lists.** Let the repo service's pod reach DNS, the identity
+  provider's endpoints (Microsoft Entra ID) and the upstream repository hosts,
+  and nothing else.
+- **Service account token.** Set `automountServiceAccountToken: false` on the
+  pod; the repo service does not call the Kubernetes API.
+- **Operator socket.** An embedding application that takes adoptions,
+  credential rebinds or gateway settings changes over a local socket keeps
+  that socket root-only: owned by root, mode 0600, in a folder only root can
+  enter.
+
 ## What `adopt` does
 
 `adopt` is set per repo, in `REPO_SERVICE_REPOS`, by the deployment. A file in
@@ -807,7 +833,9 @@ What a copy with real repos changes: its repo list and `adopt` per repo, real
 remotes with a token minter that uses the deployment identity, server-side
 branch rules in its git servers instead of the sandbox hook, and the worker
 registry the lease rules read (`isWorkerAlive`). Without `isWorkerAlive`, only
-an entry's age decides. Proposal section 12.2 has the list.
+an entry's age decides. Proposal section 12.2 has the list. A copy that turns
+the push gateway on also needs its
+[deployment settings](#deployment-settings-with-the-gateway-on).
 
 ## Tests
 
