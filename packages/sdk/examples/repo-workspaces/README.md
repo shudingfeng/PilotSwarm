@@ -365,10 +365,12 @@ session clone                    repo service (repo pod)                 reposit
   working. Such a clone need not wait for a lease: its old gateway remote
   answers git with 401 while clones made through the gateway are left, the
   credential helper's token request moves it at once, also when no gateway
-  repo is left, and git fails once with "Run the command again". A clone
-  whose folder or `.git` is a link is not moved (`clone.migrate_failed`); a
-  move that fails is tried again at the next lease (`clone.migrated` when
-  done).
+  repo is left, and git fails once with "Run the command again". While the
+  clone is being made, removed or recovering locks, that request moves
+  nothing and answers `CLONE_BUSY` (409, "run the command again shortly");
+  a removal waits for a move that started first. A clone whose folder or
+  `.git` is a link is not moved (`clone.migrate_failed`); a move that fails
+  is tried again at the next lease (`clone.migrated` when done).
 - `REPO_SERVICE_UPSTREAM_TOKENS=off` refuses minted upstream tokens for
   every repo, so none leaves the service. Sandbox tokens are not upstream
   tokens and are given as before.

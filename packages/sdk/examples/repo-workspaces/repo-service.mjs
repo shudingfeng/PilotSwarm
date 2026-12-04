@@ -1076,13 +1076,18 @@ export function createRepoService(options) {
     /**
      * A clone, or a submodule's child clone, of a repo that left the gateway
      * asks for a token at its old gateway remote: it moves back to the
-     * repository now, as at a lease, and git is told to run again. Any other
-     * credential gets nothing.
+     * repository now, as at a lease, and git is told to run again. Not while
+     * the clone is made, removed or recovering locks: git is told to retry
+     * (a removal waits for a move that started first). Any other credential
+     * gets nothing.
      */
     async function moveLeftClone(repo, cloneCredential) {
         const clone = cloneByCredential(cloneCredential, repo);
         if (!clone) return {};
         const checkout = clone.record.parent ?? clone.cloneId;
+        if (busy.has(checkout) || recoveringLocks.has(checkout)) {
+            throw new ServiceError(409, "CLONE_BUSY", `"${repo}" left the repo service gateway, and this clone is busy now; run the command again shortly`);
+        }
         const record = clones.get(checkout);
         if (record) await migrateClone(checkout, record);
         const moved = clone.record.parent ? !childClones.has(clone.cloneId) : clones.get(checkout) === record && !record?.credentialHash;
@@ -2125,6 +2130,8 @@ export function createRepoService(options) {
     function removeClone(checkout, { reason, idleFor }) {
         if (recoveringLocks.has(checkout)) throw new ServiceError(409, "CLONE_BUSY", `${checkout} is recovering stale Git locks`);
         return exclusive(checkout, "remove", async () => {
+            // A move that started first (at a token request, which holds no lease) finishes before anything goes.
+            await migrations.get(checkout);
             const record = clones.get(checkout);
             if (!record) throw new ServiceError(404, "CLONE_UNKNOWN", `no clone ${checkout}`);
             const live = await liveEntries(checkout);

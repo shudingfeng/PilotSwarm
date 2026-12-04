@@ -696,6 +696,70 @@ describe("push gateway: compatibility (4.7)", () => {
         assert.deepEqual((await tokenAsk(svc, "git/app.git", "not-a-credential")).body, {});
     });
 
+    it("tells git to retry while a clone that left the gateway is busy, and removes a clone only after its move", async () => {
+        const fx = await fixture();
+        const gate = () => {
+            let open;
+            const promise = new Promise((resolve) => { open = resolve; });
+            return { promise, open };
+        };
+        let holdStatus = null;
+        let holdMove = null;
+        let statusReached = () => {};
+        let moveReached = () => {};
+        const svc = await startService({
+            root: scratch("ps-gw-race-"),
+            stateFile: path.join(scratch("ps-gw-race-state-"), "state.json"),
+            repos: { app: { remote: "https://example.com/team/app.git", upstream: fx.remote, gateway: true } },
+            runCloneGit: async (args, opts = {}) => {
+                if (holdStatus && args.includes("status")) { statusReached(); await holdStatus; }
+                if (holdMove && args.includes("remote.origin.url")) { moveReached(); await holdMove; }
+                return git(args, { env: opts.env });
+            },
+        });
+        const make = async (tree) => (await svc.call("POST", "/v1/clones", { rootSessionId: tree, repo: "app" })).body.path;
+        const removing = (tree) => svc.call("DELETE", "/v1/clones", { rootSessionId: tree, repo: "app" });
+        const one = await make("tree-1");
+        const two = await make("tree-2");
+        await svc.service.beginGatewayChange("app", { gateway: false });
+        await svc.service.commitGatewayChange("app", { gateway: false });
+
+        // A removal is under way: the token request moves nothing and tells git to retry.
+        const statusGate = gate();
+        holdStatus = statusGate.promise;
+        const reachedStatus = new Promise((resolve) => { statusReached = resolve; });
+        const removingOne = removing("tree-1");
+        await reachedStatus;
+        const busy = await tokenAsk(svc, "git/app.git", credentialOf(one));
+        holdStatus = null;
+        statusGate.open();
+        assert.deepEqual([busy.status, busy.body.error.code], [409, "CLONE_BUSY"]);
+        assert.match(busy.body.error.message, /run the command again shortly/);
+        assert.equal((await removingOne).body.deleted, true);
+
+        // A move is under way: a removal waits for it.
+        const moveGate = gate();
+        holdMove = moveGate.promise;
+        const reachedMove = new Promise((resolve) => { moveReached = resolve; });
+        const moving = tokenAsk(svc, "git/app.git", credentialOf(two));
+        await reachedMove;
+        const removingTwo = removing("tree-2");
+        let timer;
+        const settled = await Promise.race([
+            removingTwo.then(() => "removed"),
+            new Promise((resolve) => { timer = setTimeout(() => resolve("waiting"), 1500); }),
+        ]).finally(() => clearTimeout(timer));
+        holdMove = null;
+        moveGate.open();
+        assert.equal(settled, "waiting", "the removal waits for the move that started first");
+        const moved = await moving;
+        assert.deepEqual([moved.status, moved.body.error.code], [403, "GATEWAY_LEFT"]);
+        assert.match(moved.body.error.message, /Run the command again/);
+        assert.equal((await removingTwo).body.deleted, true);
+        assert.deepEqual(svc.events.filter((entry) => entry.checkout === "sessions/tree-2/app" && ["clone.migrated", "clone.removed"].includes(entry.event))
+            .map((entry) => entry.event), ["clone.migrated", "clone.removed"]);
+    });
+
     it("checks the gateway settings at start", () => {
         const root = scratch("ps-gw-settings-");
         const remote = "https://example.com/team/app.git";
