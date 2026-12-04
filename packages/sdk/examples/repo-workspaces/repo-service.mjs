@@ -473,15 +473,21 @@ export function createRepoService(options) {
         throw new Error("operateOnClonesAsOwner requires a non-root cloneUid");
     }
     const cloneFsUid = options.operateOnClonesAsOwner ? options.cloneUid : undefined;
-    // Worktree-configured Git filters can execute as the clone owner. Do
-    // not inherit writer credentials or its system/global Git configuration.
-    const cloneFsEnv = cloneFsUid === undefined ? undefined : {
+    // Worktree-configured Git filters can execute as the clone owner. Git run
+    // in a clone, in every mode, inherits neither writer credentials nor the
+    // service's system/global Git configuration, and never fetches a missing
+    // object: a session-configured promisor remote names a command to run
+    // (git 2.44 or later honours GIT_NO_LAZY_FETCH).
+    const cloneEnv = {
         PATH: process.env.PATH ?? "/usr/bin:/bin",
         HOME: "/nonexistent",
         GIT_CONFIG_GLOBAL: "/dev/null",
         GIT_CONFIG_NOSYSTEM: "1",
         GIT_TERMINAL_PROMPT: "0",
+        GIT_NO_LAZY_FETCH: "1",
+        ...(process.env.SYSTEMROOT ? { SYSTEMROOT: process.env.SYSTEMROOT } : {}),
     };
+    const cloneFsEnv = cloneFsUid === undefined ? undefined : cloneEnv;
     const cloneCommand = (command, args, extra) =>
         runAs(command, args, { ...extra, uid: options.cloneUid, env: cloneFsEnv });
     // Never use service privileges to change a worker-controlled clone path.
@@ -536,7 +542,7 @@ export function createRepoService(options) {
     const now = options.now ?? (() => Date.now());
     const runGit = options.runGit ?? defaultRunGit;
     const cloneGit = (args, extra) => runGit(args, {
-        uid: options.cloneUid, ...extra, ...(cloneFsEnv ? { env: cloneFsEnv } : {}),
+        uid: options.cloneUid, ...extra, env: cloneEnv,
     });
     const isWorkerAlive = options.isWorkerAlive ?? (() => true);
     const stateFile = options.stateFile ?? null;
@@ -1332,17 +1338,10 @@ export function createRepoService(options) {
 
     /** A gateway clone's submodules, from .gitmodules at its HEAD, read as the clone's uid: [{ name, path, url }]. */
     async function submodulesAt(folder) {
-        const env = {
-            PATH: process.env.PATH ?? "/usr/bin:/bin",
-            HOME: "/nonexistent",
-            GIT_CONFIG_GLOBAL: "/dev/null",
-            GIT_CONFIG_NOSYSTEM: "1",
-            GIT_TERMINAL_PROMPT: "0",
-        };
         let out;
         try {
             out = await cloneGit(["-C", path.join(root, folder), "-c", "core.fsmonitor=false", "config", "--blob", "HEAD:.gitmodules",
-                "--null", "--get-regexp", "^submodule\\..*\\.(path|url)$"], { env, timeoutMs: INSPECT_TIMEOUT_MS });
+                "--null", "--get-regexp", "^submodule\\..*\\.(path|url)$"], { timeoutMs: INSPECT_TIMEOUT_MS });
         } catch {
             return [];
         }
@@ -1704,8 +1703,18 @@ export function createRepoService(options) {
         facts.branch = (await git(["symbolic-ref", "--short", "-q", "HEAD"]).catch(() => "")) || null;
         facts.head = (await git(["rev-parse", "-q", "--verify", "HEAD^{commit}"]).catch(() => "")) || null;
         try {
-            // --no-optional-locks: looking must not rewrite the index.
-            facts.dirty = (await git(["--no-optional-locks", "-c", "core.fsmonitor=false", "status", "--porcelain", "--untracked-files=normal"])).length > 0;
+            // A filter runs a command its configuration names, and the session
+            // writes that configuration: every driver it defines is switched off
+            // for this status, read first without running anything. A name `-c`
+            // cannot carry (one with "=") stops the look instead.
+            const defined = await git(["config", "--null", "--get-regexp", "^filter\\."]).catch(() => "");
+            const drivers = new Set(String(defined).split("\0").map((item) => /^filter\.(.+)\.[^.\n]+(?:\n|$)/.exec(item)?.[1]).filter(Boolean));
+            if ([...drivers].some((driver) => driver.includes("="))) throw new Error("the clone configures a filter that cannot be switched off");
+            const filtersOff = [...drivers].flatMap((driver) => ["clean=", "smudge=", "process=", "required=false"].flatMap((setting) => ["-c", `filter.${driver}.${setting}`]));
+            // --no-optional-locks: looking must not rewrite the index. Submodules,
+            // with configurations of their own, are not looked into.
+            facts.dirty = (await git(["--no-optional-locks", "-c", "core.fsmonitor=false", ...filtersOff,
+                "status", "--porcelain", "--untracked-files=normal", "--ignore-submodules=all"])).length > 0;
         } catch (error) { errors.push(`status: ${String(error?.message ?? error).slice(0, 200)}`); }
         try {
             facts.unpushedCommits = Number(await git(["rev-list", "--count", "--branches", "--not", "--remotes"]));
