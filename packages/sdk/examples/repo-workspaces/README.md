@@ -164,7 +164,9 @@ const receipt = await service.adoptPreparedRepository("app", {
   remote or upstream cannot be adopted under another alias. A conflicting
   definition, including credentials or adoption flags, is refused even
   while the first call is running (change a credential reference with a
-  [credential rebind](#moving-a-repository-to-another-credential-reference)).
+  [credential rebind](#moving-a-repository-to-another-credential-reference),
+  and the gateway settings with a
+  [gateway settings change](#changing-a-repos-gateway-settings)).
   Exact normalized concurrent retries join
   that call; later retries return its original `{ repo, defaultBranch }`
   receipt without rewriting state. Matching startup-configured repositories
@@ -243,7 +245,8 @@ await service.abortCredentialRebind("app", { credentialKey: "shared-credential" 
 - **Begin** records `{ from, to }` under the name in the state file
   (`credentialRebinds`); the live configuration doesn't change. An exact
   retry returns the recorded rebind; another target while one is pending,
-  or an adoption or addition of the name in progress, is refused. Asking for
+  or an adoption, addition or gateway settings change of the name in
+  progress, is refused. Asking for
   the reference the repository already uses returns `pending: false`
   without writing state. An adoption of a name with a pending rebind is
   refused.
@@ -490,11 +493,56 @@ after a restart, also with the gateway or adding turned off later.
 refused once the repo volume is `REPO_SERVICE_REGISTER_VOLUME_PERCENT` full
 (80 by default).
 
+### Changing a repo's gateway settings
+
+A configured or adopted repo can move onto or off the gateway, or change
+its `prTargets`, without a restart, in the same two phases as a
+[credential rebind](#moving-a-repository-to-another-credential-reference)
+around the embedding application's own configuration update (design rollback:
+the entry's `gateway` off). These are programmatic seams too, not HTTP
+endpoints or agent tools.
+
+```js
+// 1. Record the change; the live configuration doesn't change yet.
+await service.beginGatewayChange("app", { gateway: false });
+// { repo: "app", from: { gateway: true, prTargets: ["main"] }, to: { gateway: false }, pending: true }
+
+// 2. Update the configuration the service starts from, then:
+await service.commitGatewayChange("app", { gateway: false });
+// { repo: "app", gateway: false, changed: true }
+
+// Or, if the configuration update failed:
+await service.abortGatewayChange("app", { gateway: false });
+// { repo: "app", aborted: true }
+```
+
+- The request is the entry's new settings: `gateway` (true or false) and
+  optional `prTargets`; without `prTargets` the default branch is the
+  target. Begin records `{ from, to }` (`gatewayChanges` in the state file).
+  An exact retry joins it; another target, or a credential rebind, adoption
+  or addition of the name meanwhile, is refused. Commit writes the new
+  definition (to `trustedRepositories` for an adopted repo) and removes the
+  record in the same snapshot, then switches the live configuration; abort
+  removes the record. Retries after either write nothing.
+- A restart settles a record left by a crash as it settles a rebind: the
+  startup configuration's settings complete or roll it back, other settings
+  fail startup with `STATE_INVALID`, an adopted repo the configuration omits
+  keeps its trusted settings, and a repo no longer served drops its record.
+- A repo leaving the gateway loses its push tokens at once and gets upstream
+  tokens again, unless `REPO_SERVICE_UPSTREAM_TOKENS=off`: then it gets no
+  token at all, so turn upstream tokens on first.
+- Errors: `BAD_REQUEST` (400); `REPO_UNKNOWN` (404); `REPO_SANDBOX`,
+  `REPO_ADDED` (a repo added at run time keeps the settings it was added
+  with), `GATEWAY_FOR_ALL` (`gateway: false` while `REPO_SERVICE_GATEWAY=on`),
+  `STATE_REQUIRED`, `REPO_BUSY`, `CHANGE_NOT_PENDING` and `STATE_CONFLICT`
+  (409).
+
 ### State and records
 
 The gateway's records share the service's state file and its single-writer
-rules: `childClones`, `gatewayIntents` and `gatewayForwards`, each written
-only once there is one. Credentials and push tokens are never written;
+rules: `childClones`, `gatewayIntents`, `gatewayForwards` and
+`gatewayChanges`, each written only once there is one. Credentials and push
+tokens are never written;
 clone records keep `credentialHash`, which `GET /v1/clones` does not show.
 Log lines: `gateway.push_forwarded`, `gateway.push_rejected`,
 `gateway.push_failed`, `gateway.push_unknown`, `gateway.intent_reconciled`,
@@ -733,7 +781,8 @@ an entry's age decides. Proposal section 12.2 has the list.
   rebind at the next start.
 - `test/unit/repo-workspaces-gateway.test.mjs`: the push gateway's clone
   credentials and push tokens, forwarding and its refusals, pull requests,
-  adoption with the gateway, and unchanged behaviour without it.
+  adoption with the gateway, changing a repo's gateway settings (and settling
+  an interrupted change at the next start), and unchanged behaviour without it.
 - `test/unit/repo-workspaces-gateway-recovery.test.mjs`: unclear and timed-out
   forwards, intents left by a restart, submodules through `repo-submodule`,
   and first-use mirroring in gateway mode.

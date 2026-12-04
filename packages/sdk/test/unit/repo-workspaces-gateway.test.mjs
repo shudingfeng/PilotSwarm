@@ -3,8 +3,9 @@
  * opt-in per repo or for every repo: clone credentials (4.1), push tokens
  * bound to the clone's repo (4.2, 4.3), forwarding a session's push to a
  * local upstream through the gateway's pre-receive hook (4.4), the pull
- * request endpoint (4.5), and the default behaviour without the gateway
- * (4.7). Local bare repositories and stub hooks only.
+ * request endpoint (4.5), the default behaviour without the gateway, and a
+ * repository moving onto or off the gateway (4.7). Local bare repositories
+ * and stub hooks only.
  */
 import { describe, it, before, after } from "node:test";
 import assert from "node:assert/strict";
@@ -28,6 +29,22 @@ import {
 } from "../helpers/push-gateway-fixture.mjs";
 
 after(runCleanups);
+
+/** A mirror in `root` as an embedding application prepares it for adoption, its origin `remote`. */
+async function preparedMirror(fx, root, remote) {
+    const preparer = createRepoService({ root, repos: { app: { remote: fx.remote } }, runGit: (args) => git(args), log: () => {} });
+    try { await preparer.prepare(); } finally { await preparer.close(); }
+    await git(["-C", path.join(root, "repos", "app.git"), "remote", "set-url", "origin", remote]);
+}
+
+/** The status of a gateway repo's info/refs, with a push token or without. */
+async function infoRefs(svc, repo, password) {
+    const response = await fetch(`${svc.base}/git/${repo}.git/info/refs?service=git-upload-pack`, {
+        headers: password ? { authorization: `Basic ${Buffer.from(`x-clone:${password}`).toString("base64")}` } : {},
+    });
+    await response.arrayBuffer();
+    return response.status;
+}
 
 describe("push gateway: repository URLs and forward outcomes", () => {
     it("names every Azure DevOps URL form of a repository the same way, and refuses other shapes", () => {
@@ -424,6 +441,161 @@ describe("push gateway: compatibility (4.7)", () => {
         await svc.service.close();
         const restarted = await startService({ root, stateFile, repos: {} });
         assert.deepEqual(restarted.service.getRepositoryConfig("app"), expected, "restored from the trusted state");
+    });
+
+    it("moves an adopted repository off the gateway and back in two phases, and a restart keeps what was committed", async () => {
+        const fx = await fixture();
+        const root = scratch("ps-gw-change-");
+        const stateFile = path.join(scratch("ps-gw-change-state-"), "state.json");
+        const definition = { remote: "https://example.com/team/app.git", sandbox: false, credentialKey: "shared-key", gateway: true, prTargets: ["main"] };
+        await preparedMirror(fx, root, definition.remote);
+        const svc = await startService({ root, stateFile, repos: {}, mintToken: () => "upstream-token" });
+        await svc.service.adoptPreparedRepository("app", definition);
+        const saved = () => JSON.parse(fs.readFileSync(stateFile, "utf8"));
+        const upstreamToken = async () => (await svc.call("POST", "/v1/token", { protocol: "https", host: "example.com", path: "team/app.git" })).body;
+        const clone = (await svc.call("POST", "/v1/clones", { rootSessionId: "tree-a", repo: "app" })).body.path;
+        const pushToken = (await tokenAsk(svc, "git/app.git", credentialOf(clone))).body.password;
+        assert.equal(await infoRefs(svc, "app", pushToken), 200);
+
+        const was = { gateway: true, prTargets: ["main"] };
+        const off = { gateway: false };
+        const begun = await svc.service.beginGatewayChange("app", off);
+        assert.deepEqual(begun, { repo: "app", from: was, to: off, pending: true });
+        assert.deepEqual(saved().gatewayChanges, { app: { from: was, to: off } });
+        assert.equal(svc.service.getRepositoryConfig("app").gateway, true, "nothing is live before the commit");
+        assert.deepEqual(await svc.service.beginGatewayChange("app", off), begun, "an exact retry joins");
+        await assert.rejects(svc.service.beginGatewayChange("app", { gateway: true }), { code: "REPO_BUSY" });
+        await assert.rejects(svc.service.beginCredentialRebind("app", { credentialKey: "other-key" }), { code: "REPO_BUSY" });
+        await assert.rejects(svc.service.adoptPreparedRepository("app", definition), { code: "REPO_EXISTS" });
+
+        assert.deepEqual(await svc.service.commitGatewayChange("app", off), { repo: "app", gateway: false, changed: true });
+        const { gateway: _gateway, prTargets: _prTargets, ...plain } = definition;
+        const expected = { ...plain, upstream: definition.remote, adopt: { agents: false, skills: false, instructions: false } };
+        assert.deepEqual(svc.service.getRepositoryConfig("app"), expected);
+        assert.deepEqual(saved().trustedRepositories.app.definition, expected, "the trusted definition, in the snapshot that drops the record");
+        assert.equal(saved().gatewayChanges, undefined);
+        assert.deepEqual(await upstreamToken(), { username: "x-token", password: "upstream-token" }, "off the gateway, upstream tokens again");
+        assert.deepEqual(await svc.service.commitGatewayChange("app", off), { repo: "app", gateway: false, changed: false });
+        assert.deepEqual(await svc.service.adoptPreparedRepository("app", plain), { repo: "app", defaultBranch: "main" },
+            "adopting the new definition again is a retry");
+
+        await svc.service.beginGatewayChange("app", was);
+        assert.deepEqual(await svc.service.commitGatewayChange("app", was), { repo: "app", ...was, changed: true });
+        assert.equal((await upstreamToken()).error.code, "GATEWAY_REMOTE_REQUIRED");
+        assert.equal(await infoRefs(svc, "app", pushToken), 401, "leaving the gateway dropped the push tokens given before");
+        assert.equal(await infoRefs(svc, "app", (await tokenAsk(svc, "git/app.git", credentialOf(clone))).body.password), 200);
+        assert.deepEqual(svc.events.filter((entry) => entry.event.startsWith("repo.gateway_")).map((entry) => [entry.event, entry.gateway]), [
+            ["repo.gateway_change_begun", false], ["repo.gateway_changed", false], ["repo.gateway_change_begun", true], ["repo.gateway_changed", true],
+        ]);
+        await svc.service.close();
+        const restarted = await startService({ root, stateFile, repos: {} });
+        assert.deepEqual(restarted.service.getRepositoryConfig("app"), { ...expected, ...was });
+    });
+
+    it("a restart settles a gateway settings change cut short from the startup configuration, once, before serving", async () => {
+        const fx = await fixture();
+        const root = scratch("ps-gw-settle-");
+        const stateFile = path.join(scratch("ps-gw-settle-state-"), "state.json");
+        const plain = { remote: "https://example.com/team/app.git", sandbox: false, credentialKey: "shared-key" };
+        await preparedMirror(fx, root, plain.remote);
+        const events = [];
+        const start = (repos = {}) => {
+            const service = createRepoService({ root, stateFile, publicUrl: "http://127.0.0.1:1", repos, runGit: (args) => git(args), log: (entry) => events.push(entry) });
+            track(() => service.close());
+            return service;
+        };
+        await start().adoptPreparedRepository("app", { ...plain, gateway: true });
+        const adopted = fs.readFileSync(stateFile, "utf8");
+        const on = { gateway: true };
+        const off = { gateway: false };
+        const recorded = (changes, base = JSON.parse(adopted)) => fs.writeFileSync(stateFile, JSON.stringify({ ...base, gatewayChanges: changes }));
+        const saved = () => JSON.parse(fs.readFileSync(stateFile, "utf8"));
+        const settled = () => events.filter((entry) => entry.event === "repo.gateway_change_settled").map((entry) => [entry.repo, entry.outcome]);
+
+        recorded({ app: { from: on, to: off } });
+        assert.equal(start().getRepositoryConfig("app").gateway, true, "without configuration the trusted settings stay");
+        assert.equal(saved().gatewayChanges, undefined);
+        assert.equal(saved().trustedRepositories.app.definition.gateway, true);
+        recorded({ app: { from: on, to: off } });
+        assert.equal(start({ app: plain }).getRepositoryConfig("app").gateway, undefined, "a configuration naming the new settings completes it");
+        assert.equal(saved().trustedRepositories.app.definition.gateway, undefined);
+        start({ app: plain });
+        recorded({ app: { from: off, to: on } }, { gatewayChanges: {} });
+        assert.equal(start({ app: { remote: plain.remote } }).getRepositoryConfig("app").gateway, undefined, "a configured repository keeps its startup settings");
+        assert.deepEqual(saved().trustedRepositories, {}, "and gains no trusted record");
+        recorded({ gone: { from: on, to: off } });
+        start();
+        assert.deepEqual(settled(), [["app", "rolled_back"], ["app", "completed"], ["app", "rolled_back"], ["gone", "dropped"]],
+            "a settled record is not settled again");
+
+        for (const changes of [
+            { app: { from: on, to: on } },
+            { app: { from: on, to: { gateway: "no" } } },
+            { app: { from: on, to: { gateway: true, prTargets: [] } } },
+            { app: { from: on, to: off, at: 1 } },
+            { app: { from: on, to: { gateway: false, extra: true } } },
+            { app: "off" },
+        ]) {
+            recorded(changes);
+            assert.throws(() => start(), { code: "STATE_INVALID" }, JSON.stringify(changes));
+        }
+        fs.writeFileSync(stateFile, JSON.stringify({ ...JSON.parse(adopted), gatewayChanges: { app: { from: on, to: off } },
+            credentialRebinds: { app: { from: "shared-key", to: "other-key" } } }));
+        assert.throws(() => start(), { code: "STATE_INVALID" }, "one change of a repository at a time");
+        recorded({ app: { from: on, to: off } });
+        const before = fs.readFileSync(stateFile, "utf8");
+        assert.throws(() => start({ app: { ...plain, gateway: true, prTargets: ["release"] } }), { code: "STATE_INVALID" },
+            "a configuration naming neither settings fails startup");
+        assert.equal(fs.readFileSync(stateFile, "utf8"), before);
+    });
+
+    it("refuses gateway settings changes it could not carry out or settle, and aborts", async () => {
+        const fx = await fixture();
+        const root = scratch("ps-gw-refuse-");
+        const stateFile = path.join(scratch("ps-gw-refuse-state-"), "state.json");
+        fs.writeFileSync(stateFile, JSON.stringify({ registeredRepos: {
+            added: { upstream: "https://example.com/team/added.git", registeredAt: 1, gateway: true },
+        } }));
+        const make = (extra) => {
+            const service = createRepoService({ root, stateFile, publicUrl: "http://127.0.0.1:1", runGit: (args) => git(args), log: () => {}, ...extra });
+            track(() => service.close());
+            return service;
+        };
+        const service = make({ repos: { app: { remote: "https://example.com/team/app.git" }, box: { upstream: fx.remote, sandbox: true } } });
+        const operations = [service.beginGatewayChange, service.commitGatewayChange, service.abortGatewayChange];
+        for (const operation of operations) {
+            for (const name of ["../app", "__proto__", "", 42]) await assert.rejects(operation(name, { gateway: true }), { code: "BAD_REQUEST" });
+            for (const [index, request] of [
+                null, [], {}, { gateway: "yes" }, { gateway: true, extra: 1 }, { gateway: true, prTargets: [] }, { gateway: true, prTargets: ["a b"] },
+                { get gateway() { throw new Error("accessors must not run"); } },
+            ].entries()) await assert.rejects(operation("app", request), { code: "BAD_REQUEST" }, `request ${index}`);
+            await assert.rejects(operation("missing", { gateway: true }), { code: "REPO_UNKNOWN" });
+            await assert.rejects(operation("box", { gateway: true }), { code: "REPO_SANDBOX" });
+            await assert.rejects(operation("added", { gateway: false }), { code: "REPO_ADDED" });
+        }
+        await assert.rejects(make({ stateFile: undefined, repos: { app: { remote: "https://example.com/team/app.git" } } })
+            .beginGatewayChange("app", { gateway: true }), { code: "STATE_REQUIRED" });
+        await assert.rejects(make({ publicUrl: undefined, repos: { app: { remote: "https://example.com/team/app.git" } } })
+            .beginGatewayChange("app", { gateway: true }), { code: "BAD_REQUEST" }, "a gateway repository needs publicUrl");
+        await assert.rejects(make({ gateway: true, repos: { app: { remote: "https://example.com/team/app.git" } } })
+            .beginGatewayChange("app", { gateway: false }), { code: "GATEWAY_FOR_ALL" });
+
+        const untouched = fs.readFileSync(stateFile, "utf8");
+        assert.deepEqual(await service.beginGatewayChange("app", { gateway: false }), { repo: "app", from: { gateway: false }, to: { gateway: false }, pending: false });
+        assert.deepEqual(await service.commitGatewayChange("app", { gateway: false }), { repo: "app", gateway: false, changed: false });
+        await assert.rejects(service.commitGatewayChange("app", { gateway: true }), { code: "CHANGE_NOT_PENDING" });
+        assert.deepEqual(await service.abortGatewayChange("app", { gateway: true }), { repo: "app", aborted: false });
+        assert.equal(fs.readFileSync(stateFile, "utf8"), untouched, "nothing was written");
+
+        await service.beginGatewayChange("app", { gateway: true, prTargets: ["main"] });
+        assert.deepEqual(JSON.parse(fs.readFileSync(stateFile, "utf8")).gatewayChanges,
+            { app: { from: { gateway: false }, to: { gateway: true, prTargets: ["main"] } } });
+        for (const operation of [service.commitGatewayChange, service.abortGatewayChange]) {
+            await assert.rejects(operation("app", { gateway: true }), { code: "CHANGE_NOT_PENDING" }, "another target");
+        }
+        assert.deepEqual(await service.abortGatewayChange("app", { gateway: true, prTargets: ["refs/heads/main"] }), { repo: "app", aborted: true });
+        assert.equal(JSON.parse(fs.readFileSync(stateFile, "utf8")).gatewayChanges, undefined, "an abort drops the record");
+        assert.equal(service.getRepositoryConfig("app").gateway, undefined);
     });
 
     it("checks the gateway settings at start", () => {

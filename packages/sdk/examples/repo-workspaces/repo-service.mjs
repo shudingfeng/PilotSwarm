@@ -205,6 +205,31 @@ function sameConfig(left, right) {
     return JSON.stringify(normalizedConfig(left)) === JSON.stringify(normalizedConfig(right));
 }
 
+/** A definition's own gateway settings: its gateway flag and its pull request targets. */
+function gatewaySettings(config) {
+    return { gateway: config?.gateway === true, ...(Array.isArray(config?.prTargets) ? { prTargets: [...config.prTargets] } : {}) };
+}
+
+function sameSettings(left, right) {
+    return JSON.stringify(left) === JSON.stringify(right);
+}
+
+/** A definition with other gateway settings. */
+function withGatewaySettings(config, settings) {
+    return normalizedConfig({ ...config, gateway: settings.gateway, prTargets: settings.prTargets });
+}
+
+/** Gateway settings as a state record keeps them, or null: { gateway, prTargets? } and nothing else. */
+function gatewaySettingsRecord(value) {
+    if (!dataFields(value, ["gateway", "prTargets"]) || typeof value.gateway !== "boolean") return null;
+    if (value.prTargets === undefined) return { gateway: value.gateway };
+    try {
+        return { gateway: value.gateway, prTargets: parsePrTargets(value.prTargets) };
+    } catch {
+        return null;
+    }
+}
+
 /**
  * The URL prefixes repos may be added from: a comma list or an array. Each
  * becomes a URL that ends with "/", so "https://github.com/acme" does not let
@@ -536,7 +561,10 @@ export function createRepoService(options) {
     // Credential rebinds begun and not yet committed or aborted
     // (name -> { from, to }); a restart settles them.
     const pendingRebinds = new Map();
-    let settledRebinds = false;
+    // Gateway settings changes begun and not yet committed or aborted
+    // (name -> { from, to }, each { gateway, prTargets? }); a restart settles them too.
+    const pendingGatewayChanges = new Map();
+    let settledAtStart = false;
     const registerFailures = new Map();
     const entryTtlMs = options.entryTtlMs ?? DEFAULT_ENTRY_TTL_MS;
     const now = options.now ?? (() => Date.now());
@@ -636,7 +664,7 @@ export function createRepoService(options) {
             throw new ServiceError(500, "STATE_INVALID", "repository service state is not valid JSON");
         }
         if (!plainRecord(saved)
-            || ["clones", "leases", "registeredRepos", "trustedRepositories", "credentialRebinds", "childClones", "gatewayIntents"]
+            || ["clones", "leases", "registeredRepos", "trustedRepositories", "credentialRebinds", "gatewayChanges", "childClones", "gatewayIntents"]
                 .some((key) => saved[key] !== undefined && !plainRecord(saved[key]))
             || ["removals", "gatewayForwards"].some((key) => saved[key] !== undefined && !Array.isArray(saved[key]))) {
             throw new ServiceError(500, "STATE_INVALID", "invalid repository service state");
@@ -650,6 +678,17 @@ export function createRepoService(options) {
             }
             interrupted.set(name, intent);
         }
+        const interruptedChanges = new Map();
+        for (const [name, change] of Object.entries(saved.gatewayChanges ?? {})) {
+            repositoryName(name);
+            const from = dataFields(change, ["from", "to"]) ? gatewaySettingsRecord(change.from) : null;
+            const to = from ? gatewaySettingsRecord(change.to) : null;
+            // One change of a repository at a time, as at run time.
+            if (!to || sameSettings(from, to) || interrupted.has(name)) {
+                throw new ServiceError(500, "STATE_INVALID", "invalid gateway settings change record");
+            }
+            interruptedChanges.set(name, { from, to });
+        }
         // A rebind cut short by a restart: the startup configuration decides
         // whether it completed (it names the new reference) or not (the old one).
         const settle = (name, intent, savedKey) => {
@@ -658,6 +697,16 @@ export function createRepoService(options) {
                 throw new ServiceError(500, "STATE_INVALID", `the recorded credential rebind of "${name}" conflicts with its configuration`);
             }
             emit("repo.credential_rebind_settled", { repo: name, outcome: decided === intent.to ? "completed" : "rolled_back" });
+            return decided;
+        };
+        // A gateway settings change cut short by a restart, settled the same way.
+        const settleChange = (name, change, savedSettings) => {
+            const decided = Object.hasOwn(repos, name) ? gatewaySettings(repos[name]) : savedSettings;
+            const known = (settings) => [change.from, change.to].some((side) => sameSettings(side, settings));
+            if (!known(decided) || (savedSettings !== undefined && !known(savedSettings))) {
+                throw new ServiceError(500, "STATE_INVALID", `the recorded gateway settings change of "${name}" conflicts with its configuration`);
+            }
+            emit("repo.gateway_change_settled", { repo: name, outcome: sameSettings(decided, change.to) ? "completed" : "rolled_back" });
             return decided;
         };
         for (const [name, record] of Object.entries(saved.trustedRepositories ?? {})) {
@@ -671,6 +720,7 @@ export function createRepoService(options) {
                 throw new ServiceError(500, "STATE_INVALID", "invalid trusted repository definition");
             }
             if (interrupted.has(name)) config = { ...config, credentialKey: settle(name, interrupted.get(name), config.credentialKey) };
+            if (interruptedChanges.has(name)) config = withGatewaySettings(config, settleChange(name, interruptedChanges.get(name), gatewaySettings(config)));
             if (Object.hasOwn(saved.registeredRepos ?? {}, name) || (Object.hasOwn(repos, name) && !sameConfig(repos[name], config))) {
                 throw new ServiceError(409, "REPO_EXISTS", `trusted repository "${name}" conflicts with startup configuration`);
             }
@@ -745,7 +795,14 @@ export function createRepoService(options) {
             if (Object.hasOwn(repos, name) && !repos[name].sandbox) settle(name, intent, undefined);
             else emit("repo.credential_rebind_settled", { repo: name, outcome: "dropped" });
         }
-        settledRebinds = interrupted.size > 0;
+        for (const [name, change] of interruptedChanges) {
+            if (trustedRepositories.has(name)) continue;
+            // Likewise for a configured repository's gateway settings; a repo added at run time never had a change.
+            const config = Object.hasOwn(repos, name) ? repos[name] : null;
+            if (config && !config.sandbox && config.registeredAt === undefined) settleChange(name, change, undefined);
+            else emit("repo.gateway_change_settled", { repo: name, outcome: "dropped" });
+        }
+        settledAtStart = interrupted.size > 0 || interruptedChanges.size > 0;
     }
     if (Object.values(repos).some((config) => config?.sandbox)) sandboxRemotes();
     /** An added repo as the state file keeps it. */
@@ -759,7 +816,7 @@ export function createRepoService(options) {
         } : {}),
     });
     const persist = ({
-        trusted = trustedRepositories, registered, rebinds = pendingRebinds,
+        trusted = trustedRepositories, registered, rebinds = pendingRebinds, changes = pendingGatewayChanges,
         children = childClones, intents = gatewayIntents, forwards = gatewayForwards,
     } = {}) => {
         if (!stateFile) return;
@@ -769,6 +826,7 @@ export function createRepoService(options) {
             removals,
             trustedRepositories: Object.fromEntries(trusted),
             ...(rebinds.size > 0 ? { credentialRebinds: Object.fromEntries(rebinds) } : {}),
+            ...(changes.size > 0 ? { gatewayChanges: Object.fromEntries(changes) } : {}),
             registeredRepos: Object.fromEntries([...Object.entries(repos), ...(registered ? [registered] : [])]
                 .filter(([, config]) => config?.registeredAt !== undefined)
                 .map(([name, config]) => [name, registeredRecord(config)])),
@@ -806,8 +864,8 @@ export function createRepoService(options) {
             }
         }
     };
-    // Write the settled rebinds before serving, so the records are not settled again.
-    if (settledRebinds) persist();
+    // Write the settled rebinds and settings changes before serving, so the records are not settled again.
+    if (settledAtStart) persist();
     /** A removal record as the API shows it: times as ISO strings, without the session list. */
     const publicRemoval = (removal) => {
         const { users: _users, removedAt, createdAt, lastUsedAt, recreatedAt, ...rest } = removal;
@@ -1453,7 +1511,8 @@ export function createRepoService(options) {
                 return pending.done;
             }
             const existing = repos[name];
-            if (registering.has(name) || pendingRebinds.has(name) || (Object.hasOwn(repos, name) && !sameConfig(existing, config))) throw conflict();
+            if (registering.has(name) || pendingRebinds.has(name) || pendingGatewayChanges.has(name)
+                || (Object.hasOwn(repos, name) && !sameConfig(existing, config))) throw conflict();
             const identities = [
                 ...Object.entries(repos),
                 ...[...adopting].map(([alias, entry]) => [alias, entry.config]),
@@ -1525,7 +1584,7 @@ export function createRepoService(options) {
             }
             throw new ServiceError(409, "REPO_BUSY", `repository "${name}" has another credential rebind in progress`);
         }
-        if (adopting.has(name) || registering.has(name)) {
+        if (adopting.has(name) || registering.has(name) || pendingGatewayChanges.has(name)) {
             throw new ServiceError(409, "REPO_BUSY", `repository "${name}" is being changed; ask again shortly`);
         }
         if (request.expectedCredentialKey !== undefined && current !== request.expectedCredentialKey) {
@@ -1568,6 +1627,98 @@ export function createRepoService(options) {
         persist({ rebinds: withoutRebind(name) });
         pendingRebinds.delete(name);
         emit("repo.credential_rebind_aborted", { repo: name });
+        return { repo: name, aborted: true };
+    }
+
+    /**
+     * Gateway settings change (the entry's `gateway` flag and `prTargets`), in
+     * the same two phases as a credential rebind around the embedding
+     * application's own configuration update; a restart in between settles
+     * the record from the startup configuration. The request is the target
+     * settings: { gateway, prTargets? }.
+     */
+    function gatewayChangeTarget(name, request) {
+        repositoryName(name);
+        const bad = (message) => new ServiceError(400, "BAD_REQUEST", message);
+        if (!dataFields(request, ["gateway", "prTargets"])) throw bad("gateway settings request contains unknown fields or is not a plain object");
+        if (typeof request.gateway !== "boolean") throw bad("gateway must be true or false");
+        let prTargets;
+        if (request.prTargets !== undefined) {
+            try { prTargets = parsePrTargets(request.prTargets); } catch (error) { throw bad(error.message); }
+        }
+        if (!Object.hasOwn(repos, name)) throw new ServiceError(404, "REPO_UNKNOWN", `repo "${name}" is not served here`);
+        if (repos[name].sandbox) throw new ServiceError(409, "REPO_SANDBOX", `repository "${name}" has a sandbox remote, which never pushes upstream`);
+        if (repos[name].registeredAt !== undefined) {
+            throw new ServiceError(409, "REPO_ADDED", `repository "${name}" was added at run time and keeps the settings it was added with`);
+        }
+        if (request.gateway && !publicBase) throw bad("a gateway repository needs publicUrl: its clones push to this service");
+        if (!request.gateway && gatewayAll) {
+            throw new ServiceError(409, "GATEWAY_FOR_ALL", "the push gateway is on for every repository (REPO_SERVICE_GATEWAY=on); an entry cannot leave it");
+        }
+        if (!stateFile) throw new ServiceError(409, "STATE_REQUIRED", "a gateway settings change requires stateFile");
+        return { gateway: request.gateway, ...(prTargets ? { prTargets } : {}) };
+    }
+    const withoutGatewayChange = (name) => {
+        const rest = new Map(pendingGatewayChanges);
+        rest.delete(name);
+        return rest;
+    };
+    const changeNotPending = (name) => new ServiceError(409, "CHANGE_NOT_PENDING", `repository "${name}" has no matching gateway settings change in progress`);
+
+    async function beginGatewayChange(name, request) {
+        const to = gatewayChangeTarget(name, request);
+        const from = gatewaySettings(repos[name]);
+        const pending = pendingGatewayChanges.get(name);
+        if (pending) {
+            // An exact retry joins the recorded change; another target waits for it.
+            if (sameSettings(pending.to, to)) return { repo: name, from: pending.from, to: pending.to, pending: true };
+            throw new ServiceError(409, "REPO_BUSY", `repository "${name}" has another gateway settings change in progress`);
+        }
+        if (adopting.has(name) || registering.has(name) || pendingRebinds.has(name)) {
+            throw new ServiceError(409, "REPO_BUSY", `repository "${name}" is being changed; ask again shortly`);
+        }
+        if (sameSettings(from, to)) return { repo: name, from, to, pending: false };
+        const change = { from, to };
+        persist({ changes: new Map(pendingGatewayChanges).set(name, change) });
+        pendingGatewayChanges.set(name, change);
+        emit("repo.gateway_change_begun", { repo: name, gateway: to.gateway });
+        return { repo: name, from, to, pending: true };
+    }
+
+    async function commitGatewayChange(name, request) {
+        const to = gatewayChangeTarget(name, request);
+        const current = repos[name];
+        const pending = pendingGatewayChanges.get(name);
+        if (!pending) {
+            if (sameSettings(gatewaySettings(current), to)) return { repo: name, ...to, changed: false };
+            throw changeNotPending(name);
+        }
+        if (!sameSettings(pending.to, to)) throw changeNotPending(name);
+        const saved = trustedRepositories.get(name);
+        const next = withGatewaySettings(current, to);
+        const trusted = saved ? new Map(trustedRepositories).set(name, { ...saved, definition: next }) : trustedRepositories;
+        persist({ trusted, changes: withoutGatewayChange(name) });
+        if (saved) trustedRepositories.set(name, trusted.get(name));
+        pendingGatewayChanges.delete(name);
+        repos[name] = next;
+        // The gateway repository is set up again at its next use; a repo leaving
+        // the gateway takes its push tokens with it.
+        ensuredGateways.delete(name);
+        if (!isGateway(next)) {
+            for (const [key, entry] of pushTokens) if (entry.repo === name) pushTokens.delete(key);
+        }
+        emit("repo.gateway_changed", { repo: name, gateway: to.gateway });
+        return { repo: name, ...to, changed: true };
+    }
+
+    async function abortGatewayChange(name, request) {
+        const to = gatewayChangeTarget(name, request);
+        const pending = pendingGatewayChanges.get(name);
+        if (!pending) return { repo: name, aborted: false };
+        if (!sameSettings(pending.to, to)) throw changeNotPending(name);
+        persist({ changes: withoutGatewayChange(name) });
+        pendingGatewayChanges.delete(name);
+        emit("repo.gateway_change_aborted", { repo: name });
         return { repo: name, aborted: true };
     }
 
@@ -2446,6 +2597,9 @@ export function createRepoService(options) {
         beginCredentialRebind,
         commitCredentialRebind,
         abortCredentialRebind,
+        beginGatewayChange,
+        commitGatewayChange,
+        abortGatewayChange,
         getRepositoryConfig(name) {
             return Object.hasOwn(repos, name) ? normalizedConfig(repos[name]) : null;
         },
