@@ -625,6 +625,38 @@ describe("push gateway: compatibility (4.7)", () => {
         assert.equal(service.getRepositoryConfig("app").gateway, undefined);
     });
 
+    it("moves a gateway clone back at its first git call after its repo left the gateway, also with no gateway repo left", async () => {
+        const fx = await fixture();
+        const tokens = await startGitTokenServer({ projectRoot: fx.root });
+        track(() => tokens.close());
+        const remote = tokens.url("remotes/app.git");
+        let minted = 0;
+        const svc = await startService({
+            root: scratch("ps-gw-left-"),
+            stateFile: path.join(scratch("ps-gw-left-state-"), "state.json"),
+            repos: { app: { remote, upstream: fx.remote, gateway: true } },
+            mintToken: () => { minted += 1; return tokens.mintToken(); },
+        });
+        const clone = (await svc.call("POST", "/v1/clones", { rootSessionId: "tree-left", repo: "app" })).body.path;
+        await git(["-C", clone, "switch", "-q", "-c", "agent/left"]);
+        const sha = await commitIn(clone, "left.txt");
+        await svc.service.beginGatewayChange("app", { gateway: false });
+        await svc.service.commitGatewayChange("app", { gateway: false });
+        // No lease in between: the session's push itself finds out.
+        const refused = await tryGit(["-C", clone, "push", "origin", "HEAD:refs/heads/agent/left"], { env: svc.env });
+        assert.equal(refused.ok, false);
+        assert.match(refused.stderr, /repo service: "app" left the repo service gateway; this clone now names the repository itself\. Run the command again\./);
+        assert.equal(await git(["-C", clone, "remote", "get-url", "origin"]), remote);
+        assert.equal(svc.service.state().clones["sessions/tree-left/app"].credentialHash, undefined);
+        assert.equal(minted, 0);
+        const pushed = await tryGit(["-C", clone, "push", "origin", "HEAD:refs/heads/agent/left"], { env: svc.env });
+        assert.equal(pushed.ok, true, pushed.stderr);
+        assert.equal(await git(["-C", fx.remote, "rev-parse", "refs/heads/agent/left"]), sha);
+        assert.equal(minted, 1, "with an upstream token, as before the gateway");
+        // Another credential, or none, gets nothing at the old gateway remote.
+        assert.deepEqual((await tokenAsk(svc, "git/app.git", "not-a-credential")).body, {});
+    });
+
     it("checks the gateway settings at start", () => {
         const root = scratch("ps-gw-settings-");
         const remote = "https://example.com/team/app.git";

@@ -1042,15 +1042,20 @@ export function createRepoService(options) {
         return started.answer ? { repo: started.answer.repo } : { preparing: started.repo, done: started.done };
     }
 
-    /** The repo a credential helper asks about through the gateway: /git/<repo>.git or /git/by-url/...; null otherwise. */
-    function gatewayRepoAsked(asked) {
+    /** What follows `<public URL>/git/` in a URL a credential helper asks about; null for any other URL. */
+    function gatewayPathAsked(asked) {
         let base;
         try {
             const url = new URL(publicBase);
             base = `${url.protocol.replace(/:$/, "")}://${url.host}${url.pathname.replace(/\/+$/, "")}/git/`;
         } catch { return null; }
-        if (!asked.startsWith(base)) return null;
-        const rest = asked.slice(base.length);
+        return asked.startsWith(base) ? asked.slice(base.length) : null;
+    }
+
+    /** The repo a credential helper asks about through the gateway: /git/<repo>.git or /git/by-url/...; null otherwise. */
+    function gatewayRepoAsked(asked) {
+        const rest = gatewayPathAsked(asked);
+        if (rest === null) return null;
         if (!rest.startsWith("by-url/")) {
             return Object.hasOwn(repos, rest) && isGateway(repos[rest]) ? { repo: rest } : null;
         }
@@ -1059,6 +1064,27 @@ export function createRepoService(options) {
         if (resolved?.preparing) throw new ServiceError(409, "REPO_PREPARING", `"${resolved.preparing}" is being mirrored; retry shortly`);
         if (!resolved || !isGateway(repos[resolved.repo])) throw new ServiceError(404, "REPO_UNKNOWN", "no gateway repo is served at that URL");
         return resolved;
+    }
+
+    /** A served repo with a real remote that is not a gateway repo (any more): its old gateway remote's name. */
+    const leftGateway = (repo) => Object.hasOwn(repos, repo) && !repos[repo].sandbox && !isGateway(repos[repo]);
+
+    /**
+     * A clone, or a submodule's child clone, of a repo that left the gateway
+     * asks for a token at its old gateway remote: it moves back to the
+     * repository now, as at a lease, and git is told to run again. Any other
+     * credential gets nothing.
+     */
+    async function moveLeftClone(repo, cloneCredential) {
+        const clone = cloneByCredential(cloneCredential, repo);
+        if (!clone) return {};
+        const checkout = clone.record.parent ?? clone.cloneId;
+        const record = clones.get(checkout);
+        if (record) await migrateClone(checkout, record);
+        const moved = clone.record.parent ? !childClones.has(clone.cloneId) : clones.get(checkout) === record && !record?.credentialHash;
+        throw new ServiceError(403, "GATEWAY_LEFT", moved
+            ? `"${repo}" left the repo service gateway; this clone now names the repository itself. Run the command again.`
+            : `"${repo}" left the repo service gateway, and this clone could not be moved back to the repository: restore or recreate the session clone.`);
     }
 
     /** A push token for a gateway repo, for the holder of a clone credential of that repo. */
@@ -1348,6 +1374,25 @@ export function createRepoService(options) {
             emit("gateway.intent_reconciled", { ...fields, outcome: "landed" });
             await fetchIntoMirror(intent.repo, intent.ref);
         }
+    }
+
+    /**
+     * git's smart HTTP at the old gateway remote of a repo that left the
+     * gateway, while clones made through the gateway are left: 401, so git
+     * asks the credential helper, whose token request moves the clone back
+     * (moveLeftClone). False for anything else.
+     */
+    function leftGatewayHttp(req, res) {
+        if (!publicBase) return false;
+        const url = new URL(req.url, "http://repo-service");
+        const match = /^\/git\/([^/]+)\.git\/(.+)$/.exec(url.pathname);
+        if (!match || !leftGateway(match[1]) || !smartHttpRequest(match[2], url.searchParams, req.method)) return false;
+        const repo = match[1];
+        if (![...clones.values(), ...childClones.values()].some((record) => record.repo === repo && record.credentialHash)) return false;
+        req.resume();
+        res.writeHead(401, { "WWW-Authenticate": 'Basic realm="pilotswarm-gateway"', "Content-Type": "text/plain" });
+        res.end("authentication required\n");
+        return true;
     }
 
     /**
@@ -2469,6 +2514,9 @@ export function createRepoService(options) {
             // A gateway remote (this service): a push token bound to the asking clone, never an upstream token.
             const viaGateway = publicBase && gatewayActive() ? gatewayRepoAsked(asked) : null;
             if (viaGateway) return issuePushToken(viaGateway.repo, cloneCredential);
+            // A clone whose repo left the gateway still names the gateway, whether or not any gateway repo is left.
+            const rest = publicBase ? gatewayPathAsked(asked) : null;
+            if (rest !== null && leftGateway(rest)) return moveLeftClone(rest, cloneCredential);
             const match = Object.entries(repos).find(([, config]) => {
                 try {
                     const url = new URL(config.remote);
@@ -2701,6 +2749,7 @@ export function createRepoService(options) {
                 return;
             }
         }
+        if (leftGatewayHttp(req, res)) return;
         if (sandboxes && sandboxes.handle(req, res)) return;
         const url = new URL(req.url, "http://repo-service");
         const handler = handlers[`${req.method} ${url.pathname}`];
