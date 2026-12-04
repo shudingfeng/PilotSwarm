@@ -221,6 +221,12 @@ function withGatewaySettings(config, settings) {
     return normalizedConfig({ ...config, gateway: settings.gateway, prTargets: settings.prTargets });
 }
 
+/** A repo added at run time with other gateway settings: still its upstream, its time of adding and nothing adopted. */
+function addedWithGatewaySettings(config, settings) {
+    const { gateway: _gateway, prTargets: _prTargets, ...rest } = config;
+    return { ...rest, ...(settings.gateway ? { gateway: true } : {}), ...(settings.prTargets ? { prTargets: [...settings.prTargets] } : {}) };
+}
+
 /** Gateway settings as a state record keeps them, or null: { gateway, prTargets? } and nothing else. */
 function gatewaySettingsRecord(value) {
     if (!dataFields(value, ["gateway", "prTargets"]) || typeof value.gateway !== "boolean") return null;
@@ -774,15 +780,17 @@ export function createRepoService(options) {
         for (const [name, record] of Object.entries(saved.registeredRepos ?? {})) {
             // The configuration wins a name clash; the added repo is then forgotten at the next write.
             if (Object.hasOwn(repos, name) || !SEGMENT.test(name) || typeof record?.upstream !== "string") continue;
-            if (!publicBase) {
-                emit("repo.registered_skipped", { repo: name, message: "an added repo needs publicUrl for its sandbox remote" });
+            // Added in gateway mode: a real upstream, on or off the gateway as it was left, never a sandbox.
+            const realRemote = record.gateway === true || record.gateway === false;
+            if (!publicBase && record.gateway !== false) {
+                emit("repo.registered_skipped", { repo: name, message: `an added repo needs publicUrl for its ${realRemote ? "gateway" : "sandbox"} remote` });
                 continue;
             }
-            if (record.gateway === true) {
-                // Added in gateway mode: it stays a gateway repo, whatever the switch says now.
+            if (realRemote) {
+                // On the gateway it stays a gateway repo, whatever the switch says now; off it, it uses its upstream.
                 let config;
                 try {
-                    config = gatewayFields({ gateway: true, prTargets: record.prTargets }, (message) => { throw new Error(message); });
+                    config = gatewayFields({ gateway: record.gateway, prTargets: record.prTargets }, (message) => { throw new Error(message); });
                     if (record.credentialKey !== undefined && (typeof record.credentialKey !== "string" || !CREDENTIAL_KEY.test(record.credentialKey))) {
                         throw new Error("invalid credential reference");
                     }
@@ -791,7 +799,7 @@ export function createRepoService(options) {
                     continue;
                 }
                 repos[name] = {
-                    remote: record.upstream, upstream: record.upstream, sandbox: false, gateway: true,
+                    remote: record.upstream, upstream: record.upstream, sandbox: false, ...(record.gateway ? { gateway: true } : {}),
                     ...(record.credentialKey !== undefined ? { credentialKey: record.credentialKey } : {}),
                     ...(config.prTargets ? { prTargets: config.prTargets } : {}),
                     registeredAt: record.registeredAt ?? now(),
@@ -825,9 +833,10 @@ export function createRepoService(options) {
         }
         for (const [name, change] of interruptedChanges) {
             if (trustedRepositories.has(name)) continue;
-            // Likewise for a configured repository's gateway settings; a repo added at run time never had a change.
+            // Likewise for a configured repository's gateway settings. An added repo settles from its restored
+            // record: a commit writes that record and drops the change at once, so a change left behind rolls back.
             const config = Object.hasOwn(repos, name) ? repos[name] : null;
-            if (config && !config.sandbox && config.registeredAt === undefined) settleChange(name, change, undefined);
+            if (config && !config.sandbox) settleChange(name, change, undefined);
             else emit("repo.gateway_change_settled", { repo: name, outcome: "dropped" });
         }
         settledAtStart = interrupted.size > 0 || interruptedChanges.size > 0;
@@ -837,8 +846,9 @@ export function createRepoService(options) {
     const registeredRecord = (config) => ({
         upstream: config.upstream,
         registeredAt: config.registeredAt,
-        ...(config.gateway === true ? {
-            gateway: true,
+        // Added in gateway mode (a real upstream, never a sandbox): on the gateway or, after a settings change, off it.
+        ...(!config.sandbox ? {
+            gateway: config.gateway === true,
             ...(config.credentialKey !== undefined ? { credentialKey: config.credentialKey } : {}),
             ...(config.prTargets ? { prTargets: config.prTargets } : {}),
         } : {}),
@@ -1729,8 +1739,9 @@ export function createRepoService(options) {
      * Gateway settings change (the entry's `gateway` flag and `prTargets`), in
      * the same two phases as a credential rebind around the embedding
      * application's own configuration update; a restart in between settles
-     * the record from the startup configuration. The request is the target
-     * settings: { gateway, prTargets? }.
+     * the record from the startup configuration, or from its own record for
+     * a repo added at run time. The request is the target settings:
+     * { gateway, prTargets? }.
      */
     function gatewayChangeTarget(name, request) {
         repositoryName(name);
@@ -1742,10 +1753,8 @@ export function createRepoService(options) {
             try { prTargets = parsePrTargets(request.prTargets); } catch (error) { throw bad(error.message); }
         }
         if (!Object.hasOwn(repos, name)) throw new ServiceError(404, "REPO_UNKNOWN", `repo "${name}" is not served here`);
+        // A repo added without the gateway has a sandbox remote too; one added in gateway mode has a real upstream.
         if (repos[name].sandbox) throw new ServiceError(409, "REPO_SANDBOX", `repository "${name}" has a sandbox remote, which never pushes upstream`);
-        if (repos[name].registeredAt !== undefined) {
-            throw new ServiceError(409, "REPO_ADDED", `repository "${name}" was added at run time and keeps the settings it was added with`);
-        }
         if (request.gateway && !publicBase) throw bad("a gateway repository needs publicUrl: its clones push to this service");
         if (!request.gateway && gatewayAll) {
             throw new ServiceError(409, "GATEWAY_FOR_ALL", "the push gateway is on for every repository (REPO_SERVICE_GATEWAY=on); an entry cannot leave it");
@@ -1790,9 +1799,11 @@ export function createRepoService(options) {
         }
         if (!sameSettings(pending.to, to)) throw changeNotPending(name);
         const saved = trustedRepositories.get(name);
-        const next = withGatewaySettings(current, to);
+        const added = current.registeredAt !== undefined;
+        const next = added ? addedWithGatewaySettings(current, to) : withGatewaySettings(current, to);
         const trusted = saved ? new Map(trustedRepositories).set(name, { ...saved, definition: next }) : trustedRepositories;
-        persist({ trusted, changes: withoutGatewayChange(name) });
+        // A repo added at run time is restored from its state record: the same snapshot names its new settings.
+        persist({ trusted, changes: withoutGatewayChange(name), ...(added ? { registered: [name, next] } : {}) });
         if (saved) trustedRepositories.set(name, trusted.get(name));
         pendingGatewayChanges.delete(name);
         repos[name] = next;

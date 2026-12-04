@@ -291,7 +291,8 @@ served repos, the ones being added, the failed adds and the allowed prefixes.
   shared deployment.
 - An added repo gets a sandbox remote, so pushes from its clones never reach
   the URL. With the [push gateway](#the-push-gateway-opt-in) on for every
-  repo (`REPO_SERVICE_GATEWAY=on`) it is a gateway repo instead. Nothing is
+  repo (`REPO_SERVICE_GATEWAY=on`) it is a gateway repo instead, whose
+  gateway settings can change later like a configured repo's. Nothing is
   adopted: its agents, skills and instructions are not loaded, whatever its
   files say.
 - The call waits up to two minutes for the first mirror, then answers
@@ -523,15 +524,20 @@ repo stays as it is, also when its parent's repo leaves.
 A repo added in gateway mode, by `POST /v1/repos` or on first use, gets the
 credential reference `REPO_SERVICE_REGISTER_CREDENTIAL_KEY`, the gateway, and
 its default branch as `prTargets`, all kept in the state file and restored
-after a restart, also with the gateway or adding turned off later.
+after a restart, also with the gateway or adding turned off later. A
+[gateway settings change](#changing-a-repos-gateway-settings) can change its
+`prTargets` or take it off the gateway; its record keeps that as well
+(`gateway: false` off the gateway), and off the gateway it is restored as a
+real remote, its upstream, that gets upstream tokens, never as a sandbox.
 `REPO_SERVICE_REGISTER_MAX` bounds adds as before, and gateway-mode adds are
 refused once the repo volume is `REPO_SERVICE_REGISTER_VOLUME_PERCENT` full
 (80 by default).
 
 ### Changing a repo's gateway settings
 
-A configured or adopted repo can move onto or off the gateway, or change
-its `prTargets`, without a restart, in the same two phases as a
+A configured or adopted repo, or one added in gateway mode, can move onto or
+off the gateway, or change its `prTargets`, without a restart, in the same
+two phases as a
 [credential rebind](#moving-a-repository-to-another-credential-reference)
 around the embedding application's own configuration update (design rollback:
 the entry's `gateway` off). These are programmatic seams too, not HTTP
@@ -556,22 +562,25 @@ await service.abortGatewayChange("app", { gateway: false });
   target. Begin records `{ from, to }` (`gatewayChanges` in the state file).
   An exact retry joins it; another target, or a credential rebind, adoption
   or addition of the name meanwhile, is refused. Commit writes the new
-  definition (to `trustedRepositories` for an adopted repo) and removes the
-  record in the same snapshot, then switches the live configuration; abort
-  removes the record. Retries after either write nothing.
+  definition (to `trustedRepositories` for an adopted repo, to its
+  `registeredRepos` record for an added one) and removes the record in the
+  same snapshot, then switches the live configuration; abort removes the
+  record. Retries after either write nothing.
 - A restart settles a record left by a crash as it settles a rebind: the
   startup configuration's settings complete or roll it back, other settings
   fail startup with `STATE_INVALID`, an adopted repo the configuration omits
   keeps its trusted settings, and a repo no longer served drops its record.
+  An added repo settles from its restored record: since its commit writes
+  that record in the snapshot that removes the change, a change left behind
+  rolls back.
 - A repo leaving the gateway loses its push tokens at once and gets upstream
   tokens again, unless `REPO_SERVICE_UPSTREAM_TOKENS=off`: then it gets no
   token at all, so turn upstream tokens on first. Its clones follow at their
   next lease ([Clones and tokens](#clones-and-tokens)).
-- Errors: `BAD_REQUEST` (400); `REPO_UNKNOWN` (404); `REPO_SANDBOX`,
-  `REPO_ADDED` (a repo added at run time keeps the settings it was added
-  with), `GATEWAY_FOR_ALL` (`gateway: false` while `REPO_SERVICE_GATEWAY=on`),
-  `STATE_REQUIRED`, `REPO_BUSY`, `CHANGE_NOT_PENDING` and `STATE_CONFLICT`
-  (409).
+- Errors: `BAD_REQUEST` (400); `REPO_UNKNOWN` (404); `REPO_SANDBOX` (a
+  sandbox repo, configured or added without the gateway), `GATEWAY_FOR_ALL`
+  (`gateway: false` while `REPO_SERVICE_GATEWAY=on`), `STATE_REQUIRED`,
+  `REPO_BUSY`, `CHANGE_NOT_PENDING` and `STATE_CONFLICT` (409).
 
 ### State and records
 

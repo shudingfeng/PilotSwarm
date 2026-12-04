@@ -48,6 +48,27 @@ async function infoRefs(svc, repo, password) {
     return response.status;
 }
 
+/**
+ * A state file with one repo added at run time in gateway mode, and services
+ * restored from it (not prepared: nothing here needs the mirror).
+ */
+function addedInGatewayMode() {
+    const record = { upstream: "https://example.com/team/added.git", registeredAt: 1, gateway: true, credentialKey: "shared-key", prTargets: ["main"] };
+    const stateFile = path.join(scratch("ps-gw-added-state-"), "state.json");
+    fs.writeFileSync(stateFile, JSON.stringify({ registeredRepos: { added: record } }));
+    const root = scratch("ps-gw-added-");
+    const events = [];
+    const start = () => {
+        const service = createRepoService({
+            root, stateFile, publicUrl: "http://127.0.0.1:1", runGit: (args) => git(args), log: (entry) => events.push(entry),
+            mintToken: ({ config }) => `token-for-${config.credentialKey}`,
+        });
+        track(() => service.close());
+        return service;
+    };
+    return { record, stateFile, events, start, saved: () => JSON.parse(fs.readFileSync(stateFile, "utf8")) };
+}
+
 describe("push gateway: repository URLs and forward outcomes", () => {
     it("names every Azure DevOps URL form of a repository the same way, and refuses other shapes", () => {
         const expected = "https://dev.azure.com/contoso/project/_git/lib";
@@ -619,8 +640,9 @@ describe("push gateway: compatibility (4.7)", () => {
         const fx = await fixture();
         const root = scratch("ps-gw-refuse-");
         const stateFile = path.join(scratch("ps-gw-refuse-state-"), "state.json");
+        // A repo added without the gateway has a sandbox remote.
         fs.writeFileSync(stateFile, JSON.stringify({ registeredRepos: {
-            added: { upstream: "https://example.com/team/added.git", registeredAt: 1, gateway: true },
+            added: { upstream: "https://example.com/team/added.git", registeredAt: 1 },
         } }));
         const make = (extra) => {
             const service = createRepoService({ root, stateFile, publicUrl: "http://127.0.0.1:1", runGit: (args) => git(args), log: () => {}, ...extra });
@@ -637,7 +659,7 @@ describe("push gateway: compatibility (4.7)", () => {
             ].entries()) await assert.rejects(operation("app", request), { code: "BAD_REQUEST" }, `request ${index}`);
             await assert.rejects(operation("missing", { gateway: true }), { code: "REPO_UNKNOWN" });
             await assert.rejects(operation("box", { gateway: true }), { code: "REPO_SANDBOX" });
-            await assert.rejects(operation("added", { gateway: false }), { code: "REPO_ADDED" });
+            await assert.rejects(operation("added", { gateway: true }), { code: "REPO_SANDBOX" });
         }
         await assert.rejects(make({ stateFile: undefined, repos: { app: { remote: "https://example.com/team/app.git" } } })
             .beginGatewayChange("app", { gateway: true }), { code: "STATE_REQUIRED" });
@@ -662,6 +684,58 @@ describe("push gateway: compatibility (4.7)", () => {
         assert.deepEqual(await service.abortGatewayChange("app", { gateway: true, prTargets: ["refs/heads/main"] }), { repo: "app", aborted: true });
         assert.equal(JSON.parse(fs.readFileSync(stateFile, "utf8")).gatewayChanges, undefined, "an abort drops the record");
         assert.equal(service.getRepositoryConfig("app").gateway, undefined);
+    });
+
+    it("changes the pull request targets of a repo added in gateway mode, and its record keeps them across a restart", async () => {
+        const h = addedInGatewayMode();
+        let service = h.start();
+        const targets = { gateway: true, prTargets: ["release/1"] };
+        await service.beginGatewayChange("added", targets);
+        assert.deepEqual(await service.commitGatewayChange("added", targets), { repo: "added", ...targets, changed: true });
+        assert.deepEqual(h.saved().registeredRepos.added, { ...h.record, prTargets: ["release/1"] }, "in the snapshot that drops the change");
+        assert.equal(h.saved().gatewayChanges, undefined);
+        await service.close();
+        service = h.start();
+        assert.deepEqual([service.getRepositoryConfig("added").gateway, service.getRepositoryConfig("added").prTargets], [true, ["release/1"]]);
+    });
+
+    it("restores a repo added in gateway mode and moved off it as a real remote with upstream tokens, never a sandbox", async () => {
+        const h = addedInGatewayMode();
+        let service = h.start();
+        await service.beginGatewayChange("added", { gateway: false });
+        await service.commitGatewayChange("added", { gateway: false });
+        const { prTargets: _prTargets, ...offGateway } = h.record;
+        assert.deepEqual(h.saved().registeredRepos.added, { ...offGateway, gateway: false });
+        await service.close();
+        service = h.start();
+        const config = service.getRepositoryConfig("added");
+        assert.deepEqual([config.remote, config.upstream, config.sandbox, config.gateway, config.credentialKey],
+            [h.record.upstream, h.record.upstream, false, undefined, "shared-key"]);
+        const base = await service.listen(0);
+        const token = async (body) => (await fetch(new URL("/v1/token", base), {
+            method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(body),
+        })).json();
+        assert.deepEqual(await token({ protocol: "https", host: "example.com", path: "team/added.git" }), { username: "x-token", password: "token-for-shared-key" });
+        assert.deepEqual(await token({ protocol: "http", host: "127.0.0.1:1", path: "git/added.git" }), {}, "no sandbox remote, and no token at its old gateway remote");
+        // Back onto the gateway, as from any other repo.
+        await service.beginGatewayChange("added", { gateway: true });
+        await service.commitGatewayChange("added", { gateway: true });
+        assert.deepEqual(h.saved().registeredRepos.added, { ...offGateway, gateway: true });
+    });
+
+    it("settles an interrupted change of a repo added in gateway mode from its record at the next start: rolled back", async () => {
+        const h = addedInGatewayMode();
+        const change = { from: { gateway: true, prTargets: ["main"] }, to: { gateway: false } };
+        fs.writeFileSync(h.stateFile, JSON.stringify({ registeredRepos: { added: h.record }, gatewayChanges: { added: change } }));
+        const service = h.start();
+        assert.deepEqual(h.events.filter((entry) => entry.event === "repo.gateway_change_settled").map((entry) => [entry.repo, entry.outcome]),
+            [["added", "rolled_back"]]);
+        assert.deepEqual([service.getRepositoryConfig("added").gateway, service.getRepositoryConfig("added").prTargets], [true, ["main"]]);
+        assert.equal(h.saved().gatewayChanges, undefined, "settled on disk before serving");
+        assert.deepEqual(h.saved().registeredRepos.added, h.record);
+        await service.close();
+        fs.writeFileSync(h.stateFile, JSON.stringify({ registeredRepos: { added: h.record }, gatewayChanges: { added: { ...change, from: { gateway: false } } } }));
+        assert.throws(() => h.start(), { code: "STATE_INVALID" }, "a record naming neither settings fails startup");
     });
 
     it("moves a gateway clone back at its first git call after its repo left the gateway, also with no gateway repo left", async () => {
