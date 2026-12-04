@@ -44,8 +44,10 @@ export function createManagedRepoService(env = process.env, repoServiceOptions =
     }
     verifyMounts(["a", "private"], env.PS_WORKSPACE_NFS_LAYOUT_ID, { requireWritable: true });
     acquireGuard(PRIVATE_ROOT);
+    // runCloneGit replaces git in session clones for tests only: a managed writer never passes it on.
+    const { runCloneGit: _testsOnly, ...deployment } = repoServiceOptions;
     return create(env, {
-        ...repoServiceOptions,
+        ...deployment,
         root: REQUIRED_SETTINGS.REPO_SERVICE_ROOT,
         rootName: REQUIRED_SETTINGS.REPO_SERVICE_ROOT_NAME,
         cloneUid: Number(REQUIRED_SETTINGS.REPO_SERVICE_CLONE_UID),

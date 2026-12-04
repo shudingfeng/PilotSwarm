@@ -480,7 +480,8 @@ export function removeStaleGitLocks(clonePath) {
  * @param {() => number} [options.now]
  * @param {Function} [options.runGit]    the service's own git: mirrors and gateway repositories
  * @param {Function} [options.runCloneGit]  tests only: git in a session clone, which by default
- *        runs as `cloneUid` with a fixed environment and never through `runGit`
+ *        runs as `cloneUid` with a fixed environment and never through `runGit`.
+ *        createRepoServiceFromEnv and createManagedRepoService never pass it on.
  * @param {boolean} [options.gateway]     the push gateway for every repo with a real remote (not
  *        sandboxes); a repo's own `gateway: true` turns it on for that repo only. Off by default.
  * @param {string} [options.gatewayBranchPrefix]  the branches gateway pushes may update, under
@@ -2987,6 +2988,8 @@ export function onOffFromEnv(value, name, fallback) {
 }
 
 export function createRepoServiceFromEnv(env, serviceOptions) {
+    // runCloneGit replaces git in session clones for tests only: no deployment entry point passes it on.
+    const { runCloneGit: _testsOnly, ...deployment } = serviceOptions ?? {};
     return createRepoService({
         root: env.REPO_SERVICE_ROOT || "/ws/a",
         rootName: env.REPO_SERVICE_ROOT_NAME || "a",
@@ -3006,7 +3009,7 @@ export function createRepoServiceFromEnv(env, serviceOptions) {
         upstreamTokens: onOffFromEnv(env.REPO_SERVICE_UPSTREAM_TOKENS, "REPO_SERVICE_UPSTREAM_TOKENS", true),
         registerCredentialKey: env.REPO_SERVICE_REGISTER_CREDENTIAL_KEY || undefined,
         registerVolumePercent: env.REPO_SERVICE_REGISTER_VOLUME_PERCENT ? Number(env.REPO_SERVICE_REGISTER_VOLUME_PERCENT) : undefined,
-        ...serviceOptions,
+        ...deployment,
     });
 }
 
