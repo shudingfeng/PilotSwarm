@@ -36,6 +36,7 @@ Every session also gets two default folders (proposal section 4.11):
 | `tools.mjs` | each worker | Agent tools: `list_repos`, `add_repo`, `create_session_clone`, `list_session_clones`, `remove_session_clone`. |
 | `credential-helper.mjs` | each worker | The git credential helper each clone sets after an empty one. It sends the repo service the protocol, host and path git asks about, and a gateway clone's own credential. The service answers only for the remote of a repo it serves; it checks that the remote is the calling clone's own only for gateway repos. When the service refuses, the helper prints its reason, which git shows. |
 | `repo-submodule.mjs` | each worker | `repo-submodule init <path>`: initializes a submodule of a gateway clone through the gateway, with a child clone credential of its own and no global git credentials. |
+| `repo-branch.mjs` | each worker | `repo-branch fetch <branch>` and `repo-branch pull-request <branch> ...` in a gateway clone: has the repo service fetch a branch someone else pushed now, and opens a pull request through the gateway. |
 | `home-provider.mjs` | each worker | The home root's provider: each person's own folder (below). `defaultFolders` names the person's folder and the default extra folders; `ensureAttached` allows only the session owner's folder, makes it on first use and copies the starter files into it. |
 | `seed/home/`, `seed/shared/` | each worker, the repo pod | Starter files: a new person's folder gets `seed/home` (an `AGENTS.md`, a `notes` skill, a `summarizer` agent); the repo pod copies `seed/shared` into the shared folder at every start (a `README.md`, a `reviewer` agent, a `share-a-file` skill). |
 | `index.mjs` | each worker | `register(worker)`: the providers (repo roots, plain roots from `PS_PLAIN_ROOTS`, the home root from `PS_HOME_ROOT`) and the tools, loaded through `PILOTSWARM_EXTENSION_MODULES`. |
@@ -499,6 +500,36 @@ source and target with `existing: true`; the service answers that, with the
 `targetRef` it chose. Two requests for the same one at once call it once.
 There is no endpoint to comment on, vote on or complete a pull request.
 
+### A session's helper: repo-branch
+
+In a gateway clone, or a folder inside it, with `REPO_SERVICE_URL` set as in
+the worker:
+
+```text
+node /app/packages/sdk/examples/repo-workspaces/repo-branch.mjs fetch <branch>
+node /app/packages/sdk/examples/repo-workspaces/repo-branch.mjs pull-request <branch> --title <text>
+    [--into <branch>] [--description <text> | --description-file <file>] [--draft]
+    [--auto-complete] [--requested-by <who>] [--work-item <id>]...
+```
+
+- `fetch` is for a branch someone else pushed since the service last
+  fetched, such as an automation's pull request branch a session is to add
+  a correction to. `POST /v1/branches/fetch { cloneCredential, branch }`
+  reads the branch from the remote (404 `BRANCH_NOT_FOUND` when the
+  repository has none), fetches it into the mirror and the gateway
+  repository, not while a push of it is forwarded, and answers
+  `{ repo, branch, sha }`; the helper then fetches it into the clone as
+  `origin/<branch>`. Any session can clone any served repo, and each
+  refresh fetches every branch, so this adds no reach.
+- `pull-request` opens a pull request (above) from a branch the clone
+  pushed. `--auto-complete` is the last step of the way on after a refused
+  push ([Forwarding](#forwarding)).
+
+Both read the clone's credential from its git directory and print the
+service's answer as JSON. The `repo-coder` agent's instructions describe
+the way on after a refused push, asking the person first, and the starter
+`AGENTS.md` a person's folder gets says to ask.
+
 ### Submodules and first use
 
 The gateway also serves a repo by its URL: `/git/by-url/<host>/<path>`.
@@ -729,6 +760,11 @@ Start working in a repo:
 4. git push -u origin agent/<topic>             -> the sandbox remote; the helper supplies a token
 ```
 
+In a clone of a [push gateway](#the-push-gateway-opt-in) repo, step 4
+reaches the repository itself, to any branch but the protected ones, and
+`repo-branch.mjs` fetches a branch someone else pushed and opens pull
+requests ([A session's helper](#a-sessions-helper-repo-branch)).
+
 Add the shared folder next to the clone, as an extra folder (section 4.10).
 With `PS_DEFAULT_EXTRAS=shared` (the release stamp) every session has it
 already; the record's own entry then takes its place:
@@ -903,7 +939,8 @@ the push gateway on also needs its
   else's branch, a branch refused as not a fast-forward fetched for the
   session, a prefix as a deployment's limit), pull requests (into any
   branch the repository has, its default branch when none is named,
-  `prTargets` as an allow-list, auto-complete passed to the hook),
+  `prTargets` as an allow-list, auto-complete passed to the hook), the
+  `repo-branch` helper (a branch fetched now, a pull request opened),
   adoption with the gateway, changing a repo's gateway settings (and settling
   an interrupted change at the next start), clones following their repo onto
   and off the gateway, and unchanged behaviour without it.

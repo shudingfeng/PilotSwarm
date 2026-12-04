@@ -9,9 +9,11 @@
  */
 import { describe, it, before, after } from "node:test";
 import assert from "node:assert/strict";
+import { execFile } from "node:child_process";
 import fs from "node:fs";
 import http from "node:http";
 import path from "node:path";
+import { fileURLToPath } from "node:url";
 import { createRepoService, createRepoServiceFromEnv } from "../../examples/repo-workspaces/repo-service.mjs";
 import {
     GATEWAY_PRE_RECEIVE_MESSAGES as MESSAGES,
@@ -25,11 +27,13 @@ import {
     parsePrTargets,
     upstreamMessages,
 } from "../../examples/repo-workspaces/push-gateway.mjs";
-import { git, tryGit } from "../helpers/git-fixture.mjs";
+import { git, gitEnv, tryGit } from "../helpers/git-fixture.mjs";
 import { startGitTokenServer } from "../helpers/git-token-server.mjs";
 import {
     ISOLATED, commitIn, credentialOf, fixture, runCleanups, scratch, sha256, startService, tokenAsk, track, upstreamRepo,
 } from "../helpers/push-gateway-fixture.mjs";
+
+const BRANCH_HELPER = fileURLToPath(new URL("../../examples/repo-workspaces/repo-branch.mjs", import.meta.url));
 
 after(runCleanups);
 
@@ -543,6 +547,12 @@ describe("push gateway: a developer's branches (any branch but the protected one
         return { pullRequestId: pullRequests.length, url: `https://example.com/pr/${pullRequests.length}`, createdBy: "writer-1" };
     };
     const push = (dir, ...args) => tryGit(["-C", dir, "push", ...args], { env: svc.env });
+    /** Runs repo-branch.mjs in `cwd` as a session would, and resolves { ok, code, stdout, stderr }. */
+    const runBranch = (cwd, args) => new Promise((resolve) => {
+        execFile(process.execPath, [BRANCH_HELPER, ...args], { cwd, env: gitEnv(svc.env) }, (error, stdout, stderr) => {
+            resolve({ ok: !error, code: error ? error.code : 0, stdout: String(stdout), stderr: String(stderr) });
+        });
+    });
     /** A bare upstream whose default branch is trunk, with a develop branch too. */
     const trunkUpstream = async (fx, dir) => {
         const target = await upstreamRepo(fx, dir, "app.git");
@@ -635,6 +645,63 @@ describe("push gateway: a developer's branches (any branch but the protected one
         assert.deepEqual([develop.status, develop.body.error?.code], [400, "PR_TARGET_NOT_ALLOWED"], "an existing branch outside prTargets");
         const allowed = await pr({ targetRef: "release/1" });
         assert.deepEqual([allowed.status, allowed.body.targetRef], [200, "refs/heads/release/1"]);
+    });
+
+    it("fetches one branch now through repo-branch, for a branch someone else just pushed", async () => {
+        // An automation pushes a branch straight to the repository; the service has not fetched since.
+        const automation = path.join(scratch("ps-gw-dev-auto-"), "work");
+        await git(["clone", "-q", upstream, automation]);
+        await git(["-C", automation, "switch", "-q", "-c", "automation/new"]);
+        const theirs = await commitIn(automation, "new.txt");
+        await git(["-C", automation, "push", "-q", "origin", "HEAD:refs/heads/automation/new"]);
+        assert.equal((await tryGit(["-C", path.join(root, "gateways", "app.git"), "rev-parse", "--verify", "-q", "refs/heads/automation/new"])).ok, false);
+
+        const fetched = await runBranch(clone, ["fetch", "automation/new"]);
+        assert.equal(fetched.ok, true, fetched.stderr);
+        assert.deepEqual(JSON.parse(fetched.stdout), { repo: "app", branch: "automation/new", sha: theirs, tracking: "origin/automation/new" });
+        assert.equal(await git(["-C", clone, "rev-parse", "origin/automation/new"]), theirs, "the clone has it to switch to");
+        assert.equal(await git(["-C", path.join(root, "repos", "app.git"), "rev-parse", "refs/heads/automation/new"]), theirs);
+
+        const missing = await runBranch(clone, ["fetch", "no-such-branch"]);
+        assert.equal(missing.ok, false);
+        assert.match(missing.stderr, /repo-branch: BRANCH_NOT_FOUND: the repository has no branch no-such-branch/);
+        for (const [body, status, code] of [
+            [{ cloneCredential: "not-a-credential", branch: "automation/new" }, 403, "CLONE_CREDENTIAL_INVALID"],
+            [{ cloneCredential: credentialOf(clone), branch: "../x" }, 400, "BAD_REQUEST"],
+            [{ cloneCredential: credentialOf(clone), branch: "automation/new", depth: 1 }, 400, "BAD_REQUEST"],
+        ]) {
+            const refused = await svc.call("POST", "/v1/branches/fetch", body);
+            assert.deepEqual([refused.status, refused.body.error?.code], [status, code], JSON.stringify(body));
+        }
+    });
+
+    it("opens a pull request through repo-branch with the target, draft, auto-complete and description it is given", async () => {
+        const pushed = await push(clone, "origin", "HEAD:refs/heads/feature/helper");
+        assert.equal(pushed.ok, true, pushed.stderr);
+        const descriptionFile = path.join(scratch("ps-gw-dev-desc-"), "description.md");
+        fs.writeFileSync(descriptionFile, "Fixes the `thing`.\n\nIt was \"wrong\".");
+        const opened = await runBranch(clone, [
+            "pull-request", "feature/helper", "--into", "develop", "--title", "Helper", "--description-file", descriptionFile,
+            "--draft", "--auto-complete", "--requested-by", "ada@example.com", "--work-item", "7",
+        ]);
+        assert.equal(opened.ok, true, opened.stderr);
+        assert.equal(JSON.parse(opened.stdout).targetRef, "refs/heads/develop");
+        const request = pullRequests.at(-1);
+        assert.deepEqual(
+            [request.sourceRef, request.targetRef, request.title, request.isDraft, request.autoComplete, request.requestedBy, request.workItemIds],
+            ["refs/heads/feature/helper", "refs/heads/develop", "Helper", true, true, "ada@example.com", [7]],
+        );
+        assert.ok(request.description.startsWith("Fixes the `thing`.\n\nIt was \"wrong\".\n\n---\n"), request.description);
+        for (const [args, reason] of [
+            [["pull-request", "feature/helper"], /needs --title/],
+            [["pull-request", "feature/helper", "--title", "x", "--description", "a", "--description-file", descriptionFile], /not both/],
+            [["fetch", "feature/helper", "--draft"], /fetch takes a branch only/],
+            [["merge", "feature/helper"], /unknown command/],
+        ]) {
+            const misuse = await runBranch(clone, args);
+            assert.deepEqual([misuse.ok, misuse.code], [false, 2], args.join(" "));
+            assert.match(misuse.stderr, reason);
+        }
     });
 });
 

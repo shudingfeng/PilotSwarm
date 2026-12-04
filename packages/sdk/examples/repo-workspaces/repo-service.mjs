@@ -37,6 +37,8 @@
  *   GET/POST /git/by-url/<host>/<path>/...               the same, named by the repository's URL
  *                                                        (submodules); first use may mirror it
  *   POST   /v1/clones/submodules { cloneCredential, path }   a child clone credential for a submodule
+ *   POST   /v1/branches/fetch { cloneCredential, branch }    fetch one branch from the repository now
+ *                                                        (for a branch someone else just pushed)
  *   POST   /v1/pull-requests { cloneCredential, sourceRef, targetRef?, title, description?,
  *                              isDraft?, autoComplete?, workItemIds?, requestedBy? }   a pull request
  *                                                        from a branch this clone pushed through the
@@ -645,6 +647,7 @@ export function createRepoService(options) {
     const forwardsInFlight = new Set();
     const refLocks = new Map();
     const pullRequestsInFlight = new Map();
+    const branchFetches = new Map();
     const ensuredGateways = new Map();
     const hookServer = createHookServer({
         // The push's one-time key, checked before the hook's request is read.
@@ -2751,6 +2754,45 @@ export function createRepoService(options) {
             // Any session can clone any served repo already: the credential adds no reach, only its own push tokens.
             // The submodule clones from `url`, whatever form .gitmodules gives (a relative one would name the parent's gateway).
             return { cloneId, repo, name: entry.name, credential: secret, url: gatewayUrl(repo), rewrites: gatewayRewrites() };
+        },
+
+        /**
+         * Fetches one branch from the repository now, into the mirror and the
+         * gateway repository, for a branch someone else pushed since the last
+         * refresh: the clone's next fetch has it. Any session can clone any
+         * served repo, and a refresh fetches every branch, so this adds no reach.
+         */
+        async "POST /v1/branches/fetch"(body) {
+            if (!dataFields(body, ["cloneCredential", "branch"])) throw new ServiceError(400, "BAD_REQUEST", "a branch fetch takes only cloneCredential and branch");
+            const clone = cloneByCredential(body.cloneCredential);
+            const config = clone ? repos[clone.record.repo] : undefined;
+            if (!clone || !isGateway(config)) throw new ServiceError(403, "CLONE_CREDENTIAL_INVALID", "fetching a branch needs the credential of a gateway clone");
+            const branch = branchName(body.branch);
+            if (!branch) throw new ServiceError(400, "BAD_REQUEST", "branch must be a branch name, for example fix/topic or refs/heads/fix/topic");
+            const repo = clone.record.repo;
+            const ref = `refs/heads/${branch}`;
+            const key = `${repo}\n${ref}`;
+            // The same branch asked for twice at once is fetched once.
+            const running = branchFetches.get(key);
+            if (running) return running;
+            const fetched = (async () => {
+                await readyGateway(repo);
+                let tip;
+                try { tip = await readUpstreamRef(repo, config, ref); } catch (error) {
+                    emit("gateway.upstream_read_failed", { repo, ref, message: gitSaid(error) });
+                    throw new ServiceError(502, "UPSTREAM_UNAVAILABLE", `could not read ${ref} from the upstream; try again shortly`);
+                }
+                if (!tip) throw new ServiceError(404, "BRANCH_NOT_FOUND", `the repository has no branch ${branch}`);
+                // Not while a push of the same branch is forwarded: receive-pack would find the gateway's ref moved.
+                if (!await withRefLock(key, () => refetchBranch(repo, ref))) {
+                    throw new ServiceError(502, "UPSTREAM_UNAVAILABLE", `could not fetch ${ref} from the upstream; try again shortly`);
+                }
+                const sha = await runGit(["-C", gateways().gatewayPath(repo), "rev-parse", "--verify", `${ref}^{commit}`], { timeoutMs: INSPECT_TIMEOUT_MS });
+                emit("gateway.branch_fetched", { repo, ref, sha, cloneId: clone.cloneId, rootSessionId: clone.record.rootSessionId });
+                return { repo, branch, sha };
+            })().finally(() => branchFetches.delete(key));
+            branchFetches.set(key, fetched);
+            return fetched;
         },
 
         async "POST /v1/pull-requests"(body) {
