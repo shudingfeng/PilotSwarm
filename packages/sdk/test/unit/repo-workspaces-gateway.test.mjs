@@ -31,6 +31,7 @@ import { git, gitEnv, tryGit } from "../helpers/git-fixture.mjs";
 import { startGitTokenServer } from "../helpers/git-token-server.mjs";
 import {
     ADO, ISOLATED, adoRewrite, commitIn, credentialOf, fixture, runCleanups, scratch, sha256, startService, tokenAsk, track, upstreamRepo,
+    waitFor,
 } from "../helpers/push-gateway-fixture.mjs";
 
 const BRANCH_HELPER = fileURLToPath(new URL("../../examples/repo-workspaces/repo-branch.mjs", import.meta.url));
@@ -753,6 +754,40 @@ describe("push gateway: a developer's branches (any branch but the protected one
         const unknown = await pushTo("refs/heads/feature/later");
         assert.equal(unknown.ok, false);
         assert.ok(unknown.stderr.includes(`${MESSAGES.defaultBranchUnknown}: refs/heads/feature/later`), unknown.stderr);
+    });
+
+    it("keeps a branch fetch off a pushed branch until receive-pack has taken the push and exited", { timeout: 60_000 }, async () => {
+        const fx = await fixture();
+        const raceRoot = scratch("ps-gw-hold-");
+        const holding = await startService({
+            root: raceRoot,
+            repos: { app: { remote: await trunkUpstream(fx, scratch("ps-gw-hold-up-")), gateway: true } },
+            forwardPush: (request) => request.run(request.args, ISOLATED),
+        });
+        const work = (await holding.call("POST", "/v1/clones", { rootSessionId: "tree-hold", repo: "app" })).body.path;
+        const sha = await commitIn(work, "hold.txt");
+        // A post-receive hook in the gateway repository keeps receive-pack from exiting, after it has
+        // updated the ref, until the test lets it go: the window in which the push's lock must still hold.
+        const flags = scratch("ps-gw-hold-flags-");
+        const started = path.join(flags, "started");
+        const release = path.join(flags, "release");
+        const sh = (file) => file.replace(/\\/g, "/");
+        fs.writeFileSync(path.join(raceRoot, "gateways", "app.git", "hooks", "post-receive"),
+            `#!/bin/sh\ncat >/dev/null\n: > '${sh(started)}'\nwhile [ ! -f '${sh(release)}' ]; do sleep 0.1; done\n`, { mode: 0o755 });
+        const pushing = tryGit(["-C", work, "push", "origin", "HEAD:refs/heads/feature/hold"], { env: holding.env });
+        await waitFor(() => fs.existsSync(started));
+        const fetching = holding.call("POST", "/v1/branches/fetch", { cloneCredential: credentialOf(work), branch: "feature/hold" });
+        let timer;
+        const first = await Promise.race([
+            fetching.then(() => "fetched"),
+            new Promise((resolve) => { timer = setTimeout(() => resolve("waiting"), 2_000); }),
+        ]).finally(() => clearTimeout(timer));
+        fs.writeFileSync(release, "");
+        const pushed = await pushing;
+        assert.equal(first, "waiting", "the fetch waits for receive-pack");
+        assert.equal(pushed.ok, true, pushed.stderr);
+        const fetched = await fetching;
+        assert.deepEqual([fetched.status, fetched.body.sha], [200, sha]);
     });
 });
 

@@ -1133,19 +1133,33 @@ export function createRepoService(options) {
         return { username: "x-clone", password: mintPushToken({ cloneId: clone.cloneId, rootSessionId: clone.record.rootSessionId, repo }) };
     }
 
-    /** Runs `fn` with no other forward of the same repo and branch running. */
-    async function withRefLock(key, fn) {
-        let release;
-        const gate = new Promise((resolve) => { release = resolve; });
+    /**
+     * Waits for the lock of one repo and branch (a forward, or a branch fetch
+     * writing the gateway's ref); resolves a function that releases it, once.
+     */
+    async function acquireRefLock(key) {
+        let open;
+        const gate = new Promise((resolve) => { open = resolve; });
         const previous = refLocks.get(key) ?? Promise.resolve();
         const current = previous.then(() => gate);
         refLocks.set(key, current);
         await previous;
+        let released = false;
+        return () => {
+            if (released) return;
+            released = true;
+            open();
+            if (refLocks.get(key) === current) refLocks.delete(key);
+        };
+    }
+
+    /** Runs `fn` with no other forward of the same repo and branch running. */
+    async function withRefLock(key, fn) {
+        const release = await acquireRefLock(key);
         try {
             return await fn();
         } finally {
             release();
-            if (refLocks.get(key) === current) refLocks.delete(key);
         }
     }
 
@@ -1370,7 +1384,19 @@ export function createRepoService(options) {
         if (head.toLowerCase() === branch.toLowerCase()) return refused(messages.defaultBranch);
         const quarantine = quarantineEnv(context.repo, body.quarantine);
         if (!quarantine) return { ok: false, message: `${messages.notThroughService}: the pushed objects are not in this repo's quarantine` };
-        return withRefLock(`${context.repo}\n${ref}`, () => forwardGatewayPush(context, config, { ref, old: oldSha, new: newSha }, quarantine));
+        const release = await acquireRefLock(`${context.repo}\n${ref}`);
+        let answer;
+        try {
+            answer = await forwardGatewayPush(context, config, { ref, old: oldSha, new: newSha }, quarantine);
+        } catch (error) {
+            release();
+            throw error;
+        }
+        // receive-pack updates the gateway's ref only after the hook answers: a push it takes holds the
+        // lock until its request ends, so nothing (a branch fetch) moves that ref in between.
+        if (answer.ok && !context.closed) context.held.push(release);
+        else release();
+        return answer;
     }
 
     async function forwardGatewayPush(context, config, update, quarantine) {
@@ -1546,8 +1572,14 @@ export function createRepoService(options) {
             // The hook proves it runs for this push with a one-time key, bound to the pushing clone.
             const push = randomBytes(32).toString("base64url");
             const key = digest(push).toString("hex");
-            pushContexts.set(key, { cloneId: token.cloneId, rootSessionId: token.rootSessionId, repo });
-            onClose = () => pushContexts.delete(key);
+            // `held`: the branch lock a push the hook took keeps until receive-pack has updated the ref and exited.
+            const context = { cloneId: token.cloneId, rootSessionId: token.rootSessionId, repo, held: [], closed: false };
+            pushContexts.set(key, context);
+            onClose = () => {
+                context.closed = true;
+                pushContexts.delete(key);
+                for (const release of context.held.splice(0)) release();
+            };
             try {
                 env = {
                     REPO_SERVICE_GATEWAY_HOOK_URL: await hookServer.url(),
@@ -2794,7 +2826,8 @@ export function createRepoService(options) {
                     throw new ServiceError(502, "UPSTREAM_UNAVAILABLE", `could not read ${ref} from the upstream; try again shortly`);
                 }
                 if (!tip) throw new ServiceError(404, "BRANCH_NOT_FOUND", `the repository has no branch ${branch}`);
-                // Not while a push of the same branch is forwarded: receive-pack would find the gateway's ref moved.
+                // Not while a push of the same branch is forwarded or receive-pack still takes it (its lock lasts
+                // until receive-pack exits): receive-pack's own update of the gateway's ref expects the old value.
                 if (!await withRefLock(key, () => refetchBranch(repo, ref))) {
                     throw new ServiceError(502, "UPSTREAM_UNAVAILABLE", `could not fetch ${ref} from the upstream; try again shortly`);
                 }

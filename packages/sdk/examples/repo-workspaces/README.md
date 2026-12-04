@@ -408,7 +408,9 @@ is refused unread:
    no limit). Any other branch can be pushed, also one someone else made,
    such as an automation's pull request branch: a commit on top of it is a
    fast-forward, and the upstream takes nothing else.
-2. One forward per repo and branch runs at a time. Its intent
+2. One forward per repo and branch runs at a time, and a push the gateway
+   takes keeps its branch's lock until receive-pack has updated the gateway
+   repository's ref and exited. Its intent
    `{ opId, cloneId, rootSessionId, repo, ref, old, new }` is written to the
    state file first.
 3. `forwardPush` forwards it: by default `git push --porcelain <remote>
@@ -519,7 +521,8 @@ node /app/packages/sdk/examples/repo-workspaces/repo-branch.mjs pull-request <br
   a correction to. `POST /v1/branches/fetch { cloneCredential, branch }`
   reads the branch from the remote (404 `BRANCH_NOT_FOUND` when the
   repository has none), fetches it into the mirror and the gateway
-  repository, not while a push of it is forwarded, and answers
+  repository, not while a push of it is forwarded or receive-pack still
+  takes it, and answers
   `{ repo, branch, sha }`; the helper then fetches it into the clone as
   `origin/<branch>`. Any session can clone any served repo, and each
   refresh fetches every branch, so this adds no reach.
