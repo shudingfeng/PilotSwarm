@@ -50,7 +50,8 @@ exit $status
 `;
 }
 
-function basicCredentials(header) {
+/** The user and password of an HTTP Basic authorization header; null for anything else. */
+export function basicCredentials(header) {
     const match = /^Basic\s+(\S+)$/i.exec(header || "");
     if (!match) return null;
     const decoded = Buffer.from(match[1], "base64").toString("utf8");
@@ -80,6 +81,64 @@ function parseCgiHead(buffer) {
         } else headers[key] = value;
     }
     return { status, statusText, headers, body: buffer.subarray(end + sepLength) };
+}
+
+/**
+ * Runs git-http-backend for one smart HTTP request. `pathInfo` names the
+ * repository under `projectRoot` and the git service; the caller has checked
+ * the credentials and the path. `env` adds to the backend's environment, and
+ * so to receive-pack's hooks; `onClose` runs when the backend has exited.
+ */
+export function serveGitHttp(req, res, { projectRoot, pathInfo, user, env: extraEnv = {}, httpBackend, onClose }) {
+    const url = new URL(req.url, "http://repo-service");
+    const env = {
+        PATH: process.env.PATH ?? "/usr/bin:/bin",
+        HOME: process.env.HOME ?? "/tmp",
+        GIT_CONFIG_NOSYSTEM: "1",
+        GIT_PROJECT_ROOT: projectRoot,
+        GIT_HTTP_EXPORT_ALL: "1",
+        // http-backend enables receive-pack only for an authenticated user.
+        REMOTE_USER: user || "token",
+        REMOTE_ADDR: req.socket.remoteAddress ?? "127.0.0.1",
+        GATEWAY_INTERFACE: "CGI/1.1",
+        SERVER_PROTOCOL: `HTTP/${req.httpVersion}`,
+        REQUEST_METHOD: req.method,
+        PATH_INFO: pathInfo,
+        QUERY_STRING: url.search.replace(/^\?/, ""),
+        CONTENT_TYPE: req.headers["content-type"] ?? "",
+        ...(req.headers["content-length"] ? { CONTENT_LENGTH: req.headers["content-length"] } : {}),
+        ...(req.headers["content-encoding"] ? { HTTP_CONTENT_ENCODING: req.headers["content-encoding"] } : {}),
+        ...(req.headers["git-protocol"] ? { GIT_PROTOCOL: req.headers["git-protocol"] } : {}),
+        ...extraEnv,
+    };
+    const backend = httpBackend ?? "git-http-backend";
+    const [file, argv] = backend === "git-http-backend" ? ["git", ["http-backend"]] : [backend, []];
+    const child = spawn(file, argv, { env, stdio: ["pipe", "pipe", "pipe"] });
+    res.on("close", () => { if (child.exitCode === null && child.signalCode === null) child.kill("SIGKILL"); });
+    child.stdin.on("error", () => { /* the backend may exit before reading a rejected body */ });
+    req.pipe(child.stdin);
+    let head = Buffer.alloc(0);
+    let started = false;
+    child.stdout.on("data", (chunk) => {
+        if (started) { res.write(chunk); return; }
+        head = Buffer.concat([head, chunk]);
+        const parsed = parseCgiHead(head);
+        if (!parsed) return;
+        started = true;
+        res.writeHead(parsed.status, parsed.statusText, parsed.headers);
+        if (parsed.body.length) res.write(parsed.body);
+    });
+    const fail = (message) => {
+        if (res.headersSent || res.writableEnded) { res.end(); return; }
+        res.writeHead(502, { "Content-Type": "text/plain" });
+        res.end(message);
+    };
+    child.on("error", (error) => fail(`git-http-backend failed to start: ${error.message}\n`));
+    child.on("close", () => {
+        if (!started) fail("git-http-backend gave no response\n");
+        else res.end();
+        onClose?.();
+    });
 }
 
 /**
@@ -157,52 +216,7 @@ export function createSandboxRemotes(options) {
             res.end("no such sandbox\n");
             return true;
         }
-        const env = {
-            PATH: process.env.PATH ?? "/usr/bin:/bin",
-            HOME: process.env.HOME ?? "/tmp",
-            GIT_CONFIG_NOSYSTEM: "1",
-            GIT_PROJECT_ROOT: remotesDir,
-            GIT_HTTP_EXPORT_ALL: "1",
-            // http-backend enables receive-pack only for an authenticated user.
-            REMOTE_USER: credentials.user || "token",
-            REMOTE_ADDR: req.socket.remoteAddress ?? "127.0.0.1",
-            GATEWAY_INTERFACE: "CGI/1.1",
-            SERVER_PROTOCOL: `HTTP/${req.httpVersion}`,
-            REQUEST_METHOD: req.method,
-            PATH_INFO: pathInfo,
-            QUERY_STRING: url.search.replace(/^\?/, ""),
-            CONTENT_TYPE: req.headers["content-type"] ?? "",
-            ...(req.headers["content-length"] ? { CONTENT_LENGTH: req.headers["content-length"] } : {}),
-            ...(req.headers["content-encoding"] ? { HTTP_CONTENT_ENCODING: req.headers["content-encoding"] } : {}),
-            ...(req.headers["git-protocol"] ? { GIT_PROTOCOL: req.headers["git-protocol"] } : {}),
-        };
-        const backend = options.httpBackend ?? "git-http-backend";
-        const [file, argv] = backend === "git-http-backend" ? ["git", ["http-backend"]] : [backend, []];
-        const child = spawn(file, argv, { env, stdio: ["pipe", "pipe", "pipe"] });
-        res.on("close", () => { if (child.exitCode === null && child.signalCode === null) child.kill("SIGKILL"); });
-        child.stdin.on("error", () => { /* the backend may exit before reading a rejected body */ });
-        req.pipe(child.stdin);
-        let head = Buffer.alloc(0);
-        let started = false;
-        child.stdout.on("data", (chunk) => {
-            if (started) { res.write(chunk); return; }
-            head = Buffer.concat([head, chunk]);
-            const parsed = parseCgiHead(head);
-            if (!parsed) return;
-            started = true;
-            res.writeHead(parsed.status, parsed.statusText, parsed.headers);
-            if (parsed.body.length) res.write(parsed.body);
-        });
-        const fail = (message) => {
-            if (res.headersSent || res.writableEnded) { res.end(); return; }
-            res.writeHead(502, { "Content-Type": "text/plain" });
-            res.end(message);
-        };
-        child.on("error", (error) => fail(`git-http-backend failed to start: ${error.message}\n`));
-        child.on("close", () => {
-            if (!started) fail("git-http-backend gave no response\n");
-            else res.end();
-        });
+        serveGitHttp(req, res, { projectRoot: remotesDir, pathInfo, user: credentials.user, httpBackend: options.httpBackend });
         return true;
     }
 
