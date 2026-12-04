@@ -132,6 +132,24 @@ test("managed construction cannot read service state before mount validation and
     assert.throws(() => acquireWriterGuard(path.join(dir, "absent")), { code: "ENOENT" });
 });
 
+test("managed writers add repos at run time only with the push gateway on, keeping its repositories private", () => {
+    const seen = [];
+    const fake = {
+        verifyMounts() {},
+        acquireGuard() {},
+        create(env, storage) { seen.push({ env, storage }); return "service"; },
+    };
+    const adding = { ...managedEnv, REPO_SERVICE_REGISTER_PREFIXES: "https://example.test/team/" };
+    assert.throws(() => createManagedRepoService(adding, {}, fake), /do not accept runtime URL registration without the push gateway/);
+    assert.throws(() => createManagedRepoService({ ...adding, REPO_SERVICE_GATEWAY: "maybe" }, {}, fake), /REPO_SERVICE_GATEWAY must be on or off/);
+    assert.equal(seen.length, 0);
+    assert.equal(createManagedRepoService({ ...adding, REPO_SERVICE_GATEWAY: "on" }, {}, fake), "service");
+    const [{ env, storage }] = seen;
+    assert.equal(env.REPO_SERVICE_REGISTER_PREFIXES, "https://example.test/team/");
+    assert.equal(Object.hasOwn(storage, "registerPrefixes"), false, "the deployment's prefixes reach the service");
+    assert.deepEqual([storage.remotesDir, storage.gatewaysDir], ["/var/lib/repo-service/remotes", "/var/lib/repo-service/gateways"]);
+});
+
 test("a private sandbox survives a service restart and never appears below the data root", async (t) => {
     const dir = scratch(t);
     const fixture = await createGitFixture();
