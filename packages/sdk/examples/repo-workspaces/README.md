@@ -678,11 +678,16 @@ removal.
 
 Looking inside a clone (step 1a, and the same look before a removal on
 request) runs git next to the service, on files the session wrote, so it
-runs nothing the clone's configuration names: every filter driver the clone
-configures is switched off for the status (a clone whose configuration
-cannot be read first, or whose driver name has an `=`, gets no dirty check),
-submodules are not looked into, the file system monitor stays off, and a
-missing object is never fetched (`GIT_NO_LAZY_FETCH`, git 2.44 or later).
+runs nothing the clone's configuration names. The status that finds
+uncommitted work uses the clone's work tree, index and objects with a git
+directory the service makes for it outside the exports: a `HEAD` at the
+clone's commit and a configuration of the service's own, taken from the
+mirror (what git found the volume can do, the object format). The clone's
+own configuration and `info/attributes`, which could name a filter or a file
+system monitor, and which the session could change while git reads them,
+are never read for it. Submodules are not looked into, and a missing object
+is never fetched (`GIT_NO_LAZY_FETCH`, git 2.44 or later). Untracked files
+that only the clone's `info/exclude` ignores count as uncommitted work.
 Every command the service runs on a clone, git or not, runs as the clone's
 uid with a fixed environment: `PATH`, no home, no global or system git
 configuration. Git there never goes through the deployment's `runGit`,

@@ -73,6 +73,7 @@ import { execFile } from "node:child_process";
 import { createHash, randomBytes, timingSafeEqual } from "node:crypto";
 import fs from "node:fs";
 import http from "node:http";
+import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import {
@@ -1887,33 +1888,80 @@ export function createRepoService(options) {
     }
 
     /**
+     * The settings a git directory for a status of a clone of `repo` needs,
+     * from the repo's mirror (the service's own, made on the same volume): what
+     * git found the file system can do, and the object format.
+     */
+    async function statusConfig(repo) {
+        let out = "";
+        try {
+            out = await runGit(["config", "--file", path.join(mirrorPath(repo), "config"), "--null", "--get-regexp",
+                "^core\\.(filemode|symlinks|ignorecase|precomposeunicode)$|^extensions\\.objectformat$"], { timeoutMs: INSPECT_TIMEOUT_MS });
+        } catch { /* git's defaults */ }
+        const core = [];
+        let objectFormat = null;
+        for (const item of String(out).split("\0")) {
+            const [key, value] = [item.slice(0, item.indexOf("\n")), item.slice(item.indexOf("\n") + 1)];
+            if (key === "extensions.objectformat" && /^sha(?:1|256)$/.test(value)) objectFormat = value;
+            else if (key.startsWith("core.") && /^(?:true|false)$/.test(value)) core.push(`\t${key.slice("core.".length)} = ${value}\n`);
+        }
+        // An object format needs repository format 1.
+        return `[core]\n\trepositoryformatversion = ${objectFormat ? 1 : 0}\n\tbare = false\n${core.join("")}`
+            + (objectFormat ? `[extensions]\n\tobjectformat = ${objectFormat}\n` : "");
+    }
+
+    /**
+     * Whether a clone holds changes no commit has: git status of the clone's
+     * work tree, index and objects against a git directory the service makes
+     * for it, outside the exports. The clone's own git directory has the
+     * session's configuration and info/attributes, which can name commands
+     * (a filter, a file system monitor) and change while git reads them; this
+     * one has a HEAD at `head` and a configuration of the service's own.
+     */
+    async function cloneIsDirty(target, repo, head) {
+        const config = await statusConfig(repo);
+        const gitDir = fs.mkdtempSync(path.join(os.tmpdir(), "repo-service-status-"));
+        try {
+            for (const dir of ["objects", "refs"]) fs.mkdirSync(path.join(gitDir, dir));
+            fs.writeFileSync(path.join(gitDir, "HEAD"), head ? `${head}\n` : "ref: refs/heads/unborn\n");
+            fs.writeFileSync(path.join(gitDir, "config"), config);
+            // The clone's uid reads it; only the service writes it.
+            for (const dir of ["", "objects", "refs"]) fs.chmodSync(path.join(gitDir, dir), 0o755);
+            for (const file of ["HEAD", "config"]) fs.chmodSync(path.join(gitDir, file), 0o644);
+            // --no-optional-locks: looking must not rewrite the index. Submodules are not looked into.
+            const out = await cloneGit(["-c", "safe.directory=*", "-c", "core.fsmonitor=false", "--no-optional-locks",
+                "status", "--porcelain", "--untracked-files=normal", "--ignore-submodules=all"], {
+                timeoutMs: INSPECT_TIMEOUT_MS,
+                env: {
+                    GIT_DIR: gitDir,
+                    GIT_WORK_TREE: target,
+                    GIT_INDEX_FILE: path.join(target, ".git", "index"),
+                    GIT_OBJECT_DIRECTORY: path.join(target, ".git", "objects"),
+                    GIT_ATTR_NOSYSTEM: "1",
+                },
+            });
+            return out.length > 0;
+        } finally {
+            fs.rmSync(gitDir, { recursive: true, force: true });
+        }
+    }
+
+    /**
      * What a clone held when it was removed: its branch, its commit, and work
-     * that no remote has. Git runs as the session uid, never as root: the
-     * clone's own config can name commands (a clean filter, for one), and a
-     * session writes that config. Each fact that cannot be read is left out
+     * that no remote has. Git runs as the session uid, never as root, and the
+     * status that finds uncommitted work reads none of the clone's own
+     * configuration (cloneIsDirty). Each fact that cannot be read is left out
      * and noted in inspectError; the removal goes ahead.
      */
-    async function inspectClone(target) {
+    async function inspectClone(target, repo) {
         const git = (args) => cloneGit(["-C", target, ...args], { timeoutMs: INSPECT_TIMEOUT_MS });
         const facts = { branch: null, head: null };
         const errors = [];
         facts.branch = (await git(["symbolic-ref", "--short", "-q", "HEAD"]).catch(() => "")) || null;
         facts.head = (await git(["rev-parse", "-q", "--verify", "HEAD^{commit}"]).catch(() => "")) || null;
         try {
-            // A filter runs a command its configuration names, and the session
-            // writes that configuration: every driver it defines is switched off
-            // for this status, read first without running anything (a failed
-            // read skips the status). A name `-c` cannot carry (one with "=")
-            // stops the look instead.
-            const defined = await git(["config", "--null", "--list"]);
-            const drivers = new Set(String(defined).split("\0").map((item) => /^filter\.(.+)\.[^.\n]+(?:\n|$)/.exec(item)?.[1]).filter(Boolean));
-            if ([...drivers].some((driver) => driver.includes("="))) throw new Error("the clone configures a filter that cannot be switched off");
-            const filtersOff = [...drivers].flatMap((driver) => ["clean=", "smudge=", "process=", "required=false"].flatMap((setting) => ["-c", `filter.${driver}.${setting}`]));
-            // --no-optional-locks: looking must not rewrite the index. Submodules,
-            // with configurations of their own, are not looked into.
-            facts.dirty = (await git(["--no-optional-locks", "-c", "core.fsmonitor=false", ...filtersOff,
-                "status", "--porcelain", "--untracked-files=normal", "--ignore-submodules=all"])).length > 0;
-        } catch (error) { errors.push(`status: ${String(error?.message ?? error).slice(0, 200)}`); }
+            facts.dirty = await cloneIsDirty(target, repo, facts.head);
+        } catch (error) { errors.push(`status: ${String(error?.stderr || error?.message || error).trim().slice(0, 200)}`); }
         try {
             facts.unpushedCommits = Number(await git(["rev-list", "--count", "--branches", "--not", "--remotes"]));
         } catch (error) { errors.push(`unpushed: ${String(error?.message ?? error).slice(0, 200)}`); }
@@ -1947,7 +1995,7 @@ export function createRepoService(options) {
             if (exists && !segmentsAreReal(root, checkout)) {
                 throw new ServiceError(409, "CHECKOUT_UNSAFE", `${checkout} or its .git is not a plain folder; refusing to delete through a link`);
             }
-            const facts = exists ? await inspectClone(target) : { inspectError: "the folder was already gone" };
+            const facts = exists ? await inspectClone(target, record.repo) : { inspectError: "the folder was already gone" };
             await removeCheckout(target);
             // The tree's folder goes with its last clone. rmdir removes only an
             // empty folder, and segmentsAreReal above checked it is no link.
