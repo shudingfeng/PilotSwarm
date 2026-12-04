@@ -352,6 +352,68 @@ describe("push gateway: submodules through child clone credentials (4.6)", () =>
     });
 });
 
+describe("push gateway: a submodule's own submodule (4.6)", () => {
+    let svc;
+    const runSubmodule = (cwd, args) => new Promise((resolve) => {
+        execFile(process.execPath, [SUBMODULE, ...args], { cwd, env: gitEnv(svc.env) }, (error, stdout, stderr) => {
+            resolve({ ok: !error, stdout: String(stdout), stderr: String(stderr) });
+        });
+    });
+    /** Commits a .gitmodules naming each [name, path, url, commit] to the main branch of `upstream`; returns the commit. */
+    const withSubmodules = async (upstream, submodules) => {
+        const work = path.join(scratch("ps-gw-nest-work-"), "work");
+        await git(["clone", "-q", upstream, work]);
+        fs.writeFileSync(path.join(work, ".gitmodules"), submodules.map(([name, at, url]) => `[submodule "${name}"]\n\tpath = ${at}\n\turl = ${url}\n`).join(""));
+        await git(["-C", work, "add", ".gitmodules"]);
+        for (const [, at, , commit] of submodules) await git(["-C", work, "update-index", "--add", "--cacheinfo", `160000,${commit},${at}`]);
+        await git(["-C", work, "commit", "-q", "-m", "submodules"]);
+        await git(["-C", work, "push", "-q", "origin", "HEAD:refs/heads/main"]);
+        return git(["-C", work, "rev-parse", "HEAD"]);
+    };
+    before(async () => {
+        const fx = await fixture();
+        const ado = scratch("ps-gw-nest-ado-");
+        const util = await upstreamRepo(fx, ado, "util");
+        const lib = await upstreamRepo(fx, ado, "lib");
+        const app = await upstreamRepo(fx, ado, "app");
+        // app has lib as a submodule, and lib has util.
+        const libMain = await withSubmodules(lib, [["util", "deps/util", `${ADO}util`, await git(["-C", util, "rev-parse", "refs/heads/main"])]]);
+        await withSubmodules(app, [["lib", "libs/lib", `${ADO}lib`, libMain]]);
+        const rewrite = adoRewrite(ado);
+        svc = await startService({
+            root: scratch("ps-gw-nest-"),
+            stateFile: path.join(scratch("ps-gw-nest-state-"), "state.json"),
+            repos: Object.fromEntries(["app", "lib", "util"].map((name) => [name, { remote: `${ADO}${name}`, upstream: path.join(ado, name), gateway: true }])),
+            runGit: (args) => git(args, { env: rewrite }),
+        });
+    });
+
+    it("moves a submodule's own submodule back when its repo leaves the gateway, and leaves the submodule between", async () => {
+        const top = (await svc.call("POST", "/v1/clones", { rootSessionId: "tree-n", repo: "app" })).body.path;
+        const lib = path.join(top, "libs", "lib");
+        const util = path.join(lib, "deps", "util");
+        const first = await runSubmodule(top, ["init", "libs/lib"]);
+        assert.equal(first.ok, true, first.stderr);
+        // Registered with lib's own credential.
+        const nested = await runSubmodule(lib, ["init", "deps/util"]);
+        assert.equal(nested.ok, true, nested.stderr);
+        assert.deepEqual(Object.keys(svc.service.state().childClones).sort(),
+            ["sessions/tree-n/app/libs/lib", "sessions/tree-n/app/libs/lib/deps/util"]);
+        const utilSecret = fs.readFileSync(path.join(await git(["-C", util, "rev-parse", "--absolute-git-dir"]), "repo-service", "credential"), "utf8");
+        await svc.service.beginGatewayChange("util", { gateway: false });
+        await svc.service.commitGatewayChange("util", { gateway: false });
+
+        const asked = await tokenAsk(svc, "git/util.git", utilSecret);
+        assert.deepEqual([asked.status, asked.body.error.code], [403, "GATEWAY_LEFT"]);
+        assert.match(asked.body.error.message, /Run the command again/);
+        assert.equal(await git(["-C", util, "remote", "get-url", "origin"]), `${ADO}util`);
+        assert.equal(await git(["-C", lib, "config", "submodule.util.url"]), `${ADO}util`, "the submodule between names the repository");
+        assert.equal((await tryGit(["-C", util, "config", "--get-regexp", "^url\\..*\\.insteadof$"])).stdout, "", "no rewrite to the gateway is left");
+        assert.deepEqual(Object.keys(svc.service.state().childClones), ["sessions/tree-n/app/libs/lib"], "lib, still a gateway repo, keeps its record");
+        assert.equal(await git(["-C", lib, "remote", "get-url", "origin"]), `${svc.base}/git/lib.git`);
+    });
+});
+
 describe("push gateway: first-use mirroring in gateway mode (4.6)", () => {
     let svc;
     let root;
