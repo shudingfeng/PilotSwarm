@@ -108,6 +108,21 @@ describe("repo service: clones", () => {
             assert.throws(() => createRepoService({ root: fx.root, repos: {}, checkoutWorkers }), /checkoutWorkers must be a whole number from 1/);
         }
     });
+
+    it("answers a failure it did not expect in its own words, and logs what went wrong", async () => {
+        const fx = await fixture();
+        const events = [];
+        const svc = await serviceFor(fx, {
+            repos: { broken: { remote: "https://example.com/team/broken.git", upstream: path.join(fx.root, "no-such-upstream.git") } },
+            log: (entry) => events.push(entry),
+        });
+        const made = await svc.call("POST", "/v1/clones", { rootSessionId: "tree-x", repo: "broken" });
+        assert.deepEqual([made.status, made.body.error.code], [500, "INTERNAL"]);
+        assert.doesNotMatch(made.body.error.message, /fetch|no-such-upstream|git /, "no git command line reaches the caller");
+        const logged = events.find((entry) => entry.event === "request.failed");
+        assert.deepEqual([logged?.method, logged?.path], ["POST", "/v1/clones"]);
+        assert.match(logged.message, /no-such-upstream/, "the log has what git said");
+    });
 });
 
 describe("repo service: removing a clone", () => {

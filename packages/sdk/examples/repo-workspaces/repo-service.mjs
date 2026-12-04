@@ -2705,7 +2705,12 @@ export function createRepoService(options) {
             reply(200, await handler(text ? JSON.parse(text) : {}, url.searchParams, req));
         } catch (error) {
             if (error instanceof ServiceError) return reply(error.status, { error: { code: error.code, message: error.message } });
-            reply(500, { error: { code: "INTERNAL", message: String(error?.message ?? error) } });
+            // Anything else (a git failure, with its command line, for one) goes to the log only.
+            emit("request.failed", {
+                method: req.method, path: url.pathname,
+                message: error?.stderr ? gitSaid(error) : String(error?.message ?? error).slice(0, 500),
+            });
+            reply(500, { error: { code: "INTERNAL", message: "the repo service could not complete the request; its log has the details" } });
         }
     });
 

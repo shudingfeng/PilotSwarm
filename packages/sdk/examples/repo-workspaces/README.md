@@ -434,7 +434,9 @@ it always did; a deployment's `runGit` keeps credentials out of git's
 arguments the same way, and for the gateway's read of a remote ref and its
 fetch of a forwarded branch the service applies `run`'s rule too. What the
 service answers a caller never carries a git command line or a hook's own
-text: those go to the log, git's part as what git wrote on stderr.
+text: those go to the log, git's part as what git wrote on stderr. Any
+failure the service did not foresee, on any endpoint, is answered
+`INTERNAL` (500) with fixed text and logged as `request.failed`.
 
 ### Pull requests
 
