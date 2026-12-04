@@ -260,6 +260,7 @@ describe("adding a repo at run time (POST /v1/repos)", () => {
         const failed = await call("POST", "/v1/repos", { upstream: upstream("missing") });
         assert.equal(failed.status, 502);
         assert.equal(failed.body.error.code, "REPO_FETCH_FAILED");
+        assert.doesNotMatch(failed.body.error.message, /fetch -q|--prune|git -C/, "the answer carries no git command line");
         assert.equal(fs.existsSync(path.join(root, "repos", "missing.git")), false);
         assert.equal(fs.existsSync(path.join(root, "remotes", "missing.git")), false);
         const listed = (await call("GET", "/v1/repos")).body;

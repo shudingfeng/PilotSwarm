@@ -293,9 +293,10 @@ export function createGatewayRemotes(options) {
 /**
  * The loopback server gateway hooks call back on: started on first use,
  * on 127.0.0.1 and a free port, so worker pods never reach it. `handle`
- * gets the hook's request and returns { ok, message }.
+ * gets the hook's request and returns { ok, message }; a failure is passed
+ * to `onError` and answered without its text, which reaches the session.
  */
-export function createHookServer(handle) {
+export function createHookServer(handle, onError = () => {}) {
     let server = null;
     let started = null;
     const url = () => (started ??= new Promise((resolve, reject) => {
@@ -310,7 +311,8 @@ export function createHookServer(handle) {
                 for await (const chunk of req) chunks.push(chunk);
                 reply(200, await handle(JSON.parse(Buffer.concat(chunks).toString() || "{}")));
             } catch (error) {
-                reply(500, { ok: false, message: `push-gateway: ${String(error?.message ?? error)}` });
+                try { onError(error); } catch { /* logging never fails a push */ }
+                reply(500, { ok: false, message: "push-gateway: the push could not be checked" });
             }
         });
         server.once("error", (error) => {

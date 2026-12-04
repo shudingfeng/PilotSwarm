@@ -395,13 +395,28 @@ describe("push gateway: compatibility (4.7)", () => {
         const preparer = createRepoService({ root, repos: { app: { remote: fx.remote } }, runGit: (args) => git(args), log: () => {} });
         try { await preparer.prepare(); } finally { await preparer.close(); }
         await git(["-C", path.join(root, "repos", "app.git"), "remote", "set-url", "origin", definition.remote]);
-        const svc = await startService({ root, stateFile, repos: {} });
+        let failGateway = false;
+        // The service's own git, failing with a deployment's argument in its command line.
+        const runGit = async (args) => {
+            if (failGateway && args[0] === "init" && String(args.at(-1)).includes(`${path.sep}gateways${path.sep}`)) {
+                throw Object.assign(new Error(`git -c http.extraHeader=Authorization: Bearer leaked-value ${args.join(" ")} failed`),
+                    { stderr: "fatal: cannot make the gateway repository" });
+            }
+            return git(args);
+        };
+        const svc = await startService({ root, stateFile, repos: {}, runGit });
         for (const bad of [{ ...definition, gateway: "yes" }, { ...definition, prTargets: ["a b"] }]) {
             await assert.rejects(svc.service.adoptPreparedRepository("app", bad), { code: "BAD_REQUEST" }, JSON.stringify(bad));
         }
         assert.deepEqual(await svc.service.adoptPreparedRepository("app", definition), { repo: "app", defaultBranch: "main" });
         const expected = { ...definition, upstream: definition.remote, adopt: { agents: false, skills: false, instructions: false } };
         assert.deepEqual(svc.service.getRepositoryConfig("app"), expected);
+        failGateway = true;
+        const notReady = await svc.call("POST", "/v1/clones", { rootSessionId: "tree-a", repo: "app" });
+        failGateway = false;
+        assert.deepEqual([notReady.status, notReady.body.error.code], [502, "GATEWAY_NOT_READY"]);
+        assert.doesNotMatch(notReady.body.error.message, /leaked-value|init/, "no git command line reaches the caller");
+        assert.equal(svc.events.findLast((entry) => entry.event === "gateway.not_ready").message, "fatal: cannot make the gateway repository");
         const made = await svc.call("POST", "/v1/clones", { rootSessionId: "tree-a", repo: "app" });
         assert.equal(made.status, 200, JSON.stringify(made.body));
         assert.equal(await git(["-C", made.body.path, "remote", "get-url", "origin"]), `${svc.base}/git/app.git`);
@@ -461,10 +476,13 @@ describe("push gateway: compatibility (4.7)", () => {
 
         const cutover = await startService({
             root, stateFile, repos: repos(true), mintToken, upstreamTokens: false,
-            // The deployment's forward adds its own credential, as a header, to the push.
-            forwardPush: (request) => request.run([
-                "-c", `http.extraHeader=Authorization: Basic ${Buffer.from(`x-token:${tokens.mintToken()}`).toString("base64")}`, ...request.args,
-            ], ISOLATED),
+            // The deployment's forward adds its own credential to the push, through the environment only.
+            forwardPush: (request) => request.run(request.args, {
+                ...ISOLATED,
+                GIT_CONFIG_COUNT: "1",
+                GIT_CONFIG_KEY_0: "http.extraHeader",
+                GIT_CONFIG_VALUE_0: `Authorization: Basic ${Buffer.from(`x-token:${tokens.mintToken()}`).toString("base64")}`,
+            }),
         });
         await git(["-C", old, "switch", "-q", "-c", "agent/old"]);
         await commitIn(old, "old.txt");

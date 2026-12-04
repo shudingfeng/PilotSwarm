@@ -400,18 +400,27 @@ url, config, ref, oldSha, newSha, cloneId, args, cwd, env, timeoutMs,
 signal, run }` and resolves git's `{ code, stdout, stderr }` and, optionally,
 an opaque, non-secret `identity` for the record. `run(args, extraEnv)` runs
 git in the quarantine and stops at the timeout, so an adapter can add its
-credential to the push:
+credential to the push. A credential goes in `extraEnv` only, as git
+configuration from the environment: any process in the container can read a
+command line, and `run` refuses arguments that carry an HTTP header or a URL
+password.
 
 ```js
 createRepoService({
     // ...
-    forwardPush: async (request) => request.run(
-        ["-c", `http.extraHeader=Authorization: Bearer ${await deploymentToken(request.config)}`, ...request.args]),
+    forwardPush: async (request) => request.run(request.args, {
+        GIT_CONFIG_COUNT: "1",
+        GIT_CONFIG_KEY_0: "http.extraHeader",
+        GIT_CONFIG_VALUE_0: `Authorization: Bearer ${await deploymentToken(request.config)}`,
+    }),
 });
 ```
 
 The service reads remote refs and fetches mirrors with its own `runGit`, as
-it always did.
+it always did; a deployment's `runGit` keeps credentials out of git's
+arguments the same way. What the service answers a caller never carries a
+git command line or a hook's own text: those go to the log, git's part as
+what git wrote on stderr.
 
 ### Pull requests
 

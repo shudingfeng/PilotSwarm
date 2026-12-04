@@ -260,6 +260,24 @@ class ServiceError extends Error {
     }
 }
 
+/** What a caller may see of a failure: the service's own words, never a command line or a hook's text. */
+const callerMessage = (error, fallback) => (error instanceof ServiceError ? error.message : fallback);
+
+/**
+ * What a failed git call said: its stderr. Never the command line, which can
+ * carry a deployment's arguments.
+ */
+const gitSaid = (error) => String(error?.stderr ?? "").trim().slice(0, 500) || "git failed";
+
+/**
+ * Whether a git argument carries a credential: an HTTP header setting or a
+ * URL with a password. Any process in the container can read a command line.
+ */
+function carriesCredential(arg) {
+    const text = String(arg);
+    return /extraheader|authorization\s*:|\bbearer\s/i.test(text) || /^[a-z][a-z0-9+.-]*:\/\/[^/@\s]*:[^/@\s]+@/i.test(text);
+}
+
 /** The checkout folder of a session clone, relative to the root. */
 export function checkoutFolder(rootSessionId, repo) {
     return `sessions/${rootSessionId}/${repo}`;
@@ -434,6 +452,10 @@ export function removeStaleGitLocks(clonePath) {
  *        request has { repo, url, config, ref, oldSha, newSha, cloneId, args, cwd, env, timeoutMs,
  *        signal, run }; `run(args = request.args, extraEnv = {})` runs git in the push's
  *        quarantine and returns its result. Default: `run()`, `git push --porcelain <url> <new>:<ref>`.
+ *        Credentials go in `extraEnv` only (GIT_CONFIG_COUNT, GIT_CONFIG_KEY_<n>,
+ *        GIT_CONFIG_VALUE_<n>): any process in the container can read a command line, and
+ *        `run` refuses arguments that carry an HTTP header or a URL password. A deployment's
+ *        `runGit`, which reads and fetches upstreams, keeps credentials out of arguments too.
  * @param {(request: object) => Promise<{ pullRequestId: number|string, url: string, createdBy?: unknown, existing?: boolean }>} [options.createPullRequest]
  *        opens a pull request with the deployment's credentials, or returns the active one for
  *        the same source and target (existing: true). Without it, POST /v1/pull-requests is off.
@@ -553,7 +575,8 @@ export function createRepoService(options) {
     const refLocks = new Map();
     const pullRequestsInFlight = new Map();
     const ensuredGateways = new Map();
-    const hookServer = createHookServer((body) => receiveGatewayPush(body));
+    const hookServer = createHookServer((body) => receiveGatewayPush(body),
+        (error) => emit("gateway.hook_error", { message: String(error?.message ?? error).slice(0, 500) }));
     const idleCloneMs = options.idleCloneMs ?? DEFAULT_IDLE_CLONE_MS;
     const removalRecordMs = options.removalRecordMs ?? DEFAULT_REMOVAL_RECORD_MS;
     const iso = (ms) => new Date(ms).toISOString();
@@ -832,6 +855,16 @@ export function createRepoService(options) {
         return pending;
     }
 
+    /** ensureGateway for a request: what git said goes to the log, the caller gets the service's own words. */
+    async function readyGateway(repo) {
+        try {
+            return await ensureGateway(repo);
+        } catch (error) {
+            emit("gateway.not_ready", { repo, message: error instanceof ServiceError ? error.message : gitSaid(error) });
+            throw new ServiceError(502, "GATEWAY_NOT_READY", "the gateway repository is not ready; try again shortly");
+        }
+    }
+
     const mintPushToken = (binding) => {
         for (const [key, entry] of pushTokens) if (entry.expiry <= now()) pushTokens.delete(key);
         const token = randomBytes(32).toString("base64url");
@@ -1008,7 +1041,7 @@ export function createRepoService(options) {
         try {
             await runGit(["-C", mirrorPath(repo), "fetch", "-q", "origin", `+${ref}:${ref}`], { env: networkGitEnv(), timeoutMs: gatewayForwardTimeoutMs });
         } catch (error) {
-            emit("gateway.mirror_fetch_failed", { repo, ref, message: String(error?.message ?? error) });
+            emit("gateway.mirror_fetch_failed", { repo, ref, message: gitSaid(error) });
         }
     }
 
@@ -1058,15 +1091,22 @@ export function createRepoService(options) {
      * <new>:<ref>`, never forced and never --atomic, through the injected
      * forwardPush. It pushes to the URL, not a named remote: git updates no
      * ref while the objects are in quarantine, and a URL push updates none.
+     * A credential reaches git through `run`'s environment only: `run`
+     * refuses arguments that carry one, since any process in the container
+     * can read a command line.
      */
     async function forward(repo, config, intent, quarantine) {
         const cwd = gateways().gatewayPath(repo);
         const args = ["push", "--porcelain", config.remote, `${intent.new}:${intent.ref}`];
         const env = { ...networkGitEnv(), ...quarantine, GIT_DIR: cwd };
         const controller = new AbortController();
-        const run = (runArgs = args, extraEnv = {}) => runForwardGit(runArgs, {
-            cwd, env: { ...env, ...extraEnv }, timeoutMs: gatewayForwardTimeoutMs, signal: controller.signal,
-        });
+        const run = (runArgs = args, extraEnv = {}) => {
+            if (runArgs.some(carriesCredential)) {
+                return Promise.reject(new Error("forwardPush must pass credentials in run()'s extraEnv "
+                    + "(GIT_CONFIG_COUNT, GIT_CONFIG_KEY_<n>, GIT_CONFIG_VALUE_<n>), never in git's arguments"));
+            }
+            return runForwardGit(runArgs, { cwd, env: { ...env, ...extraEnv }, timeoutMs: gatewayForwardTimeoutMs, signal: controller.signal });
+        };
         const forwardPush = options.forwardPush ?? ((request) => request.run());
         let timer;
         let result;
@@ -1080,7 +1120,9 @@ export function createRepoService(options) {
                 new Promise((resolve) => { timer = setTimeout(() => resolve({ timedOut: true }), gatewayForwardTimeoutMs); timer.unref?.(); }),
             ]);
         } catch (error) {
-            return { kind: "unclear", reason: `the forward failed: ${String(error?.message ?? error)}`, messages: [], identity: null };
+            // The hook's own words go to the log only; the session hears that the forward failed.
+            emit("gateway.forward_error", { repo, ref: intent.ref, cloneId: intent.cloneId, message: String(error?.message ?? error).slice(0, 500) });
+            return { kind: "unclear", reason: "the forward failed", messages: [], identity: null };
         } finally {
             clearTimeout(timer);
             // Whatever is still running is stopped before anyone reads the upstream.
@@ -1128,7 +1170,7 @@ export function createRepoService(options) {
         try {
             persist({ intents: new Map(gatewayIntents).set(intent.opId, intent) });
         } catch (error) {
-            return { ok: false, message: `${messages.notLanded}: the push could not be recorded (${String(error?.message ?? error)})` };
+            return { ok: false, message: `${messages.notLanded}: ${callerMessage(error, "the push could not be recorded")}` };
         }
         gatewayIntents.set(intent.opId, intent);
         forwardsInFlight.add(intent.opId);
@@ -1149,7 +1191,7 @@ export function createRepoService(options) {
                 try {
                     tip = await readUpstreamRef(repo, config, intent.ref);
                 } catch (error) {
-                    emit("gateway.push_unknown", { ...fields, reason: outcome.reason, message: String(error?.message ?? error) });
+                    emit("gateway.push_unknown", { ...fields, reason: outcome.reason, message: gitSaid(error) });
                     return { ok: false, message: `${messages.unknown} (${outcome.reason}); fetch, then push again` };
                 }
                 if (tip !== intent.new) {
@@ -1161,8 +1203,8 @@ export function createRepoService(options) {
             try {
                 recordForward(intent, outcome.identity);
             } catch (error) {
-                emit("gateway.push_unrecorded", { ...fields, message: String(error?.message ?? error) });
-                return { ok: false, message: `${messages.notRecorded} (${String(error?.message ?? error)}); push again` };
+                emit("gateway.push_unrecorded", { ...fields, message: callerMessage(error, "the state could not be written") });
+                return { ok: false, message: `${messages.notRecorded} (${callerMessage(error, "the state could not be written")}); push again` };
             }
             await fetchIntoMirror(repo, intent.ref);
             return { ok: true, message: `${messages.forwarded}: ${intent.ref}` };
@@ -1190,7 +1232,7 @@ export function createRepoService(options) {
             try {
                 tip = await readUpstreamRef(intent.repo, config, intent.ref);
             } catch (error) {
-                emit("gateway.intent_reconcile_failed", { ...fields, message: String(error?.message ?? error) });
+                emit("gateway.intent_reconcile_failed", { ...fields, message: gitSaid(error) });
                 continue;
             }
             if (forwardsInFlight.has(intent.opId) || !gatewayIntents.has(intent.opId)) continue;
@@ -1202,7 +1244,7 @@ export function createRepoService(options) {
             try {
                 recordForward(intent, null);
             } catch (error) {
-                emit("gateway.intent_reconcile_failed", { ...fields, message: String(error?.message ?? error) });
+                emit("gateway.intent_reconcile_failed", { ...fields, message: callerMessage(error, "the state could not be written") });
                 continue;
             }
             emit("gateway.intent_reconciled", { ...fields, outcome: "landed" });
@@ -1237,7 +1279,7 @@ export function createRepoService(options) {
             try {
                 resolved = resolveRepository(identity, { start: request.service === "git-upload-pack" });
             } catch (error) {
-                return refuse(error?.status ?? 500, String(error?.message ?? error), { advertise });
+                return refuse(error?.status ?? 500, callerMessage(error, "the gateway cannot resolve that repository now"), { advertise });
             }
             if (resolved?.preparing) return refuse(503, "being mirrored; retry shortly", { advertise });
             if (!resolved || !isGateway(repos[resolved.repo])) return refuse(404, "not a repository the gateway serves");
@@ -1259,9 +1301,9 @@ export function createRepoService(options) {
             return true;
         }
         try {
-            await ensureGateway(repo);
+            await readyGateway(repo);
         } catch (error) {
-            return refuse(502, `the gateway repository is not ready: ${String(error?.message ?? error)}`);
+            return refuse(502, error.message);
         }
         let env = {};
         let onClose;
@@ -1280,7 +1322,8 @@ export function createRepoService(options) {
                 };
             } catch (error) {
                 onClose();
-                return refuse(502, `the gateway cannot take pushes now: ${String(error?.message ?? error)}`);
+                emit("gateway.hook_server_failed", { repo, message: String(error?.message ?? error).slice(0, 500) });
+                return refuse(502, "the gateway cannot take pushes now; try again shortly");
             }
         }
         gateways().serve(req, res, { repo, rest: request.rest, user: credentials.user, env, onClose });
@@ -1560,7 +1603,7 @@ export function createRepoService(options) {
         const target = path.join(root, checkout);
         if (fs.existsSync(target)) throw new ServiceError(409, "CHECKOUT_EXISTS", `${checkout} exists but is not a clone this service made`);
         const mirror = await ensureMirror(repo);
-        if (gateway) await ensureGateway(repo);
+        if (gateway) await readyGateway(repo);
         // sessions/<tree> belongs to the session uid, so the clone step (as that uid) can write in it.
         if (options.cloneUid === undefined) fs.mkdirSync(path.dirname(target), { recursive: true });
         else await cloneCommand("mkdir", ["-p", path.dirname(target)]);
@@ -1885,7 +1928,7 @@ export function createRepoService(options) {
                 if (madeMirror) await fs.promises.rm(mirror, { recursive: true, force: true }).catch(() => undefined);
                 if (madeRemote) await fs.promises.rm(remoteDir, { recursive: true, force: true }).catch(() => undefined);
                 if (error instanceof ServiceError) throw error;
-                throw new ServiceError(502, "REPO_FETCH_FAILED", `could not mirror ${href}: ${String(error?.message ?? error)}`);
+                throw new ServiceError(502, "REPO_FETCH_FAILED", `could not mirror ${href}: ${gitSaid(error)}`);
             }
             persist({ registered: [repo, config] });
             repos[repo] = config;
@@ -2188,7 +2231,7 @@ export function createRepoService(options) {
                 throw new ServiceError(404, "SUBMODULE_NOT_SERVED", `${entry.url} is not a repository this gateway serves`);
             }
             const repo = resolved.repo;
-            await ensureGateway(repo);
+            await readyGateway(repo);
             const cloneId = `${parent.cloneId}/${submodulePath}`;
             const secret = randomBytes(32).toString("base64url");
             const record = {
@@ -2261,17 +2304,25 @@ export function createRepoService(options) {
             const created = (async () => {
                 let tip;
                 try { tip = await readUpstreamRef(repo, config, sourceRef); } catch (error) {
-                    throw new ServiceError(502, "UPSTREAM_UNAVAILABLE", `could not read ${sourceRef} upstream: ${String(error?.message ?? error)}`);
+                    emit("gateway.upstream_read_failed", { repo, ref: sourceRef, message: gitSaid(error) });
+                    throw new ServiceError(502, "UPSTREAM_UNAVAILABLE", `could not read ${sourceRef} from the upstream; try again shortly`);
                 }
                 if (tip !== forwarded.sha) {
                     throw new ServiceError(403, "PR_SOURCE_MOVED", `the upstream's ${sourceRef} is no longer the commit this clone pushed`);
                 }
-                const answer = await options.createPullRequest({
-                    repo, url: config.remote, config: normalizedConfig(config), sourceRef, targetRef, title, description,
-                    isDraft: body.isDraft === true, workItemIds: body.workItemIds ?? [],
-                    cloneId: clone.cloneId, rootSessionId: clone.record.rootSessionId,
-                    ...(requestedBy ? { requestedBy } : {}),
-                });
+                let answer;
+                try {
+                    answer = await options.createPullRequest({
+                        repo, url: config.remote, config: normalizedConfig(config), sourceRef, targetRef, title, description,
+                        isDraft: body.isDraft === true, workItemIds: body.workItemIds ?? [],
+                        cloneId: clone.cloneId, rootSessionId: clone.record.rootSessionId,
+                        ...(requestedBy ? { requestedBy } : {}),
+                    });
+                } catch (error) {
+                    // The hook's own words, which may describe the provider's request, go to the log only.
+                    emit("gateway.pull_request_failed", { repo, sourceRef, targetRef, message: String(error?.message ?? error).slice(0, 500) });
+                    throw new ServiceError(502, "PR_CREATE_FAILED", "the pull request could not be opened; try again shortly");
+                }
                 if (!answer || !["number", "string"].includes(typeof answer.pullRequestId) || typeof answer.url !== "string") {
                     throw new ServiceError(502, "PR_CREATE_FAILED", "the pull request hook gave no pull request");
                 }
@@ -2350,8 +2401,9 @@ export function createRepoService(options) {
                 if (await gatewayHttp(req, res)) return;
             } catch (error) {
                 req.resume();
+                emit("gateway.request_failed", { message: String(error?.message ?? error).slice(0, 500) });
                 if (!res.headersSent) res.writeHead(500, { "Content-Type": "text/plain" });
-                res.end(`push-gateway: ${String(error?.message ?? error)}\n`);
+                res.end("push-gateway: the request failed\n");
                 return;
             }
         }

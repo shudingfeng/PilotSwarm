@@ -29,13 +29,26 @@ describe("push gateway: unclear forwards and a restart (4.4)", () => {
     let upstream;
     let clone;
     let mode = "hang";
+    let failReads = false;
     // The forward a deployment injects, misbehaving on purpose.
     const forwardPush = async (request) => {
         if (mode === "hang") return new Promise(() => {});
+        if (mode === "argv-credential") {
+            return request.run(["-c", "http.extraHeader=Authorization: Bearer leaked-value", ...request.args], ISOLATED);
+        }
         await request.run(request.args, ISOLATED);
         if (mode === "landed-then-hang") return new Promise(() => {});
         return { code: 128, stdout: "", stderr: "fatal: the connection was reset" };
     };
+    // The service's own git, failing a read of the upstream with a deployment's argument in its command line.
+    const runGit = async (args) => {
+        if (failReads && args.includes("ls-remote")) {
+            throw Object.assign(new Error(`git -c http.extraHeader=Authorization: Bearer leaked-value ${args.join(" ")} failed: fatal: unable to access the upstream`),
+                { stderr: "fatal: unable to access the upstream" });
+        }
+        return git(args);
+    };
+    const createPullRequest = async () => ({ pullRequestId: 1, url: "https://example.com/pr/1", createdBy: "writer-1" });
     const repos = () => ({ app: { remote: upstream, gateway: true } });
     const push = (...args) => tryGit(["-C", clone, "push", ...args], { env: svc.env });
     before(async () => {
@@ -43,7 +56,7 @@ describe("push gateway: unclear forwards and a restart (4.4)", () => {
         root = scratch("ps-gw-unclear-");
         stateFile = path.join(scratch("ps-gw-unclear-state-"), "state.json");
         upstream = await upstreamRepo(fx, scratch("ps-gw-unclear-up-"), "app.git");
-        svc = await startService({ root, stateFile, repos: repos(), forwardPush, gatewayForwardTimeoutMs: 3000 });
+        svc = await startService({ root, stateFile, repos: repos(), forwardPush, runGit, createPullRequest, gatewayForwardTimeoutMs: 3000 });
         clone = (await svc.call("POST", "/v1/clones", { rootSessionId: "tree-d", repo: "app" })).body.path;
         await git(["-C", clone, "switch", "-q", "-c", "agent/slow"]);
     });
@@ -69,6 +82,31 @@ describe("push gateway: unclear forwards and a restart (4.4)", () => {
             assert.equal(await git(["-C", upstream, "rev-parse", "refs/heads/agent/slow"]), sha);
             assert.deepEqual(svc.service.state().gatewayForwards.map((record) => [record.ref, record.sha]), [["refs/heads/agent/slow", sha]]);
             assert.deepEqual(svc.service.state().gatewayIntents, []);
+        }
+    });
+
+    it("refuses a forward that would carry a credential on git's command line, and says so in the log only", async () => {
+        mode = "argv-credential";
+        await git(["-C", clone, "switch", "-q", "-c", "agent/argv"]);
+        await commitIn(clone, "argv.txt");
+        const failed = await push("origin", "HEAD:refs/heads/agent/argv");
+        assert.equal(failed.ok, false);
+        assert.ok(failed.stderr.includes(`${MESSAGES.notLanded}: the forward failed`), failed.stderr);
+        assert.equal((await tryGit(["-C", upstream, "rev-parse", "--verify", "-q", "refs/heads/agent/argv"])).ok, false);
+        assert.match(svc.events.findLast((entry) => entry.event === "gateway.forward_error").message, /extraEnv/);
+        assert.ok(!`${failed.stderr}${JSON.stringify(svc.events)}`.includes("leaked-value"));
+        await git(["-C", clone, "switch", "-q", "agent/slow"]);
+    });
+
+    it("answers a failed read of the upstream without git's command line", async () => {
+        failReads = true;
+        try {
+            const pr = await svc.call("POST", "/v1/pull-requests", { cloneCredential: credentialOf(clone), sourceRef: "agent/slow", title: "Slow" });
+            assert.deepEqual([pr.status, pr.body.error.code], [502, "UPSTREAM_UNAVAILABLE"]);
+            assert.doesNotMatch(pr.body.error.message, /leaked-value|ls-remote|extraHeader/);
+            assert.equal(svc.events.findLast((entry) => entry.event === "gateway.upstream_read_failed").message, "fatal: unable to access the upstream");
+        } finally {
+            failReads = false;
         }
     });
 
