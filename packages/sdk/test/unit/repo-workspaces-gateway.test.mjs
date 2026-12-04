@@ -35,6 +35,8 @@ import {
 } from "../helpers/push-gateway-fixture.mjs";
 
 const BRANCH_HELPER = fileURLToPath(new URL("../../examples/repo-workspaces/repo-branch.mjs", import.meta.url));
+/** For suites that ask for many branch fetches or pull requests from one clone; the limit has a test of its own. */
+const UNLIMITED = Object.freeze({ intervalMs: 1, burst: 1_000 });
 
 after(runCleanups);
 
@@ -341,6 +343,7 @@ describe("push gateway: forwarding (4.4) and pull requests (4.5)", () => {
             root,
             stateFile: path.join(scratch("ps-gw-fwd-state-"), "state.json"),
             repos: { app: { remote: upstream, gateway: true, prTargets: ["main", "release/1"] } },
+            cloneRequestLimit: UNLIMITED,
             forwardPush: (request) => request.run(request.args, ISOLATED),
             createPullRequest: async (request) => {
                 pullRequests.push(request);
@@ -549,8 +552,8 @@ describe("push gateway: a developer's branches (any branch but the protected one
     };
     const push = (dir, ...args) => tryGit(["-C", dir, "push", ...args], { env: svc.env });
     /** Runs repo-branch.mjs in `cwd` as a session would, and resolves { ok, code, stdout, stderr }. */
-    const runBranch = (cwd, args) => new Promise((resolve) => {
-        execFile(process.execPath, [BRANCH_HELPER, ...args], { cwd, env: gitEnv(svc.env) }, (error, stdout, stderr) => {
+    const runBranch = (cwd, args, env = svc.env) => new Promise((resolve) => {
+        execFile(process.execPath, [BRANCH_HELPER, ...args], { cwd, env: gitEnv(env) }, (error, stdout, stderr) => {
             resolve({ ok: !error, code: error ? error.code : 0, stdout: String(stdout), stderr: String(stderr) });
         });
     });
@@ -570,6 +573,7 @@ describe("push gateway: a developer's branches (any branch but the protected one
             root,
             stateFile: path.join(scratch("ps-gw-dev-state-"), "state.json"),
             repos: { app: { remote: upstream, gateway: true } },
+            cloneRequestLimit: UNLIMITED,
             forwardPush: (request) => request.run(request.args, ISOLATED),
             createPullRequest,
         });
@@ -754,6 +758,82 @@ describe("push gateway: a developer's branches (any branch but the protected one
         const unknown = await pushTo("refs/heads/feature/later");
         assert.equal(unknown.ok, false);
         assert.ok(unknown.stderr.includes(`${MESSAGES.defaultBranchUnknown}: refs/heads/feature/later`), unknown.stderr);
+    });
+
+    it("limits each clone's branch fetches and pull requests, runs few fetches at once, and remembers a missing branch briefly", { timeout: 60_000 }, async () => {
+        const fx = await fixture();
+        let clock = 1_000_000;
+        let reads = 0;
+        let hold = null;
+        let heldReads = 0;
+        const limits = await startService({
+            root: scratch("ps-gw-limits-"),
+            repos: { app: { remote: await trunkUpstream(fx, scratch("ps-gw-limits-up-")), gateway: true } },
+            now: () => clock,
+            // The service's reads of the repository's branches, counted, and held on demand.
+            runGit: async (args) => {
+                if (args.includes("ls-remote") && !args.includes("--symref")) {
+                    reads += 1;
+                    if (hold) {
+                        heldReads += 1;
+                        await hold.promise;
+                    }
+                }
+                return git(args);
+            },
+            forwardPush: (request) => request.run(request.args, ISOLATED),
+            createPullRequest: async () => ({ pullRequestId: 1, url: "https://example.com/pr/1" }),
+        });
+        const cloneFor = async (tree) => (await limits.call("POST", "/v1/clones", { rootSessionId: tree, repo: "app" })).body.path;
+        const one = await cloneFor("tree-l1");
+        const fetchBranch = async (clone, branch) => {
+            const response = await fetch(new URL("/v1/branches/fetch", limits.base), {
+                method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ cloneCredential: credentialOf(clone), branch }),
+            });
+            return { status: response.status, body: await response.json(), retryAfter: response.headers.get("retry-after") };
+        };
+
+        // A burst of three, then one per 10 s; the helper shows when to ask again.
+        for (let i = 0; i < 3; i += 1) assert.equal((await fetchBranch(one, "develop")).status, 200, `request ${i}`);
+        const limited = await fetchBranch(one, "develop");
+        assert.deepEqual([limited.status, limited.body.error.code, limited.body.error.retryAfterSeconds, limited.retryAfter], [429, "RATE_LIMITED", 10, "10"]);
+        const shown = await runBranch(one, ["fetch", "develop"], limits.env);
+        assert.equal(shown.ok, false);
+        assert.match(shown.stderr, /repo-branch: RATE_LIMITED: this clone asked for too many branch fetches; try again in 10 s/);
+        clock += 10_000;
+        assert.equal((await fetchBranch(one, "develop")).status, 200);
+
+        // A branch the repository does not have is answered from memory for 30 s.
+        clock += 30_000;
+        const before = reads;
+        assert.equal((await fetchBranch(one, "no-such-branch")).status, 404);
+        assert.equal((await fetchBranch(one, "no-such-branch")).status, 404);
+        assert.equal(reads, before + 1, "the second answer came from memory");
+        clock += 31_000;
+        assert.equal((await fetchBranch(one, "no-such-branch")).status, 404);
+        assert.equal(reads, before + 2, "asked again once the memory expired");
+
+        // Pull requests have a budget of their own, with the same limit.
+        await commitIn(one, "limits.txt");
+        assert.equal((await tryGit(["-C", one, "push", "origin", "HEAD:refs/heads/feature/limits"], { env: limits.env })).ok, true);
+        const pr = () => limits.call("POST", "/v1/pull-requests", { cloneCredential: credentialOf(one), sourceRef: "feature/limits", title: "Limits" });
+        for (let i = 0; i < 3; i += 1) assert.equal((await pr()).status, 200, `pull request ${i}`);
+        const tooMany = await pr();
+        assert.deepEqual([tooMany.status, tooMany.body.error.code], [429, "RATE_LIMITED"]);
+        assert.match(tooMany.body.error.message, /too many pull requests; try again in \d+ s/);
+
+        // At most four fetches reach the repository at once, whichever clones ask.
+        clock += 60_000;
+        const two = await cloneFor("tree-l2");
+        let open;
+        hold = { promise: new Promise((resolve) => { open = resolve; }) };
+        const running = [fetchBranch(one, "main"), fetchBranch(one, "develop"), fetchBranch(one, "release/1"), fetchBranch(two, "trunk")];
+        await waitFor(() => heldReads === 4);
+        const busy = await fetchBranch(two, "feature/limits");
+        assert.deepEqual([busy.status, busy.body.error.code, busy.body.error.retryAfterSeconds], [429, "TOO_BUSY", 5]);
+        hold = null;
+        open();
+        assert.deepEqual((await Promise.all(running)).map((answer) => answer.status), [200, 200, 200, 200]);
     });
 
     it("keeps a branch fetch off a pushed branch until receive-pack has taken the push and exited", { timeout: 60_000 }, async () => {

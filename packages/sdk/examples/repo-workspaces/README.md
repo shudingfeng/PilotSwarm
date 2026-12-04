@@ -491,6 +491,7 @@ the deployment's `createPullRequest` hook (without one it answers 403):
 | Its recorded commit is still the remote's tip | 403 `PR_SOURCE_MOVED` |
 | `targetRef` is a branch the repository has (read from the remote with the source's tip), other than `sourceRef`; none named: the repo's default branch | 404 `PR_TARGET_NOT_FOUND`, 400 `BAD_REQUEST` |
 | When the entry lists `prTargets`, an allow-list, `targetRef` is one of them; none named and the default branch not among them: name one | 400 `PR_TARGET_NOT_ALLOWED`, `PR_TARGET_REQUIRED` |
+| The clone has asked for at most three pull requests, then one per 10 s ([limits](#a-sessions-helper-repo-branch)) | 429 `RATE_LIMITED` |
 
 The service appends a footer naming the session tree, and `requestedBy`
 when given, to the description (the two together may have at most 4,000
@@ -534,6 +535,16 @@ Both read the clone's credential from its git directory and print the
 service's answer as JSON. The `repo-coder` agent's instructions describe
 the way on after a refused push, asking the person first, and the starter
 `AGENTS.md` a person's folder gets says to ask.
+
+Branch fetches and pull requests reach the repository with the
+deployment's identity, so they are limited. Each clone may ask for one
+branch fetch every 10 s, three at once, and, on a budget of its own, for
+one pull request the same way (`cloneRequestLimit`); beyond that the
+service answers 429 `RATE_LIMITED`, with `Retry-After` and
+`retryAfterSeconds`, and the helper prints when to try again. At most four
+branch fetches run at once, for all clones together (429 `TOO_BUSY`), and a
+branch the repository does not have is answered from memory for 30 s, until
+a push through the gateway makes it.
 
 ### Submodules and first use
 
@@ -948,7 +959,8 @@ the push gateway on also needs its
   session, a prefix as a deployment's limit), pull requests (into any
   branch the repository has, its default branch when none is named,
   `prTargets` as an allow-list, auto-complete passed to the hook), the
-  `repo-branch` helper (a branch fetched now, a pull request opened),
+  `repo-branch` helper (a branch fetched now, a pull request opened, and
+  their limits),
   adoption with the gateway, changing a repo's gateway settings (and settling
   an interrupted change at the next start), clones following their repo onto
   and off the gateway, and unchanged behaviour without it.

@@ -135,6 +135,16 @@ const SHA_HASH = /^[a-f0-9]{64}$/;
 const PROTECTED_BRANCH = /^(?:main|master|release\/.+)$/i;
 /** Gateway adds (first use) stop once the repository volume is this full, in percent. */
 export const DEFAULT_REGISTER_VOLUME_PERCENT = 80;
+/**
+ * How often one clone may ask for a branch fetch, and, separately, for a
+ * pull request: both reach the repository with the deployment's identity.
+ * One per `intervalMs`, up to `burst` at once.
+ */
+export const DEFAULT_CLONE_REQUEST_LIMIT = Object.freeze({ intervalMs: 10_000, burst: 3 });
+/** How many branch fetches may reach the repository at once, for all clones together. */
+const BRANCH_FETCH_CONCURRENCY = 4;
+/** How long a branch the repository did not have is answered from memory. */
+const BRANCH_MISS_TTL_MS = 30_000;
 /** How many forwarded-push records the state keeps (the newest per branch). */
 const MAX_GATEWAY_FORWARDS = 5_000;
 /** The longest pull request description, the gateway's footer included: a common provider limit. */
@@ -297,6 +307,11 @@ class ServiceError extends Error {
         this.status = status;
         this.code = code;
     }
+}
+
+/** 429: asked too often or while the service is busy; the message and `retryAfterSeconds` say when to ask again. */
+function tooManyRequests(code, message, retryAfterSeconds) {
+    return Object.assign(new ServiceError(429, code, `${message}; try again in ${retryAfterSeconds} s`), { retryAfterSeconds });
 }
 
 /** What a caller may see of a failure: the service's own words, never a command line or a hook's text. */
@@ -523,6 +538,9 @@ export function removeStaleGitLocks(clonePath) {
  *        POST /v1/pull-requests is off.
  * @param {boolean} [options.upstreamTokens]  false: POST /v1/token gives out no minted upstream
  *        token for any repo (default true)
+ * @param {{ intervalMs?: number, burst?: number }} [options.cloneRequestLimit]  how often one clone
+ *        may ask for a branch fetch (POST /v1/branches/fetch), and for a pull request: one per
+ *        intervalMs (default 10 s), up to burst at once (default 3); then 429 RATE_LIMITED
  * @param {string} [options.registerCredentialKey]  the credential reference repos added in
  *        gateway mode get
  * @param {number} [options.registerVolumePercent]  gateway-mode adds are refused once the repo
@@ -590,6 +608,10 @@ export function createRepoService(options) {
     const registerTimeoutMs = options.registerTimeoutMs ?? DEFAULT_REGISTER_TIMEOUT_MS;
     const checkoutWorkers = options.checkoutWorkers ?? DEFAULT_CHECKOUT_WORKERS;
     if (!Number.isInteger(checkoutWorkers) || checkoutWorkers < 1) throw new Error(`checkoutWorkers must be a whole number from 1, not "${checkoutWorkers}"`);
+    const cloneRequestLimit = { ...DEFAULT_CLONE_REQUEST_LIMIT, ...(options.cloneRequestLimit ?? {}) };
+    if (!(cloneRequestLimit.intervalMs > 0) || !Number.isInteger(cloneRequestLimit.burst) || cloneRequestLimit.burst < 1) {
+        throw new Error("cloneRequestLimit needs an intervalMs above 0 and a whole burst from 1");
+    }
     // Repos being added: name -> { upstream, startedAt, done }. Failed adds: name -> { upstream, message, failedAt }.
     const registering = new Map();
     const adopting = new Map();
@@ -648,6 +670,11 @@ export function createRepoService(options) {
     const refLocks = new Map();
     const pullRequestsInFlight = new Map();
     const branchFetches = new Map();
+    let branchFetchesRunning = 0;
+    // Branches the repository did not have: "<repo>\n<ref>" -> until when that is answered from memory.
+    const missingBranches = new Map();
+    // Each clone's request budget per kind ("fetch", "pull-request"): "<kind>\n<cloneId>" -> { tokens, at }.
+    const cloneBudgets = new Map();
     const ensuredGateways = new Map();
     const hookServer = createHookServer({
         // The push's one-time key, checked before the hook's request is read.
@@ -1164,6 +1191,31 @@ export function createRepoService(options) {
     }
 
     /**
+     * Spends one of a clone's requests of `kind`: a budget of `burst` that
+     * refills one per `intervalMs`. Refuses with 429 RATE_LIMITED, saying
+     * when to ask again, once it is spent.
+     */
+    function spendCloneRequest(kind, cloneId) {
+        const { intervalMs, burst } = cloneRequestLimit;
+        const at = now();
+        const key = `${kind}\n${cloneId}`;
+        const budget = cloneBudgets.get(key);
+        const tokens = budget ? Math.min(burst, budget.tokens + Math.max(0, at - budget.at) / intervalMs) : burst;
+        if (tokens < 1) {
+            cloneBudgets.set(key, { tokens, at });
+            throw tooManyRequests("RATE_LIMITED", `this clone asked for too many ${kind === "fetch" ? "branch fetches" : "pull requests"}`,
+                Math.max(1, Math.ceil(((1 - tokens) * intervalMs) / 1000)));
+        }
+        cloneBudgets.set(key, { tokens: tokens - 1, at });
+        if (cloneBudgets.size > 1_000) {
+            // Full budgets carry nothing a fresh one would not.
+            for (const [entry, value] of cloneBudgets) {
+                if (value.tokens + Math.max(0, at - value.at) / intervalMs >= burst) cloneBudgets.delete(entry);
+            }
+        }
+    }
+
+    /**
      * The environment that lets a forward read a push's objects: receive-pack's
      * quarantine, a new folder right inside the gateway repository's objects.
      * Null when the hook names anything else.
@@ -1289,6 +1341,8 @@ export function createRepoService(options) {
         persist({ intents, forwards });
         gatewayIntents = intents;
         gatewayForwards = forwards;
+        // The branch exists now, whatever a branch fetch found before.
+        missingBranches.delete(`${record.repo}\n${record.ref}`);
         emit("gateway.push_forwarded", {
             repo: record.repo, ref: record.ref, sha: record.sha, cloneId: record.cloneId,
             rootSessionId: record.rootSessionId, ...(identity ? { identity } : {}),
@@ -2815,9 +2869,17 @@ export function createRepoService(options) {
             const repo = clone.record.repo;
             const ref = `refs/heads/${branch}`;
             const key = `${repo}\n${ref}`;
+            // Each fetch reaches the repository with the deployment's identity: every clone has a budget, a missing
+            // branch is answered from memory for a while, and only so many fetches run at once.
+            spendCloneRequest("fetch", clone.cloneId);
+            if ((missingBranches.get(key) ?? 0) > now()) throw new ServiceError(404, "BRANCH_NOT_FOUND", `the repository has no branch ${branch}`);
             // The same branch asked for twice at once is fetched once.
             const running = branchFetches.get(key);
             if (running) return running;
+            if (branchFetchesRunning >= BRANCH_FETCH_CONCURRENCY) {
+                throw tooManyRequests("TOO_BUSY", `the repo service is fetching ${BRANCH_FETCH_CONCURRENCY} branches for sessions already`, 5);
+            }
+            branchFetchesRunning += 1;
             const fetched = (async () => {
                 await readyGateway(repo);
                 let tip;
@@ -2825,7 +2887,11 @@ export function createRepoService(options) {
                     emit("gateway.upstream_read_failed", { repo, ref, message: gitSaid(error) });
                     throw new ServiceError(502, "UPSTREAM_UNAVAILABLE", `could not read ${ref} from the upstream; try again shortly`);
                 }
-                if (!tip) throw new ServiceError(404, "BRANCH_NOT_FOUND", `the repository has no branch ${branch}`);
+                if (!tip) {
+                    for (const [entry, until] of missingBranches) if (until <= now()) missingBranches.delete(entry);
+                    missingBranches.set(key, now() + BRANCH_MISS_TTL_MS);
+                    throw new ServiceError(404, "BRANCH_NOT_FOUND", `the repository has no branch ${branch}`);
+                }
                 // Not while a push of the same branch is forwarded or receive-pack still takes it (its lock lasts
                 // until receive-pack exits): receive-pack's own update of the gateway's ref expects the old value.
                 if (!await withRefLock(key, () => refetchBranch(repo, ref))) {
@@ -2834,7 +2900,10 @@ export function createRepoService(options) {
                 const sha = await runGit(["-C", gateways().gatewayPath(repo), "rev-parse", "--verify", `${ref}^{commit}`], { timeoutMs: INSPECT_TIMEOUT_MS });
                 emit("gateway.branch_fetched", { repo, ref, sha, cloneId: clone.cloneId, rootSessionId: clone.record.rootSessionId });
                 return { repo, branch, sha };
-            })().finally(() => branchFetches.delete(key));
+            })().finally(() => {
+                branchFetchesRunning -= 1;
+                branchFetches.delete(key);
+            });
             branchFetches.set(key, fetched);
             return fetched;
         },
@@ -2896,6 +2965,8 @@ export function createRepoService(options) {
             if (target === source) throw bad("targetRef must be another branch than sourceRef");
             const targetRef = `refs/heads/${target}`;
             const key = `${repo}\n${sourceRef}\n${targetRef}`;
+            // Reading the remote and the hook reach the repository with the deployment's identity: a budget per clone.
+            spendCloneRequest("pull-request", clone.cloneId);
             // The same pull request asked for twice at once is asked of the upstream once.
             const running = pullRequestsInFlight.get(key);
             if (running) return running;
@@ -3024,7 +3095,11 @@ export function createRepoService(options) {
             const text = Buffer.concat(chunks).toString();
             reply(200, await handler(text ? JSON.parse(text) : {}, url.searchParams, req));
         } catch (error) {
-            if (error instanceof ServiceError) return reply(error.status, { error: { code: error.code, message: error.message } });
+            if (error instanceof ServiceError) {
+                const retryAfterSeconds = error.retryAfterSeconds;
+                if (retryAfterSeconds) res.setHeader("Retry-After", String(retryAfterSeconds));
+                return reply(error.status, { error: { code: error.code, message: error.message, ...(retryAfterSeconds ? { retryAfterSeconds } : {}) } });
+            }
             // Anything else (a git failure, with its command line, for one) goes to the log only.
             emit("request.failed", {
                 method: req.method, path: url.pathname,

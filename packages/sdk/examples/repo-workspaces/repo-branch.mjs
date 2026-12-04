@@ -8,7 +8,8 @@
  * Branch work in a push gateway clone through the repo service, with the
  * clone's own credential (.git/repo-service/credential). Run it in the
  * clone, or in a folder inside it, with REPO_SERVICE_URL set as in the
- * worker. Prints the outcome as JSON.
+ * worker. Prints the outcome as JSON; a refusal is printed as the service
+ * words it, and one for asking too often (429) says when to try again.
  *
  *   fetch          Has the service fetch <branch> from the repository now
  *                  (POST /v1/branches/fetch): a branch someone else pushed
