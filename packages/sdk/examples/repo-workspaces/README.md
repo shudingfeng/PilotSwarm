@@ -412,8 +412,11 @@ an opaque, non-secret `identity` for the record. `run(args, extraEnv)` runs
 git in the quarantine and stops at the timeout, so an adapter can add its
 credential to the push. A credential goes in `extraEnv` only, as git
 configuration from the environment: any process in the container can read a
-command line, and `run` refuses arguments that carry an HTTP header or a URL
-password.
+command line. `run` refuses arguments with a URL password anywhere in them,
+and configuration values given with `-c` or `--config` that set an HTTP
+header (`http.extraHeader`) or hold an authorization; `--config-env`
+(`--config-env=http.extraHeader=VARIABLE`, with the value in `extraEnv`) is
+fine. The refspec, which may name any branch, is never looked at.
 
 ```js
 createRepoService({
@@ -428,9 +431,10 @@ createRepoService({
 
 The service reads remote refs and fetches mirrors with its own `runGit`, as
 it always did; a deployment's `runGit` keeps credentials out of git's
-arguments the same way. What the service answers a caller never carries a
-git command line or a hook's own text: those go to the log, git's part as
-what git wrote on stderr.
+arguments the same way, and for the gateway's read of a remote ref and its
+fetch of a forwarded branch the service applies `run`'s rule too. What the
+service answers a caller never carries a git command line or a hook's own
+text: those go to the log, git's part as what git wrote on stderr.
 
 ### Pull requests
 

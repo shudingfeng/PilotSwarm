@@ -36,6 +36,15 @@ describe("push gateway: unclear forwards and a restart (4.4)", () => {
         if (mode === "argv-credential") {
             return request.run(["-c", "http.extraHeader=Authorization: Bearer leaked-value", ...request.args], ISOLATED);
         }
+        if (mode === "url-userinfo") {
+            return request.run(["-c", "url.https://user:leaked-value@example.com/.insteadOf=https://nowhere.example/", ...request.args], ISOLATED);
+        }
+        if (mode === "proxy-userinfo") {
+            return request.run(["-c", "http.proxy=http://user:leaked-value@proxy.example/", ...request.args], ISOLATED);
+        }
+        if (mode === "config-env") {
+            return request.run(["--config-env=http.extraHeader=FORWARD_HEADER", ...request.args], { ...ISOLATED, FORWARD_HEADER: "X-Forwarded-By: gateway" });
+        }
         await request.run(request.args, ISOLATED);
         if (mode === "landed-then-hang") return new Promise(() => {});
         return { code: 128, stdout: "", stderr: "fatal: the connection was reset" };
@@ -86,16 +95,55 @@ describe("push gateway: unclear forwards and a restart (4.4)", () => {
     });
 
     it("refuses a forward that would carry a credential on git's command line, and says so in the log only", async () => {
-        mode = "argv-credential";
         await git(["-C", clone, "switch", "-q", "-c", "agent/argv"]);
         await commitIn(clone, "argv.txt");
-        const failed = await push("origin", "HEAD:refs/heads/agent/argv");
-        assert.equal(failed.ok, false);
-        assert.ok(failed.stderr.includes(`${MESSAGES.notLanded}: the forward failed`), failed.stderr);
-        assert.equal((await tryGit(["-C", upstream, "rev-parse", "--verify", "-q", "refs/heads/agent/argv"])).ok, false);
-        assert.match(svc.events.findLast((entry) => entry.event === "gateway.forward_error").message, /extraEnv/);
-        assert.ok(!`${failed.stderr}${JSON.stringify(svc.events)}`.includes("leaked-value"));
+        // A header given with -c, and URLs with a password inside settings.
+        for (const kind of ["argv-credential", "url-userinfo", "proxy-userinfo"]) {
+            mode = kind;
+            const failed = await push("origin", "HEAD:refs/heads/agent/argv");
+            assert.equal(failed.ok, false, kind);
+            assert.ok(failed.stderr.includes(`${MESSAGES.notLanded}: the forward failed`), failed.stderr);
+            assert.equal((await tryGit(["-C", upstream, "rev-parse", "--verify", "-q", "refs/heads/agent/argv"])).ok, false, kind);
+            assert.match(svc.events.findLast((entry) => entry.event === "gateway.forward_error").message, /extraEnv/);
+            assert.ok(!`${failed.stderr}${JSON.stringify(svc.events)}`.includes("leaked-value"), kind);
+        }
         await git(["-C", clone, "switch", "-q", "agent/slow"]);
+    });
+
+    it("forwards a branch whose name says extraheader, with a header the forward takes from the environment", async () => {
+        mode = "config-env";
+        await git(["-C", clone, "switch", "-q", "-c", "agent/fix-extraheader"]);
+        const sha = await commitIn(clone, "extraheader.txt");
+        const pushed = await push("origin", "HEAD:refs/heads/agent/fix-extraheader");
+        assert.equal(pushed.ok, true, pushed.stderr);
+        assert.equal(await git(["-C", upstream, "rev-parse", "refs/heads/agent/fix-extraheader"]), sha);
+        await git(["-C", clone, "switch", "-q", "agent/slow"]);
+    });
+
+    it("keeps a password in the repository's URL off every command line, also the read of the upstream", async () => {
+        const fx = await fixture();
+        const leakyUpstream = await upstreamRepo(fx, scratch("ps-gw-leaky-up-"), "leaky.git");
+        const commandLines = [];
+        const leaky = await startService({
+            root: scratch("ps-gw-leaky-"),
+            stateFile: path.join(scratch("ps-gw-leaky-state-"), "state.json"),
+            repos: { leaky: { remote: "https://user:leaked-value@example.com/team/leaky.git", upstream: leakyUpstream, gateway: true } },
+            runGit: (args) => {
+                if (args.some((arg) => String(arg).includes("leaked-value"))) {
+                    commandLines.push(args);
+                    return Promise.reject(Object.assign(new Error("not run"), { stderr: "not run" }));
+                }
+                return git(args);
+            },
+        });
+        const leakyClone = (await leaky.call("POST", "/v1/clones", { rootSessionId: "tree-l", repo: "leaky" })).body.path;
+        await git(["-C", leakyClone, "switch", "-q", "-c", "agent/leak"]);
+        await commitIn(leakyClone, "leak.txt");
+        const failed = await tryGit(["-C", leakyClone, "push", "origin", "HEAD:refs/heads/agent/leak"], { env: leaky.env });
+        assert.equal(failed.ok, false);
+        assert.ok(!failed.stderr.includes("leaked-value"), failed.stderr);
+        assert.deepEqual(commandLines, [], "the service's own git never got the URL either");
+        assert.match(leaky.events.findLast((entry) => entry.event === "gateway.push_unknown")?.message ?? "", /carries a credential/);
     });
 
     it("answers a failed read of the upstream without git's command line", async () => {

@@ -297,12 +297,24 @@ const callerMessage = (error, fallback) => (error instanceof ServiceError ? erro
 const gitSaid = (error) => String(error?.stderr ?? "").trim().slice(0, 500) || "git failed";
 
 /**
- * Whether a git argument carries a credential: an HTTP header setting or a
- * URL with a password. Any process in the container can read a command line.
+ * Whether git arguments carry a credential, which any process in the
+ * container could read on the command line: a URL with a password anywhere
+ * in an argument, or a configuration value given on the command line (`-c`,
+ * `--config`) that sets an HTTP header or holds an authorization. A
+ * `--config-env` value comes from the environment, where a credential
+ * belongs. `refspec` (a forward's, which may name any branch) is never
+ * inspected.
  */
-function carriesCredential(arg) {
-    const text = String(arg);
-    return /extraheader|authorization\s*:|\bbearer\s/i.test(text) || /^[a-z][a-z0-9+.-]*:\/\/[^/@\s]*:[^/@\s]+@/i.test(text);
+function argsCarryCredential(args, refspec) {
+    const list = args.map(String);
+    return list.some((arg, index) => {
+        if (arg === refspec) return false;
+        if (/\/\/[^/?#@\s]*:[^/?#@\s]+@/.test(arg)) return true;
+        const value = index > 0 && ["-c", "--config"].includes(list[index - 1]) ? arg
+            : arg.startsWith("--config=") ? arg.slice("--config=".length) : null;
+        if (value === null) return false;
+        return /(?:^|\.)extraheader$/i.test(value.split("=", 1)[0]) || /authorization\s*:|\b(?:bearer|basic)\s/i.test(value);
+    });
 }
 
 /** The checkout folder of a session clone, relative to the root. */
@@ -482,9 +494,12 @@ export function removeStaleGitLocks(clonePath) {
  *        signal, run }; `run(args = request.args, extraEnv = {})` runs git in the push's
  *        quarantine and returns its result. Default: `run()`, `git push --porcelain <url> <new>:<ref>`.
  *        Credentials go in `extraEnv` only (GIT_CONFIG_COUNT, GIT_CONFIG_KEY_<n>,
- *        GIT_CONFIG_VALUE_<n>): any process in the container can read a command line, and
- *        `run` refuses arguments that carry an HTTP header or a URL password. A deployment's
- *        `runGit`, which reads and fetches upstreams, keeps credentials out of arguments too.
+ *        GIT_CONFIG_VALUE_<n>, or `--config-env`): any process in the container can read a
+ *        command line, and `run` refuses a URL password in any argument and a `-c`/`--config`
+ *        value that sets an HTTP header or holds an authorization (never the refspec). The
+ *        gateway's own read of a remote ref and fetch into the mirror follow the same rule; a
+ *        deployment's `runGit`, which reads and fetches upstreams, keeps credentials out of
+ *        arguments too.
  * @param {(request: object) => Promise<{ pullRequestId: number|string, url: string, createdBy?: unknown, existing?: boolean }>} [options.createPullRequest]
  *        opens a pull request with the deployment's credentials, or returns the active one for
  *        the same source and target (existing: true). Without it, POST /v1/pull-requests is off.
@@ -1098,9 +1113,19 @@ export function createRepoService(options) {
         return { GIT_OBJECT_DIRECTORY: folder, GIT_QUARANTINE_PATH: folder, GIT_ALTERNATE_OBJECT_DIRECTORIES: objects };
     }
 
+    /**
+     * The service's own git against the repository, for the gateway: the
+     * same rule as a forward's, no credential on the command line.
+     */
+    const upstreamGit = (args, opts) => (argsCarryCredential(args)
+        ? Promise.reject(Object.assign(new Error("refused: a credential on git's command line"), {
+            stderr: "the repository's URL carries a credential, which git's command line must not",
+        }))
+        : runGit(args, opts));
+
     /** The commit the repository's `ref` names now, read with the service's git; null when it has none. */
     async function readUpstreamRef(repo, config, ref) {
-        const out = await runGit(["-C", mirrorPath(repo), "ls-remote", config.remote, ref], { env: networkGitEnv(), timeoutMs: gatewayForwardTimeoutMs });
+        const out = await upstreamGit(["-C", mirrorPath(repo), "ls-remote", config.remote, ref], { env: networkGitEnv(), timeoutMs: gatewayForwardTimeoutMs });
         for (const line of String(out).split("\n")) {
             const [sha, name] = line.trim().split(/\s+/);
             if (name === ref && SHA.test(sha ?? "")) return sha;
@@ -1111,7 +1136,7 @@ export function createRepoService(options) {
     /** Brings a forwarded branch into the mirror, so the gateway's refs, which follow the mirror, keep it. */
     async function fetchIntoMirror(repo, ref) {
         try {
-            await runGit(["-C", mirrorPath(repo), "fetch", "-q", "origin", `+${ref}:${ref}`], { env: networkGitEnv(), timeoutMs: gatewayForwardTimeoutMs });
+            await upstreamGit(["-C", mirrorPath(repo), "fetch", "-q", "origin", `+${ref}:${ref}`], { env: networkGitEnv(), timeoutMs: gatewayForwardTimeoutMs });
         } catch (error) {
             emit("gateway.mirror_fetch_failed", { repo, ref, message: gitSaid(error) });
         }
@@ -1169,11 +1194,12 @@ export function createRepoService(options) {
      */
     async function forward(repo, config, intent, quarantine) {
         const cwd = gateways().gatewayPath(repo);
-        const args = ["push", "--porcelain", config.remote, `${intent.new}:${intent.ref}`];
+        const refspec = `${intent.new}:${intent.ref}`;
+        const args = ["push", "--porcelain", config.remote, refspec];
         const env = { ...networkGitEnv(), ...quarantine, GIT_DIR: cwd };
         const controller = new AbortController();
         const run = (runArgs = args, extraEnv = {}) => {
-            if (runArgs.some(carriesCredential)) {
+            if (argsCarryCredential(runArgs, refspec)) {
                 return Promise.reject(new Error("forwardPush must pass credentials in run()'s extraEnv "
                     + "(GIT_CONFIG_COUNT, GIT_CONFIG_KEY_<n>, GIT_CONFIG_VALUE_<n>), never in git's arguments"));
             }
