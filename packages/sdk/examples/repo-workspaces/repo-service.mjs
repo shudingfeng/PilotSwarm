@@ -195,6 +195,23 @@ export function idleCheckIntervalMs(idleCloneMs) {
     return Math.min(15 * 60 * 1000, Math.max(60 * 1000, Math.floor(idleCloneMs / 12)));
 }
 
+/**
+ * Runs `pass` every `intervalMs` in the background and skips a tick while the
+ * last pass still runs: on network storage a pass can outlast its interval,
+ * and two passes at once would fetch or clean the same tree. A pass's error
+ * goes to `onError`, never to the timer.
+ */
+export function startPassTimer(intervalMs, pass, onError) {
+    let running = false;
+    const timer = setInterval(() => {
+        if (running) return;
+        running = true;
+        Promise.resolve().then(pass).catch(onError).finally(() => { running = false; });
+    }, intervalMs);
+    timer.unref?.();
+    return timer;
+}
+
 class ServiceError extends Error {
     constructor(status, code, message) {
         super(message);
@@ -1443,7 +1460,6 @@ export function createRepoService(options) {
 
     let refreshTimer = null;
     let idleTimer = null;
-    let idlePassRunning = false;
     return {
         server,
         prepare,
@@ -1459,24 +1475,17 @@ export function createRepoService(options) {
             return Object.fromEntries(Object.entries(repos).map(([name, config]) => [name, normalizedConfig(config)]));
         },
         removeIdleClones,
-        /** Refreshes every `intervalMs` in the background; errors are logged, not thrown. */
+        /** Refreshes every `intervalMs` in the background, one pass at a time; errors are logged, not thrown. */
         startRefresh(intervalMs, log = console.error) {
             if (refreshTimer || !(intervalMs > 0)) return;
-            refreshTimer = setInterval(() => { refresh().catch((error) => log(`[repo-service] refresh failed: ${error?.message ?? error}`)); }, intervalMs);
-            refreshTimer.unref?.();
+            refreshTimer = startPassTimer(intervalMs, refresh,
+                (error) => log(`[repo-service] refresh failed: ${error?.message ?? error}`));
         },
-        /** Runs the idle pass every `intervalMs` in the background; off when idleCloneMs is 0. */
+        /** Runs the idle pass every `intervalMs` in the background, one at a time; off when idleCloneMs is 0. */
         startIdleCleanup(intervalMs = idleCheckIntervalMs(idleCloneMs)) {
             if (idleTimer || !(idleCloneMs > 0) || !(intervalMs > 0)) return;
-            idleTimer = setInterval(() => {
-                // A slow pass (many large clones) is not run twice at once.
-                if (idlePassRunning) return;
-                idlePassRunning = true;
-                removeIdleClones()
-                    .catch((error) => emit("clone.idle_pass_failed", { message: String(error?.message ?? error) }))
-                    .finally(() => { idlePassRunning = false; });
-            }, intervalMs);
-            idleTimer.unref?.();
+            idleTimer = startPassTimer(intervalMs, removeIdleClones,
+                (error) => emit("clone.idle_pass_failed", { message: String(error?.message ?? error) }));
         },
         /** Test and admin view of the service state. */
         state: () => ({
@@ -1506,7 +1515,8 @@ export function createRepoService(options) {
  *   REPO_SERVICE_ROOT_NAME   its name in workspace records (default a)
  *   REPO_SERVICE_REPOS       JSON: { "<repo>": { "remote": "<url>", "upstream"?: "<url>", "sandbox"?: true, "adopt": { ... } } }
  *   REPO_SERVICE_PUBLIC_URL  this service's URL as workers reach it (sandbox remotes need it)
- *   REPO_SERVICE_REFRESH_S   how often mirrors fetch and sandboxes follow them (default 300; 0 = never)
+ *   REPO_SERVICE_REFRESH_S   how often mirrors fetch and sandboxes follow them (default 300; 0 = never);
+ *                            a tick while the last pass still runs is skipped
  *   REPO_SERVICE_STATE_FILE  service-private state (default /var/lib/repo-service/state.json)
  *   REPO_SERVICE_PORT        default 8080
  *   REPO_SERVICE_HOST        the address to listen on (default 0.0.0.0; a laptop run uses 127.0.0.1)
