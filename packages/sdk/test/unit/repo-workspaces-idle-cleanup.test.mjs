@@ -12,6 +12,7 @@
  *   I3b the look before a removal runs none of the clone's filters, and git
  *       there gets none of the service's environment
  *   I3c nor fetches a missing object through a remote the clone names
+ *   I3d nor runs a status when it could not read the clone's configuration
  *   I4  restore makes a fresh clone; each session that used the old one is
  *       told once, a retry of the same turn again, a check never
  *   I5  only idle removals come back by themselves
@@ -93,6 +94,21 @@ async function cloneWithWork(svc, fx) {
     await commit("unpushed work");
     fs.writeFileSync(path.join(clone, "notes.txt"), "not committed\n");
     return { made: made.body, clone, head: await git(["-C", clone, "rev-parse", "HEAD"]) };
+}
+
+/**
+ * What a session can plant in its clone: a clean filter for every file that
+ * appends to `marker`, and a tracked file changed without changing its size,
+ * which makes git status read the file through the filter.
+ */
+async function plantFilter(clone, marker) {
+    await git(["-C", clone, "config", "filter.mark.clean", `echo ran >> '${marker.replace(/\\/g, "/")}'; cat`]);
+    await git(["-C", clone, "config", "filter.mark.required", "true"]);
+    fs.writeFileSync(path.join(clone, ".git", "info", "attributes"), "* filter=mark\n");
+    const readme = path.join(clone, "README.md");
+    fs.writeFileSync(readme, fs.readFileSync(readme, "utf8").replace("Fixture", "fixture"));
+    const later = new Date(Date.now() + 60_000);
+    fs.utimesSync(readme, later, later);
 }
 
 describe("repo service: idle cleanup", () => {
@@ -200,15 +216,7 @@ describe("repo service: idle cleanup", () => {
             },
         });
         const clone = (await svc.call("POST", "/v1/clones", { rootSessionId: "tree-a", repo: "app" })).body.path;
-        // The session names a clean filter for every file, then changes a tracked file but not its size,
-        // which makes git read the file through the filter.
-        await git(["-C", clone, "config", "filter.mark.clean", `echo ran >> '${marker.replace(/\\/g, "/")}'; cat`]);
-        await git(["-C", clone, "config", "filter.mark.required", "true"]);
-        fs.writeFileSync(path.join(clone, ".git", "info", "attributes"), "* filter=mark\n");
-        const readme = path.join(clone, "README.md");
-        fs.writeFileSync(readme, fs.readFileSync(readme, "utf8").replace("Fixture", "fixture"));
-        const later = new Date(Date.now() + 60_000);
-        fs.utimesSync(readme, later, later);
+        await plantFilter(clone, marker);
 
         const removed = await svc.call("DELETE", "/v1/clones", { rootSessionId: "tree-a", repo: "app" });
         assert.equal(removed.status, 200, JSON.stringify(removed.body));
@@ -216,6 +224,28 @@ describe("repo service: idle cleanup", () => {
         assert.equal(fs.existsSync(marker), false, "the session's filter never ran");
         assert.ok(statusEnvs.length > 0);
         for (const env of statusEnvs) assert.ok(env && !Object.values(env).includes("service-only-value"), "git saw none of the service's environment");
+    });
+
+    it("I3d: without the clone's configuration read first, the look runs no status at all", async () => {
+        const fx = await fixture();
+        const marker = path.join(fx.root, "markers", "filter-ran-unread");
+        let statuses = 0;
+        const svc = await serviceFor(fx, {
+            runGit: (args) => {
+                if (args.includes("--list")) return Promise.reject(new Error("the configuration could not be read"));
+                if (args.includes("status")) statuses += 1;
+                return git(args);
+            },
+        });
+        const clone = (await svc.call("POST", "/v1/clones", { rootSessionId: "tree-a", repo: "app" })).body.path;
+        await plantFilter(clone, marker);
+
+        const removed = await svc.call("DELETE", "/v1/clones", { rootSessionId: "tree-a", repo: "app" });
+        assert.equal(removed.status, 200, JSON.stringify(removed.body));
+        assert.equal(statuses, 0);
+        assert.equal(removed.body.removal.dirty, undefined);
+        assert.match(removed.body.removal.inspectError, /^status: /);
+        assert.equal(fs.existsSync(marker), false);
     });
 
     it("I3c: the look before a removal fetches no missing object through a remote the clone configures",

@@ -1898,9 +1898,10 @@ export function createRepoService(options) {
         try {
             // A filter runs a command its configuration names, and the session
             // writes that configuration: every driver it defines is switched off
-            // for this status, read first without running anything. A name `-c`
-            // cannot carry (one with "=") stops the look instead.
-            const defined = await git(["config", "--null", "--get-regexp", "^filter\\."]).catch(() => "");
+            // for this status, read first without running anything (a failed
+            // read skips the status). A name `-c` cannot carry (one with "=")
+            // stops the look instead.
+            const defined = await git(["config", "--null", "--list"]);
             const drivers = new Set(String(defined).split("\0").map((item) => /^filter\.(.+)\.[^.\n]+(?:\n|$)/.exec(item)?.[1]).filter(Boolean));
             if ([...drivers].some((driver) => driver.includes("="))) throw new Error("the clone configures a filter that cannot be switched off");
             const filtersOff = [...drivers].flatMap((driver) => ["clean=", "smudge=", "process=", "required=false"].flatMap((setting) => ["-c", `filter.${driver}.${setting}`]));

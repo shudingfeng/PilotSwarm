@@ -679,11 +679,12 @@ removal.
 Looking inside a clone (step 1a, and the same look before a removal on
 request) runs git next to the service, on files the session wrote, so it
 runs nothing the clone's configuration names: every filter driver the clone
-configures is switched off for the status (a clone whose driver name has an
-`=` gets no dirty check), submodules are not looked into, the file system
-monitor stays off, and a missing object is never fetched
-(`GIT_NO_LAZY_FETCH`, git 2.44 or later). That git gets a fixed environment:
-`PATH`, no home, no global or system git configuration.
+configures is switched off for the status (a clone whose configuration
+cannot be read first, or whose driver name has an `=`, gets no dirty check),
+submodules are not looked into, the file system monitor stays off, and a
+missing object is never fetched (`GIT_NO_LAZY_FETCH`, git 2.44 or later).
+That git gets a fixed environment: `PATH`, no home, no global or system git
+configuration.
 
 Where to look afterwards:
 
