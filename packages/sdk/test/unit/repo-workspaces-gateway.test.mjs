@@ -9,7 +9,7 @@
  */
 import { describe, it, before, after } from "node:test";
 import assert from "node:assert/strict";
-import { execFile } from "node:child_process";
+import { execFile, execSync } from "node:child_process";
 import fs from "node:fs";
 import http from "node:http";
 import path from "node:path";
@@ -30,8 +30,8 @@ import {
 import { git, gitEnv, tryGit } from "../helpers/git-fixture.mjs";
 import { startGitTokenServer } from "../helpers/git-token-server.mjs";
 import {
-    ADO, ISOLATED, adoRewrite, commitIn, credentialOf, fixture, runCleanups, scratch, sha256, startService, tokenAsk, track, upstreamRepo,
-    waitFor,
+    ADO, ISOLATED, SUBMODULE, adoRewrite, commitIn, credentialOf, fixture, runCleanups, scratch, sha256, startService, tokenAsk, track,
+    upstreamRepo, waitFor,
 } from "../helpers/push-gateway-fixture.mjs";
 
 const BRANCH_HELPER = fileURLToPath(new URL("../../examples/repo-workspaces/repo-branch.mjs", import.meta.url));
@@ -1381,5 +1381,57 @@ describe("push gateway: compatibility (4.7)", () => {
         assert.equal(direct.ok, true, direct.stderr);
         assert.equal(await git(["-C", fx.remote, "rev-parse", "refs/heads/agent/new"]), after);
         assert.ok(minted > 0, "pushed with an upstream token again");
+    });
+});
+
+describe("push gateway: a root named by its 8.3 short name (Windows)", () => {
+    it("forwards a push and initializes a submodule when the service's root is an 8.3 short name and git reports long ones", async (t) => {
+        if (process.platform !== "win32") return t.skip("8.3 short names exist on Windows only");
+        const long = fs.realpathSync.native(scratch("ps-gw-short-name-root-"));
+        const short = execSync(`for %I in ("${long}") do @echo %~sI`, { encoding: "utf8" }).trim();
+        if (short.toLowerCase() === long.toLowerCase()) return t.skip(`the volume of ${long} makes no 8.3 short names`);
+
+        // app has lib as a submodule, named by an Azure DevOps URL the gateway serves.
+        const fx = await fixture();
+        const ado = scratch("ps-gw-short-name-ado-");
+        const lib = await upstreamRepo(fx, ado, "lib");
+        const app = await upstreamRepo(fx, ado, "app");
+        const libMain = await git(["-C", lib, "rev-parse", "refs/heads/main"]);
+        const work = path.join(scratch("ps-gw-short-name-work-"), "app");
+        await git(["clone", "-q", app, work]);
+        fs.writeFileSync(path.join(work, ".gitmodules"), `[submodule "lib"]\n\tpath = libs/lib\n\turl = ${ADO}lib\n`);
+        await git(["-C", work, "add", ".gitmodules"]);
+        await git(["-C", work, "update-index", "--add", "--cacheinfo", `160000,${libMain},libs/lib`]);
+        await git(["-C", work, "commit", "-q", "-m", "lib as a submodule"]);
+        await git(["-C", work, "push", "-q", "origin", "HEAD:refs/heads/main"]);
+        const rewrite = adoRewrite(ado);
+        fs.mkdirSync(path.join(long, "service"));
+        // The service is given the short name, as an 8.3 temp folder gives it; git reports the long one.
+        const root = path.join(short, "service");
+        const svc = await startService({
+            root,
+            stateFile: path.join(scratch("ps-gw-short-name-state-"), "state.json"),
+            repos: {
+                app: { remote: `${ADO}app`, upstream: app, gateway: true },
+                lib: { remote: `${ADO}lib`, upstream: lib, gateway: true },
+            },
+            runGit: (args) => git(args, { env: rewrite }),
+            forwardPush: (request) => request.run(request.args, { ...ISOLATED, ...rewrite }),
+        });
+        const clone = (await svc.call("POST", "/v1/clones", { rootSessionId: "tree-short", repo: "app" })).body.path;
+        assert.ok(clone.startsWith(root), clone);
+
+        const sha = await commitIn(clone, "short.txt");
+        const pushed = await tryGit(["-C", clone, "push", "origin", "HEAD:refs/heads/feature/short"], { env: svc.env });
+        assert.equal(pushed.ok, true, pushed.stderr);
+        assert.equal(await git(["-C", app, "rev-parse", "refs/heads/feature/short"]), sha);
+
+        const init = await new Promise((resolve) => {
+            execFile(process.execPath, [SUBMODULE, "init", "libs/lib"], { cwd: clone, env: gitEnv(svc.env) }, (error, stdout, stderr) => {
+                resolve({ ok: !error, stdout: String(stdout), stderr: String(stderr) });
+            });
+        });
+        assert.equal(init.ok, true, init.stderr);
+        assert.equal(await git(["-C", path.join(clone, "libs", "lib"), "rev-parse", "HEAD"]), libMain);
     });
 });

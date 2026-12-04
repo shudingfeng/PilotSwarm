@@ -51,6 +51,12 @@ function writeSecret(file, secret) {
     fs.renameSync(temporary, file);
 }
 
+/**
+ * A path as the file system names it: links resolved and, on Windows, long
+ * names (not 8.3 short ones) in their own letter case, as git reports them.
+ */
+const canonicalPath = (file) => fs.realpathSync.native(path.resolve(file));
+
 async function registerChild({ serviceUrl, credential, submodulePath, waitMs, retryMs, log }) {
     const deadline = Date.now() + waitMs;
     for (;;) {
@@ -82,9 +88,13 @@ export async function initSubmodule({
     waitMs = DEFAULT_WAIT_MS, retryMs = RETRY_MS, log = (line) => process.stderr.write(`${line}\n`),
 }) {
     if (!serviceUrl) throw new Error("REPO_SERVICE_URL is not set");
-    const top = await git(["rev-parse", "--show-toplevel"], { cwd, env });
+    // git reports the top folder as the file system names it, and the caller's folder may spell it
+    // otherwise (an 8.3 short name, another letter case): both are compared in canonical form. An
+    // existing submodule folder resolves too, so a link out of the clone does not count as inside it.
+    const top = canonicalPath(await git(["rev-parse", "--show-toplevel"], { cwd, env }));
     const gitDir = await git(["rev-parse", "--absolute-git-dir"], { cwd, env });
-    const relative = path.relative(top, path.resolve(cwd, String(submodulePath ?? ""))).split(path.sep).join("/");
+    const target = path.resolve(canonicalPath(cwd), String(submodulePath ?? ""));
+    const relative = path.relative(top, fs.existsSync(target) ? canonicalPath(target) : target).split(path.sep).join("/");
     if (!relative || relative === ".." || relative.startsWith("../") || path.isAbsolute(relative)) {
         throw new Error(`${submodulePath} is not a folder inside this clone`);
     }

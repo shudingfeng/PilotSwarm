@@ -387,6 +387,16 @@ function segmentsAreReal(root, relative, { withGit = true } = {}) {
 }
 
 /**
+ * A path as the file system names it: links resolved and, on Windows, long
+ * names (not 8.3 short ones) in their own letter case. The service's root
+ * and the paths git reports may spell one folder differently, so both sides
+ * of a comparison go through this. Throws when the path does not exist.
+ */
+const canonicalPath = (file) => fs.realpathSync.native(path.resolve(file));
+/** Whether two canonical paths name the same file: Windows ignores letter case. */
+const samePath = (left, right) => (process.platform === "win32" ? left.toLowerCase() === right.toLowerCase() : left === right);
+
+/**
  * Runs a command, as `uid` through setpriv when given (the deployment's
  * session uid, 1000). A service that already runs as that uid (a laptop run,
  * where setpriv may not exist) runs the command directly.
@@ -1217,24 +1227,26 @@ export function createRepoService(options) {
 
     /**
      * The environment that lets a forward read a push's objects: receive-pack's
-     * quarantine, a new folder right inside the gateway repository's objects.
-     * Null when the hook names anything else.
+     * quarantine, a new folder right inside the gateway repository's objects,
+     * itself a directory and not a link. Null when the hook names anything
+     * else. git reports the folder as the file system names it, so both sides
+     * are compared in canonical form (a root given by an 8.3 short name names
+     * the same folders as git's long ones).
      */
     function quarantineEnv(repo, quarantine) {
-        const objects = path.resolve(gateways().gatewayPath(repo), "objects");
-        let realObjects = objects;
-        try { realObjects = fs.realpathSync(objects); } catch { /* checked below */ }
-        const same = (left, right) => (process.platform === "win32" ? left.toLowerCase() === right.toLowerCase() : left === right);
         const objectDirectory = typeof quarantine?.objectDirectory === "string" ? quarantine.objectDirectory : "";
         const quarantinePath = typeof quarantine?.quarantinePath === "string" ? quarantine.quarantinePath : "";
-        if (!objectDirectory || !same(path.resolve(objectDirectory), path.resolve(quarantinePath))) return null;
-        const folder = path.resolve(objectDirectory);
-        if (![objects, realObjects].some((parent) => same(path.dirname(folder), parent))
-            || /^(?:info|pack|[0-9a-f]{2})$/i.test(path.basename(folder))) return null;
+        if (!objectDirectory || !quarantinePath) return null;
+        let objects;
+        let folder;
         try {
-            const stat = fs.lstatSync(folder);
-            if (!stat.isDirectory()) return null;
+            objects = canonicalPath(path.join(gateways().gatewayPath(repo), "objects"));
+            // Both names git gives are the folder itself, never a link to it.
+            if (![objectDirectory, quarantinePath].every((name) => fs.lstatSync(path.resolve(name)).isDirectory())) return null;
+            folder = canonicalPath(objectDirectory);
+            if (!samePath(folder, canonicalPath(quarantinePath))) return null;
         } catch { return null; }
+        if (!samePath(path.dirname(folder), objects) || /^(?:info|pack|[0-9a-f]{2})$/i.test(path.basename(folder))) return null;
         return { GIT_OBJECT_DIRECTORY: folder, GIT_QUARANTINE_PATH: folder, GIT_ALTERNATE_OBJECT_DIRECTORIES: objects };
     }
 

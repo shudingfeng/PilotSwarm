@@ -963,7 +963,8 @@ the push gateway on also needs its
   their limits),
   adoption with the gateway, changing a repo's gateway settings (and settling
   an interrupted change at the next start), clones following their repo onto
-  and off the gateway, and unchanged behaviour without it.
+  and off the gateway, unchanged behaviour without it, and, on Windows, a
+  service root given by its 8.3 short name while git reports long ones.
 - `test/unit/repo-workspaces-gateway-recovery.test.mjs`: unclear and timed-out
   forwards, intents left by a restart, submodules through `repo-submodule`
   (a submodule's own submodule included) and their move when their repo
