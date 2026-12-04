@@ -378,8 +378,10 @@ describe("push gateway: forwarding (4.4) and pull requests (4.5)", () => {
         const before = await git(["-C", upstream, "for-each-ref"]);
         for (const [args, message] of [
             [["origin", "HEAD:refs/heads/main"], MESSAGES.protectedBranch],
+            [["origin", "HEAD:refs/heads/MAIN"], MESSAGES.protectedBranch],
             [["origin", "HEAD:refs/heads/Master"], MESSAGES.protectedBranch],
             [["origin", "HEAD:refs/heads/release/2"], MESSAGES.protectedBranch],
+            [["origin", "HEAD:refs/heads/Release/x"], MESSAGES.protectedBranch],
             [["origin", "HEAD:refs/tags/v1"], MESSAGES.notBranch],
             [["origin", "HEAD:refs/heads/agent/a", "HEAD:refs/heads/agent/b"], MESSAGES.multipleRefs],
             [["origin", "--delete", "agent/topic"], MESSAGES.deletion],
