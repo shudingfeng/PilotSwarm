@@ -630,8 +630,12 @@ export function createRepoService(options) {
     const refLocks = new Map();
     const pullRequestsInFlight = new Map();
     const ensuredGateways = new Map();
-    const hookServer = createHookServer((body) => receiveGatewayPush(body),
-        (error) => emit("gateway.hook_error", { message: String(error?.message ?? error).slice(0, 500) }));
+    const hookServer = createHookServer({
+        // The push's one-time key, checked before the hook's request is read.
+        accept: (key) => pushContexts.has(digest(key).toString("hex")),
+        handle: (body, key) => receiveGatewayPush(body, key),
+        onError: (error) => emit("gateway.hook_error", { message: String(error?.message ?? error).slice(0, 500) }),
+    });
     const idleCloneMs = options.idleCloneMs ?? DEFAULT_IDLE_CLONE_MS;
     const removalRecordMs = options.removalRecordMs ?? DEFAULT_REMOVAL_RECORD_MS;
     const iso = (ms) => new Date(ms).toISOString();
@@ -1264,9 +1268,9 @@ export function createRepoService(options) {
      * branch under the prefix, no deletion, no protected branch. Answers the
      * hook with { ok, message }.
      */
-    async function receiveGatewayPush(body) {
+    async function receiveGatewayPush(body, key) {
         const messages = GATEWAY_PRE_RECEIVE_MESSAGES;
-        const context = typeof body?.push === "string" ? pushContexts.get(digest(body.push).toString("hex")) : undefined;
+        const context = typeof key === "string" ? pushContexts.get(digest(key).toString("hex")) : undefined;
         if (!context) return { ok: false, message: messages.notThroughService };
         const config = repos[context.repo];
         if (!isGateway(config)) return { ok: false, message: `${messages.notThroughService}: "${context.repo}" is not a gateway repo` };

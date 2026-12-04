@@ -385,7 +385,9 @@ mirror's. It refuses deletions; the fast-forward rule is the upstream's,
 because its own refs can lag the upstream and it never forces. Its
 `pre-receive` hook (`gateway-pre-receive.mjs`, rewritten at each start)
 hands each push to the service over a loopback port worker pods never
-reach, with a one-time key bound to the pushing clone:
+reach, with a one-time key bound to the pushing clone. The key travels in a
+header and is checked before the request's body is read; a body over 256 KiB
+is refused unread:
 
 1. A push that updates more than one ref, deletes one, or names a branch
    outside `refs/heads/<REPO_SERVICE_GATEWAY_BRANCH_PREFIX>` (default

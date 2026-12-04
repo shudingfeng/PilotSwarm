@@ -9,20 +9,22 @@
  *
  * The service starts the backend with REPO_SERVICE_GATEWAY_HOOK_URL (its
  * loopback hook server) and REPO_SERVICE_GATEWAY_PUSH (this push's one-time
- * key, bound to the clone that pushes). Without them nothing is taken.
+ * key, bound to the clone that pushes). The key goes in a header, which the
+ * service checks before it reads the body. Without them nothing is taken.
  */
 import http from "node:http";
 
 const NOT_THROUGH_SERVICE = "push-gateway: this push did not come through the repo service";
 
-function post(url, body) {
+function post(url, push, body) {
     return new Promise((resolve, reject) => {
         const data = JSON.stringify(body);
         // No timeout: the service bounds the forward and always answers.
         const request = http.request(url, {
             method: "POST",
             agent: false,
-            headers: { "content-type": "application/json", "content-length": Buffer.byteLength(data) },
+            // The key comes first, so the service reads no body without it.
+            headers: { "content-type": "application/json", "content-length": Buffer.byteLength(data), "x-repo-service-push": push },
         }, (response) => {
             let text = "";
             response.setEncoding("utf8");
@@ -50,8 +52,7 @@ if (!hookUrl || !push) {
     answer = { ok: false, message: NOT_THROUGH_SERVICE };
 } else {
     try {
-        answer = await post(new URL("/receive", hookUrl), {
-            push,
+        answer = await post(new URL("/receive", hookUrl), push, {
             updates,
             quarantine: {
                 objectDirectory: process.env.GIT_OBJECT_DIRECTORY ?? "",

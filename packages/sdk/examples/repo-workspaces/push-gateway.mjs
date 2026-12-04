@@ -290,13 +290,19 @@ export function createGatewayRemotes(options) {
     return { gatewaysDir, gatewayPath, ensure, syncFromMirror, serve };
 }
 
+/** The most a hook may send: one push's ref updates and its quarantine's location. */
+export const MAX_HOOK_BODY_BYTES = 256 * 1024;
+
 /**
  * The loopback server gateway hooks call back on: started on first use,
- * on 127.0.0.1 and a free port, so worker pods never reach it. `handle`
- * gets the hook's request and returns { ok, message }; a failure is passed
- * to `onError` and answered without its text, which reaches the session.
+ * on 127.0.0.1 and a free port, so worker pods never reach it. A request
+ * names its push's one-time key in the x-repo-service-push header; one
+ * without a key `accept` knows is refused before its body is read, and a
+ * body over `maxBodyBytes` is refused unread. `handle(body, key)` gets the
+ * rest and returns { ok, message }; a failure is passed to `onError` and
+ * answered without its text, which reaches the session.
  */
-export function createHookServer(handle, onError = () => {}) {
+export function createHookServer({ accept, handle, onError = () => {}, maxBodyBytes = MAX_HOOK_BODY_BYTES }) {
     let server = null;
     let started = null;
     const url = () => (started ??= new Promise((resolve, reject) => {
@@ -306,10 +312,24 @@ export function createHookServer(handle, onError = () => {}) {
                 res.end(JSON.stringify(body));
             };
             if (req.method !== "POST" || req.url !== "/receive") return reply(404, { ok: false, message: "not found" });
+            const key = req.headers["x-repo-service-push"];
+            if (typeof key !== "string" || !key || !accept(key)) {
+                req.resume();
+                return reply(403, { ok: false, message: GATEWAY_PRE_RECEIVE_MESSAGES.notThroughService });
+            }
             try {
-                const chunks = [];
-                for await (const chunk of req) chunks.push(chunk);
-                reply(200, await handle(JSON.parse(Buffer.concat(chunks).toString() || "{}")));
+                const text = await new Promise((resolve, reject) => {
+                    const chunks = [];
+                    let size = 0;
+                    req.on("data", (chunk) => {
+                        size += chunk.length;
+                        if (size <= maxBodyBytes) chunks.push(chunk);
+                    });
+                    req.on("end", () => resolve(size <= maxBodyBytes ? Buffer.concat(chunks).toString() : null));
+                    req.on("error", reject);
+                });
+                if (text === null) return reply(413, { ok: false, message: `${GATEWAY_PRE_RECEIVE_MESSAGES.notThroughService}: the hook's request is too large` });
+                reply(200, await handle(JSON.parse(text || "{}"), key));
             } catch (error) {
                 try { onError(error); } catch { /* logging never fails a push */ }
                 reply(500, { ok: false, message: "push-gateway: the push could not be checked" });

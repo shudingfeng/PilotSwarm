@@ -10,6 +10,7 @@
 import { describe, it, before, after } from "node:test";
 import assert from "node:assert/strict";
 import fs from "node:fs";
+import http from "node:http";
 import path from "node:path";
 import { createRepoService, createRepoServiceFromEnv } from "../../examples/repo-workspaces/repo-service.mjs";
 import {
@@ -17,6 +18,7 @@ import {
     azureDevOpsOrganization,
     branchName,
     canonicalRepoUrl,
+    createHookServer,
     forwardOutcome,
     parseGatewayBranchPrefix,
     parsePrTargets,
@@ -105,6 +107,43 @@ describe("push gateway: repository URLs and forward outcomes", () => {
         for (const bad of [[], ["../x"], ["a b"], "main"]) assert.throws(() => parsePrTargets(bad), /prTargets/, JSON.stringify(bad));
         assert.equal(branchName("refs/heads/agent/x"), "agent/x");
         for (const bad of ["agent/", "agent/../x", "agent/x.lock", "-x", "agent/@{x}"]) assert.equal(branchName(bad), null, bad);
+    });
+
+    it("hears a hook only with its push's key, before reading its body, and never reads more than the limit", async () => {
+        const handled = [];
+        const hook = createHookServer({
+            accept: (key) => key === "push-key",
+            handle: async (body, key) => { handled.push([body, key]); return { ok: true, message: "checked" }; },
+            maxBodyBytes: 1024,
+        });
+        try {
+            const url = new URL("/receive", await hook.url());
+            // Without the key the answer comes while the body is still on its way.
+            let timer;
+            const unread = await Promise.race([
+                new Promise((resolve, reject) => {
+                    const request = http.request(url, { method: "POST", headers: { "content-type": "application/json" } }, (response) => {
+                        response.resume();
+                        resolve(response.statusCode);
+                        request.destroy();
+                    });
+                    request.on("error", (error) => { if (error.code !== "ECONNRESET") reject(error); });
+                    request.write(`{"updates": [${"0".repeat(4096)}`);
+                }),
+                new Promise((resolve) => { timer = setTimeout(() => resolve("no answer before the body ended"), 5000); }),
+            ]).finally(() => clearTimeout(timer));
+            assert.equal(unread, 403);
+            const ask = (key, body) => fetch(url, { method: "POST", headers: { "x-repo-service-push": key }, body: JSON.stringify(body) });
+            const wrong = await ask("another-key", { updates: [] });
+            assert.equal(wrong.status, 403);
+            assert.equal((await wrong.json()).message, MESSAGES.notThroughService);
+            assert.equal((await ask("push-key", { updates: [], padding: "x".repeat(2048) })).status, 413);
+            const heard = await ask("push-key", { updates: [] });
+            assert.deepEqual([heard.status, await heard.json()], [200, { ok: true, message: "checked" }]);
+            assert.deepEqual(handled, [[{ updates: [] }, "push-key"]]);
+        } finally {
+            await hook.close();
+        }
     });
 });
 
