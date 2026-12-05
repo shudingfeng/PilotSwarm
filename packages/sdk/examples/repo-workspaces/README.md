@@ -800,6 +800,36 @@ with the repo provider (`combineWorkspaceProviders`). A plain root that has a
 repo root's name, or whose path overlaps a repo root's path, stops the worker
 at start.
 
+## Keeping mirrors fresh
+
+In the background (`startRefresh`, every `REPO_SERVICE_REFRESH_S`, 5 minutes
+by default) the service refreshes each mirror: it fetches every branch and
+tag from the repository, pruned, points the mirror's `HEAD` where the
+repository's points, packs the mirror's refs, and brings the sandbox or
+gateway repository up to date. On a network file system every file git
+reads or writes costs round trips, so a large mirror can take minutes.
+
+- **One full git operation per mirror at a time.** A refresh,
+  `POST /v1/mirrors/fetch`, `POST /v1/maintenance`, a first mirror, and the
+  fetch of a mirror an added repo finds left from an earlier run wait for one
+  another on the same mirror; other mirrors go on. The gateway's one-branch
+  fetches into a mirror (after a forwarded push, and `repo-branch fetch`)
+  take no such lock, so a push never waits out a refresh; git's own ref
+  locks keep two fetches from writing one ref at once. Lock order: a gateway
+  branch's lock may be held while waiting for a mirror, never the other way
+  round.
+- **The fetch.** Every full fetch of a mirror is
+
+  ```text
+  git -C <mirror> -c fetch.showForcedUpdates=false -c fetch.unpackLimit=1 fetch -q --prune --no-write-fetch-head origin
+  ```
+
+  What it receives stays one pack: by default git unpacks a fetch of fewer
+  than 100 objects into a loose file each. It does not walk the history to
+  tell whether a branch was forced, and it writes no `FETCH_HEAD`, which would
+  list every ref and which nothing reads in a mirror. A deployment's `runGit`
+  still finds the mirror after `-C` and the word `fetch`.
+
 ## Idle cleanup
 
 A clone that no session has used for `REPO_SERVICE_IDLE_CLONE_HOURS` is
@@ -944,7 +974,9 @@ the push gateway on also needs its
 
 ## Tests
 
-- `test/unit/repo-workspaces-example.test.mjs`: the service rules.
+- `test/unit/repo-workspaces-example.test.mjs`: the service rules, and its
+  mirrors: every full fetch keeps a pack and writes no `FETCH_HEAD`, and a
+  mirror's full git operations run one at a time.
 - `test/unit/repo-workspaces-phase3.test.mjs`: the sandbox remote, clones made
   as another uid than the mirror's owner, the attacher, the plain-root provider.
 - `test/unit/repo-workspaces-managed.test.mjs`: managed NFS layout checks,

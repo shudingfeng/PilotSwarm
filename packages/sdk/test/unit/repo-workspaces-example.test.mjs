@@ -10,15 +10,17 @@
  *   G2          forbidden mirror maintenance is refused; allowed runs keep clones fsck-clean
  *   G6          the per-clone helper wins over a global one; a clone without it cannot push;
  *               git in a clone never goes through the deployment's runGit
+ *   mirrors     every full fetch keeps a pack and writes no FETCH_HEAD; a mirror's full git
+ *               operations run one at a time
  */
 import { describe, it, after } from "node:test";
 import assert from "node:assert/strict";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { fileURLToPath } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
 import { spawn } from "node:child_process";
-import { createGitFixture, git, gitEnv, tryGit } from "../helpers/git-fixture.mjs";
+import { countObjects, createGitFixture, git, gitEnv, tryGit } from "../helpers/git-fixture.mjs";
 import { startGitTokenServer } from "../helpers/git-token-server.mjs";
 import {
     DEFAULT_CHECKOUT_WORKERS,
@@ -271,6 +273,146 @@ describe("repo service: mirror maintenance (G2)", () => {
             assert.ok(args.includes("gc.pruneExpire=never") || args.includes("-k"), name);
             assert.ok(!args.some((arg) => /^--(prune|expire)=(?!never)/.test(arg) || /expiration=(?!never)/.test(arg)), name);
         }
+    });
+});
+
+/**
+ * A repo service with a git that runs nothing, serving `made` (mirror folders
+ * there) and `missing` (none yet): `init` makes the folder. Each call is
+ * recorded with the mirror it names; a call of a mirror while another call of
+ * that mirror runs is an overlap. `hold("<mirror> <git command>")` keeps the
+ * next such call waiting until its `resolve()`.
+ */
+async function fakeMirrors({ made = [], missing = [], ...extra } = {}) {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), "ps-mirrors-"));
+    cleanups.push(() => fs.rmSync(root, { recursive: true, force: true }));
+    for (const name of made) fs.mkdirSync(path.join(root, "repos", `${name}.git`, "objects", "pack"), { recursive: true });
+    const fake = { root, calls: [], overlaps: [], holds: new Map(), running: new Map() };
+    const command = (args) => {
+        for (let i = 0; i < args.length; i += 1) {
+            if (args[i] === "-C" || args[i] === "-c") i += 1;
+            else return args[i];
+        }
+        return null;
+    };
+    const runGit = async (args) => {
+        const verb = command(args);
+        const dir = args[0] === "-C" ? args[1] : verb === "init" ? args.at(-1) : null;
+        const mirror = dir ? path.basename(dir, ".git") : null;
+        fake.calls.push({ mirror, verb, args });
+        if (!mirror) return "";
+        if (fake.running.get(mirror)) fake.overlaps.push(`${mirror} ${verb}`);
+        fake.running.set(mirror, (fake.running.get(mirror) ?? 0) + 1);
+        try {
+            const key = `${mirror} ${verb}`;
+            const hold = fake.holds.get(key);
+            fake.holds.delete(key);
+            await hold?.promise;
+            if (verb === "init") fs.mkdirSync(path.join(dir, "objects", "pack"), { recursive: true });
+            return "";
+        } finally {
+            fake.running.set(mirror, fake.running.get(mirror) - 1);
+        }
+    };
+    const repos = Object.fromEntries([...made, ...missing].map((name) => [name, { remote: `https://example.test/team/${name}.git` }]));
+    fake.service = createRepoService({ root, repos, runGit, log: () => {}, ...extra });
+    const url = await fake.service.listen();
+    cleanups.push(() => fake.service.close());
+    fake.call = async (method, pathname, body, headers = {}) => {
+        const response = await fetch(new URL(pathname, url), { method, headers: { "content-type": "application/json", ...headers }, body: JSON.stringify(body) });
+        return { status: response.status, body: await response.json() };
+    };
+    fake.hold = (key) => {
+        let resolve;
+        fake.holds.set(key, { promise: new Promise((done) => { resolve = done; }) });
+        return { resolve: () => resolve() };
+    };
+    fake.verbs = (name) => fake.calls.filter((call) => call.mirror === name).map((call) => call.verb);
+    return fake;
+}
+
+/** Resolves once `check()` holds; polls for up to five seconds. */
+async function waitFor(check) {
+    for (const until = Date.now() + 5000; !check();) {
+        if (Date.now() > until) throw new Error(`timed out waiting for ${check}`);
+        await new Promise((resolve) => setTimeout(resolve, 5));
+    }
+}
+
+describe("repo service: keeping mirrors fresh", () => {
+    const fullFetch = (mirror) => ["-C", mirror, "-c", "fetch.showForcedUpdates=false", "-c", "fetch.unpackLimit=1",
+        "fetch", "-q", "--prune", "--no-write-fetch-head", "origin"];
+
+    it("every full fetch of a mirror keeps what it gets as a pack, checks no forced update and writes no FETCH_HEAD", async () => {
+        const fx = await fixture();
+        const seen = [];
+        const upstream = pathToFileURL(fx.remote).href;
+        const svc = await serviceFor(fx, {
+            repos: { fresh: { remote: fx.remote } },
+            adminToken: "admin-secret",
+            publicUrl: "http://127.0.0.1:9",
+            registerPrefixes: [`${pathToFileURL(path.dirname(fx.remote)).href}/`],
+            runGit: (args) => { seen.push(args); return git(args); },
+        });
+        const fresh = path.join(fx.root, "repos", "fresh.git");
+        const packs = (mirror) => fs.readdirSync(path.join(mirror, "objects", "pack")).filter((name) => name.endsWith(".pack")).length;
+        // The first mirror, a refresh and the admin fetch: each keeps a pack, even of a handful of objects.
+        await svc.service.prepare();
+        assert.deepEqual([packs(fresh), (await countObjects(fresh)).loose], [1, 0]);
+        await fx.pushUpstream({ branch: "main" });
+        await svc.service.refresh();
+        assert.deepEqual([packs(fresh), (await countObjects(fresh)).loose], [2, 0]);
+        await fx.pushUpstream({ branch: "main" });
+        const fetched = await svc.call("POST", "/v1/mirrors/fetch", { repo: "fresh" }, { authorization: "Bearer admin-secret" });
+        assert.equal(fetched.status, 200, JSON.stringify(fetched.body));
+        assert.deepEqual([packs(fresh), (await countObjects(fresh)).loose], [3, 0]);
+        // A repo added at run time whose mirror an earlier run left behind is fetched the same way.
+        const leftover = path.join(fx.root, "repos", "leftover.git");
+        await git(["init", "-q", "--bare", leftover]);
+        await git(["-C", leftover, "config", "remote.origin.url", upstream]);
+        await git(["-C", leftover, "config", "remote.origin.fetch", "+refs/heads/*:refs/heads/*"]);
+        await git(["-C", leftover, "config", "--add", "remote.origin.fetch", "+refs/tags/*:refs/tags/*"]);
+        const added = await svc.call("POST", "/v1/repos", { upstream, name: "leftover" });
+        assert.equal(added.body.status, "added", JSON.stringify(added.body));
+
+        const fetches = seen.filter((args) => args[0] === "-C" && args.includes("fetch") && args.at(-1) === "origin");
+        assert.deepEqual(fetches, [fullFetch(fresh), fullFetch(fresh), fullFetch(fresh), fullFetch(leftover)]);
+        assert.equal(await git(["-C", leftover, "rev-parse", "refs/heads/main"]), await git(["-C", fx.remote, "rev-parse", "refs/heads/main"]));
+        for (const mirror of [fresh, leftover]) assert.equal(fs.existsSync(path.join(mirror, "FETCH_HEAD")), false, `no FETCH_HEAD in ${mirror}`);
+    });
+
+    it("runs a mirror's full git operations one at a time: a refresh, an admin fetch and a maintenance call wait for one another; other mirrors go on", async () => {
+        const fake = await fakeMirrors({ made: ["a", "b"], adminToken: "admin-secret" });
+        const admin = { authorization: "Bearer admin-secret" };
+        const refreshing = fake.hold("a fetch");
+        const refreshed = fake.service.refresh();
+        await waitFor(() => fake.verbs("a").includes("fetch"));
+        const adminFetch = fake.call("POST", "/v1/mirrors/fetch", { repo: "a" }, admin);
+        const maintenance = fake.call("POST", "/v1/maintenance", { repo: "a", operation: "gc" }, admin);
+        assert.equal((await fake.call("POST", "/v1/mirrors/fetch", { repo: "b" }, admin)).status, 200, "another mirror is fetched meanwhile");
+        await new Promise((resolve) => setTimeout(resolve, 100));
+        assert.deepEqual(fake.verbs("a"), ["fetch"], "nothing else runs on a while its refresh fetches");
+        refreshing.resolve();
+        await refreshed;
+        assert.deepEqual([(await adminFetch).status, (await maintenance).status], [200, 200]);
+        assert.deepEqual(fake.verbs("a").slice(0, 3), ["fetch", "ls-remote", "pack-refs"], "the refresh ends before the next one starts");
+        assert.deepEqual(fake.verbs("a").slice(3).sort(), ["fetch", "gc", "pack-refs"]);
+        assert.deepEqual(fake.overlaps, []);
+    });
+
+    it("makes a missing mirror once when two calls ask for it at once, and runs their fetches after it, one at a time", async () => {
+        const fake = await fakeMirrors({ missing: ["c"], adminToken: "admin-secret" });
+        const admin = { authorization: "Bearer admin-secret" };
+        const making = fake.hold("c fetch");
+        const first = fake.call("POST", "/v1/mirrors/fetch", { repo: "c" }, admin);
+        await waitFor(() => fake.verbs("c").includes("fetch"));
+        const second = fake.call("POST", "/v1/mirrors/fetch", { repo: "c" }, admin);
+        await new Promise((resolve) => setTimeout(resolve, 100));
+        assert.deepEqual(fake.verbs("c").filter((verb) => verb !== "config"), ["init", "fetch"], "nothing else runs while the first mirror fetches");
+        making.resolve();
+        assert.deepEqual([(await first).status, (await second).status], [200, 200]);
+        assert.deepEqual(fake.verbs("c").filter((verb) => verb === "init" || verb === "fetch"), ["init", "fetch", "fetch", "fetch"]);
+        assert.deepEqual(fake.overlaps, []);
     });
 });
 

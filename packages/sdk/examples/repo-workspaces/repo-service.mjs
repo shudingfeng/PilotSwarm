@@ -69,6 +69,9 @@
  * new clone is fresh, and every session that used the old one is told once.
  * Pushed branches live in the remote, so they outlast the clone.
  *
+ * A mirror's full git operations (a refresh, an admin fetch or maintenance,
+ * its first mirror) run one at a time; different mirrors go on at once.
+ *
  * Run on the pod: node repo-service.mjs (configuration from the environment,
  * see startRepoService() at the end). Tests import createRepoService().
  */
@@ -125,6 +128,18 @@ export const DEFAULT_REGISTER_TIMEOUT_MS = 30 * 60 * 1000;
 export const DEFAULT_CHECKOUT_WORKERS = 16;
 const REGISTER_PROTOCOLS = new Set(["https:", "http:", "file:"]);
 const MIRROR_FETCH_REFS = ["+refs/heads/*:refs/heads/*", "+refs/tags/*:refs/tags/*"];
+/**
+ * A full fetch of a mirror: every branch and tag, pruned. On a network file
+ * system each file git reads or writes costs round trips. So the fetch keeps
+ * what it receives as a pack, never one loose file per object
+ * (fetch.unpackLimit=1); does not walk the history to tell whether a branch
+ * was forced (fetch.showForcedUpdates=false); and writes no FETCH_HEAD, which
+ * would list every ref and which nothing reads in a mirror. `-C <mirror>`
+ * stays first and `fetch` a word of its own: a deployment's runGit may find
+ * the mirror and the fetch by them.
+ */
+const mirrorFetchArgs = (mirror) => ["-C", mirror, "-c", "fetch.showForcedUpdates=false", "-c", "fetch.unpackLimit=1",
+    "fetch", "-q", "--prune", "--no-write-fetch-head", "origin"];
 const ADOPT_FIELDS = ["agents", "skills", "instructions"];
 const DEFINITION_FIELDS = ["remote", "upstream", "sandbox", "credentialKey", "adopt", "gateway", "prTargets"];
 const CREDENTIAL_KEY = /^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$/;
@@ -731,6 +746,24 @@ export function createRepoService(options) {
             emit("mirror.pack_refs_failed", { repo, message: String(error?.message ?? error) });
         }
     };
+    /** A full fetch of a mirror from its upstream (mirrorFetchArgs); the caller holds the mirror (withMirror). */
+    const fetchMirror = (mirror, { timeoutMs } = {}) => runGit(mirrorFetchArgs(mirror), { env: networkGitEnv(), timeoutMs });
+    // Each mirror's full git operations wait for one another: a refresh (its fetch and the syncs
+    // after it), an admin fetch or maintenance, the first mirror and an added repo's fetch.
+    // Different mirrors go on at once. Lock order: a gateway branch's lock (acquireRefLock) may be
+    // held while waiting for a mirror, never the reverse; nothing that holds a mirror waits for a
+    // branch lock. The gateway's one-branch fetches into a mirror take no mirror lock, so a push
+    // never waits out a refresh; git's ref locks keep two fetches from writing one ref at once.
+    // repo -> the end of the last operation queued for its mirror.
+    const mirrorLocks = new Map();
+    /** Runs `fn` once every full git operation queued for the repo's mirror before it has ended. */
+    function withMirror(repo, fn) {
+        const run = (mirrorLocks.get(repo) ?? Promise.resolve()).then(() => fn());
+        const ended = run.then(() => undefined, () => undefined);
+        mirrorLocks.set(repo, ended);
+        ended.then(() => { if (mirrorLocks.get(repo) === ended) mirrorLocks.delete(repo); });
+        return run;
+    }
     // clones: checkout -> { rootSessionId, repo, createdAt, lastUsedAt, users, previous?, credentialHash? }
     //   users     the sessions that took a lease on it, newest last
     //   previous  set when the clone was made again after a removal: the
@@ -1726,20 +1759,24 @@ export function createRepoService(options) {
             return mirror;
         }
         if (fs.existsSync(mirror)) return mirror;
-        fs.mkdirSync(path.dirname(mirror), { recursive: true });
-        await runGit(["init", "-q", "--bare", mirror]);
-        for (const [key, value] of [
-            ["remote.origin.url", config.upstream ?? config.remote],
-            ["remote.origin.fetch", MIRROR_FETCH_REFS[0]],
-            ["gc.auto", "0"],
-            ["maintenance.auto", "false"],
-            ["gc.pruneExpire", "never"],
-        ]) await runGit(["-C", mirror, "config", key, value]);
-        await runGit(["-C", mirror, "config", "--add", "remote.origin.fetch", MIRROR_FETCH_REFS[1]]);
-        await runGit(["-C", mirror, "fetch", "-q", "--prune", "origin"], { env: networkGitEnv(), timeoutMs });
-        await packMirrorRefs(repo, mirror);
-        await followUpstreamHead(mirror, { timeoutMs });
-        return mirror;
+        return withMirror(repo, async () => {
+            // Made by a call that held the mirror first.
+            if (fs.existsSync(mirror)) return mirror;
+            fs.mkdirSync(path.dirname(mirror), { recursive: true });
+            await runGit(["init", "-q", "--bare", mirror]);
+            for (const [key, value] of [
+                ["remote.origin.url", config.upstream ?? config.remote],
+                ["remote.origin.fetch", MIRROR_FETCH_REFS[0]],
+                ["gc.auto", "0"],
+                ["maintenance.auto", "false"],
+                ["gc.pruneExpire", "never"],
+            ]) await runGit(["-C", mirror, "config", key, value]);
+            await runGit(["-C", mirror, "config", "--add", "remote.origin.fetch", MIRROR_FETCH_REFS[1]]);
+            await fetchMirror(mirror, { timeoutMs });
+            await packMirrorRefs(repo, mirror);
+            await followUpstreamHead(mirror, { timeoutMs });
+            return mirror;
+        });
     }
 
     /**
@@ -2541,9 +2578,11 @@ export function createRepoService(options) {
                     if (repoUrlKey(origin) !== repoUrlKey(href)) {
                         throw new ServiceError(409, "REPO_EXISTS", `${path.relative(root, mirror)} exists and mirrors another URL; pass another name`);
                     }
-                    await runGit(["-C", mirror, "fetch", "-q", "--prune", "origin"], { env: networkGitEnv(), timeoutMs: registerTimeoutMs });
-                    await packMirrorRefs(repo, mirror);
-                    await followUpstreamHead(mirror, { timeoutMs: registerTimeoutMs });
+                    await withMirror(repo, async () => {
+                        await fetchMirror(mirror, { timeoutMs: registerTimeoutMs });
+                        await packMirrorRefs(repo, mirror);
+                        await followUpstreamHead(mirror, { timeoutMs: registerTimeoutMs });
+                    });
                 } else {
                     madeMirror = true;
                     await ensureMirror(repo, config, { timeoutMs: registerTimeoutMs });
@@ -2787,8 +2826,10 @@ export function createRepoService(options) {
             requireAdmin(req);
             repoConfig(repo);
             const mirror = await ensureMirror(repo);
-            await runGit(["-C", mirror, "fetch", "-q", "--prune", "origin"]);
-            await packMirrorRefs(repo, mirror);
+            await withMirror(repo, async () => {
+                await fetchMirror(mirror);
+                await packMirrorRefs(repo, mirror);
+            });
             return { fetched: true };
         },
 
@@ -2798,7 +2839,7 @@ export function createRepoService(options) {
             if (!Object.hasOwn(MAINTENANCE_OPERATIONS, String(operation))) {
                 throw new ServiceError(400, "MAINTENANCE_UNKNOWN", `unknown maintenance operation "${operation}"; use one of ${Object.keys(MAINTENANCE_OPERATIONS).join(", ")}`);
             }
-            await runGit(["-C", mirrorPath(repo), ...MAINTENANCE_OPERATIONS[operation]]);
+            await withMirror(repo, () => runGit(["-C", mirrorPath(repo), ...MAINTENANCE_OPERATIONS[operation]]));
             return { ran: operation };
         },
 
@@ -3079,21 +3120,27 @@ export function createRepoService(options) {
     }
 
     /**
-     * Fetches every mirror from its upstream and points its HEAD where the
+     * Fetches one mirror from its upstream and points its HEAD where the
      * upstream's points (adopted repos too: the gateway refuses pushes to the
-     * repo's default branch), then brings each sandbox's protected branches,
-     * and each gateway repository's refs and HEAD, up to date.
+     * repo's default branch), then brings its sandbox's protected branches, or
+     * its gateway repository's refs and HEAD, up to date. All of it holds the
+     * mirror (withMirror). A mirror not made yet is left alone.
      */
-    async function refresh() {
-        await eachRepo("refresh", async (repo, config) => {
-            const mirror = mirrorPath(repo);
+    function refreshMirror(repo, config) {
+        const mirror = mirrorPath(repo);
+        return withMirror(repo, async () => {
             if (!fs.existsSync(mirror)) return;
-            await runGit(["-C", mirror, "fetch", "-q", "--prune", "origin"], { env: networkGitEnv() });
+            await fetchMirror(mirror);
             await followUpstreamHead(mirror);
             await packMirrorRefs(repo, mirror);
             if (config?.sandbox) await sandboxRemotes().syncFromMirror(repo, mirror);
             if (isGateway(config)) await gateways().syncFromMirror(repo, mirror);
         });
+    }
+
+    /** Refreshes every mirror once, one after another (refreshMirror); then settles the gateway intents left. */
+    async function refresh() {
+        await eachRepo("refresh", (repo, config) => refreshMirror(repo, config));
         await reconcileGatewayIntents();
     }
 
