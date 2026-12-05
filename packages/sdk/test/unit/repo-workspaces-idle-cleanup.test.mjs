@@ -9,6 +9,11 @@
  *       and never one with a live lease entry
  *   I3  a removal leaves a record and a log line: when, why, the last branch
  *       and commit, and what no remote had
+ *   I3b the look before a removal runs none of the clone's filters, also one
+ *       planted while it looks, and git there gets none of the service's
+ *       environment
+ *   I3c nor fetches a missing object through a remote the clone names
+ *   I3d it reads a clean clone as clean, an executable file included
  *   I4  restore makes a fresh clone; each session that used the old one is
  *       told once, a retry of the same turn again, a check never
  *   I5  only idle removals come back by themselves
@@ -18,6 +23,7 @@
  */
 import { describe, it, after } from "node:test";
 import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -33,6 +39,8 @@ import { createRepoTools } from "../../examples/repo-workspaces/tools.mjs";
 
 const HOUR = 60 * 60 * 1000;
 const IDLE = 6 * HOUR;
+const [GIT_MAJOR, GIT_MINOR] = (/(\d+)\.(\d+)/.exec(execFileSync("git", ["version"], { encoding: "utf8" })) ?? [0, 0, 0]).slice(1).map(Number);
+const GIT_BEFORE_2_44 = GIT_MAJOR < 2 || (GIT_MAJOR === 2 && GIT_MINOR < 44);
 const cleanups = [];
 after(async () => { for (const fn of cleanups.reverse()) await fn(); });
 
@@ -87,6 +95,21 @@ async function cloneWithWork(svc, fx) {
     await commit("unpushed work");
     fs.writeFileSync(path.join(clone, "notes.txt"), "not committed\n");
     return { made: made.body, clone, head: await git(["-C", clone, "rev-parse", "HEAD"]) };
+}
+
+/**
+ * What a session can plant in its clone: a clean filter for every file that
+ * appends to `marker`, and a tracked file changed without changing its size,
+ * which makes git status read the file through the filter.
+ */
+async function plantFilter(clone, marker) {
+    await git(["-C", clone, "config", "filter.mark.clean", `echo ran >> '${marker.replace(/\\/g, "/")}'; cat`]);
+    await git(["-C", clone, "config", "filter.mark.required", "true"]);
+    fs.writeFileSync(path.join(clone, ".git", "info", "attributes"), "* filter=mark\n");
+    const readme = path.join(clone, "README.md");
+    fs.writeFileSync(readme, fs.readFileSync(readme, "utf8").replace("Fixture", "fixture"));
+    const later = new Date(Date.now() + 60_000);
+    fs.utimesSync(readme, later, later);
 }
 
 describe("repo service: idle cleanup", () => {
@@ -181,6 +204,79 @@ describe("repo service: idle cleanup", () => {
         assert.equal(await git(["-C", fx.remote, "rev-parse", "--verify", "-q", "refs/heads/agent/fix"]).then(Boolean), true, "the pushed branch outlives the clone");
     });
 
+    it("I3b: the look before a removal runs no filter the clone configures, also one planted while it looks, and gives git none of the service's environment", async () => {
+        const fx = await fixture();
+        const marker = path.join(fx.root, "markers", "filter-ran");
+        process.env.PS_TEST_SERVICE_ONLY = "service-only-value";
+        cleanups.push(() => { delete process.env.PS_TEST_SERVICE_ONLY; });
+        let clone;
+        const statusEnvs = [];
+        const svc = await serviceFor(fx, {
+            runCloneGit: async (args, opts = {}) => {
+                if (args.includes("status")) {
+                    // The session wins the race: its filter lands just before git reads the configuration.
+                    await plantFilter(clone, marker);
+                    statusEnvs.push(opts.env);
+                }
+                return git(args, { env: opts.env });
+            },
+        });
+        clone = (await svc.call("POST", "/v1/clones", { rootSessionId: "tree-a", repo: "app" })).body.path;
+
+        const removed = await svc.call("DELETE", "/v1/clones", { rootSessionId: "tree-a", repo: "app" });
+        assert.equal(removed.status, 200, JSON.stringify(removed.body));
+        assert.equal(removed.body.removal.dirty, true, "the change is still seen");
+        assert.equal(fs.existsSync(marker), false, "the session's filter never ran");
+        assert.equal(statusEnvs.length, 1);
+        const [env] = statusEnvs;
+        assert.ok(!Object.values(env).includes("service-only-value"), "git saw none of the service's environment");
+        assert.ok(!path.resolve(env.GIT_DIR).startsWith(path.resolve(fx.root)), "the status's git directory is the service's, outside the export");
+        assert.equal(fs.existsSync(env.GIT_DIR), false, "and gone after the look");
+    });
+
+    it("I3d: the look reads a clean clone as clean, an executable file included", async () => {
+        const fx = await fixture();
+        const svc = await serviceFor(fx);
+        const clone = (await svc.call("POST", "/v1/clones", { rootSessionId: "tree-a", repo: "app" })).body.path;
+        fs.writeFileSync(path.join(clone, "run.sh"), "#!/bin/sh\necho run\n");
+        fs.chmodSync(path.join(clone, "run.sh"), 0o755);
+        await git(["-C", clone, "add", "run.sh"]);
+        await git(["-C", clone, "update-index", "--chmod=+x", "run.sh"]);
+        await git(["-C", clone, "-c", "user.name=agent", "-c", "user.email=agent@example.invalid", "commit", "-q", "-m", "a script"]);
+
+        const removed = await svc.call("DELETE", "/v1/clones", { rootSessionId: "tree-a", repo: "app" });
+        assert.equal(removed.status, 200, JSON.stringify(removed.body));
+        assert.equal(removed.body.removal.inspectError, undefined, removed.body.removal.inspectError);
+        assert.equal(removed.body.removal.dirty, false);
+        assert.equal(removed.body.removal.unpushedCommits, 1);
+    });
+
+    it("I3c: the look before a removal fetches no missing object through a remote the clone configures",
+        { skip: GIT_BEFORE_2_44 && "GIT_NO_LAZY_FETCH needs git 2.44 or later" }, async () => {
+            const fx = await fixture();
+            const marker = path.join(fx.root, "markers", "lazy-fetch-ran");
+            // The service's own runner for git in the clone: the clone uid's fixed environment.
+            const svc = await serviceFor(fx);
+            const clone = (await svc.call("POST", "/v1/clones", { rootSessionId: "tree-a", repo: "app" })).body.path;
+            // The session commits, deletes that commit's object, and names a promisor
+            // remote whose transport runs a command.
+            await git(["-C", clone, "-c", "user.name=agent", "-c", "user.email=agent@example.invalid", "commit", "-q", "--allow-empty", "-m", "local"]);
+            const head = await git(["-C", clone, "rev-parse", "HEAD"]);
+            fs.rmSync(path.join(clone, ".git", "objects", head.slice(0, 2), head.slice(2)), { force: true });
+            for (const [key, value] of [
+                ["core.repositoryformatversion", "1"],
+                ["extensions.partialClone", "lazy"],
+                ["remote.lazy.promisor", "true"],
+                ["remote.lazy.url", `ext::sh -c touch% ${marker.replace(/\\/g, "/")}`],
+                ["protocol.ext.allow", "always"],
+            ]) await git(["-C", clone, "config", key, value]);
+
+            const removed = await svc.call("DELETE", "/v1/clones", { rootSessionId: "tree-a", repo: "app" });
+            assert.equal(removed.status, 200, JSON.stringify(removed.body));
+            assert.ok(removed.body.removal.inspectError, "the commit is missing, so the look is incomplete");
+            assert.equal(fs.existsSync(marker), false, "the remote's command never ran");
+        });
+
     it("I4: restore makes a fresh clone; each session that used the old one is told once, a retry of that turn again, a check never", async () => {
         const fx = await fixture();
         const svc = await serviceFor(fx);
@@ -246,12 +342,12 @@ describe("repo service: idle cleanup", () => {
         let cloneReached = null;
         const reachedStatus = new Promise((resolve) => { reached = resolve; });
         const svc = await serviceFor(fx, {
-            runGit: async (args) => {
+            runCloneGit: async (args, opts = {}) => {
                 // Hold the removal inside its look at the clone.
                 if (hold && args.includes("status")) { reached(); await hold; }
                 // Hold a restore inside its clone step.
                 if (holdClone && args[0] === "clone") { cloneReached?.(); await holdClone; }
-                return git(args);
+                return git(args, { env: opts.env });
             },
         });
         await svc.call("POST", "/v1/clones", { rootSessionId: "tree-a", repo: "app" });
@@ -303,7 +399,7 @@ describe("repo service: idle cleanup", () => {
         const fx = await fixture();
         let failClone = false;
         const svc = await serviceFor(fx, {
-            runGit: async (args) => {
+            runCloneGit: async (args, opts = {}) => {
                 if (failClone && args[0] === "clone") {
                     failClone = false;
                     const target = args.at(-1);
@@ -311,7 +407,7 @@ describe("repo service: idle cleanup", () => {
                     fs.writeFileSync(path.join(target, "partial"), "");
                     throw new Error("the network went away");
                 }
-                return git(args);
+                return git(args, { env: opts.env });
             },
         });
         await svc.call("POST", "/v1/clones", { rootSessionId: "tree-a", repo: "app" });

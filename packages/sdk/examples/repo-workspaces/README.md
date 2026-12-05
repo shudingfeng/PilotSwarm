@@ -26,13 +26,17 @@ Every session also gets two default folders (proposal section 4.11):
 
 | File | Runs on | What it does |
 |---|---|---|
-| `repo-service.mjs` | the repo pod | Owns the mirrors (`repos/<repo>.git`) and the session clones (`sessions/<rootSessionId>/<repo>`). Mirrors each repo at start and fetches every few minutes, packing the mirror's refs after each fetch so a clone reads one file rather than one per branch and tag. Makes clones that check out in parallel (`checkout.workers`) and keep that and the untracked cache in their config, which matters on a network file system. Keeps the leases, removes stale git lock files, removes clones no session has used for a while (idle cleanup, below), runs named mirror maintenance only, and mints tokens for the remotes of the repos it serves. Mirror fetch and maintenance need the admin token (`REPO_SERVICE_ADMIN_TOKEN`), which workers never get. `node repo-service.mjs` starts the legacy/local service; see `startRepoService()` for the environment. |
-| `sandbox-remote.mjs` | the repo pod | A sandbox remote per repo (`remotes/<repo>.git`), served over git smart HTTP by the repo service. Session clones push there, never to the real upstream. Its `pre-receive` hook refuses deletions, pushes to `main`, `master` and `release/*`, and non-fast-forward updates. |
+| `repo-service.mjs` | the repo pod | Owns the mirrors (`repos/<repo>.git`) and the session clones (`sessions/<rootSessionId>/<repo>`). Mirrors each repo at start and fetches every few minutes, following the repository's default branch and packing the mirror's refs after each fetch so a clone reads one file rather than one per branch and tag. Makes clones that check out in parallel (`checkout.workers`) and keep that and the untracked cache in their config, which matters on a network file system. Keeps the leases, removes stale git lock files, removes clones no session has used for a while (idle cleanup, below), runs named mirror maintenance only, and mints tokens for the remotes of the repos it serves. Mirror fetch and maintenance need the admin token (`REPO_SERVICE_ADMIN_TOKEN`), which workers never get. `node repo-service.mjs` starts the legacy/local service; see `startRepoService()` for the environment. |
+| `sandbox-remote.mjs` | the repo pod | A sandbox remote per repo (`remotes/<repo>.git`), served over git smart HTTP by the repo service. Session clones push there, never to the real upstream. Its `pre-receive` hook refuses deletions, pushes to `main`, `master` and `release/*`, and non-fast-forward updates. Its git smart HTTP serving is shared with the push gateway. |
+| `push-gateway.mjs` | the repo pod | The opt-in push gateway's pieces (see [The push gateway](#the-push-gateway-opt-in)): a gateway repository per repo (`gateways/<repo>.git`, the mirror as its alternate), repository URL forms, the forward's outcome, and the loopback server its hook calls back on. |
+| `gateway-pre-receive.mjs` | the repo pod | The gateway repository's `pre-receive` hook: hands a push and its quarantine to the repo service, which checks and forwards it, and exits with the service's answer. |
 | `nfs-server.sh` | the repo pod | Starts the node kernel's NFS server for the repo pod's exports (NFS 4.1 and 4.2 only). Needs a privileged container. |
 | `attacher.mjs` | each worker node | The node attacher: mounts each root's NFS export at `/mnt/ps/<root>` on the node, at start and when asked over a unix socket. A root it cannot mount at start (the repo pod may come up later) is retried every 30 s. Worker pods see `/mnt/ps` at `/ws`. It never unmounts. |
 | `provider.mjs` | each worker | The `WorkspaceProvider`s. The repo provider checks the root's `.pilotswarm-export` marker in a child process, then takes a lease on the session clone that holds the folder; it serves session clones and folders inside them only. For a turn, it asks the service to restore a clone that idle cleanup removed, and passes the service's note to PilotSwarm once. The plain-root provider checks the marker and nothing else: no leases. Both ask the attacher to mount a root that is not mounted, and to remount one that answers `ESTALE`. |
 | `tools.mjs` | each worker | Agent tools: `list_repos`, `add_repo`, `create_session_clone`, `list_session_clones`, `remove_session_clone`. |
-| `credential-helper.mjs` | each worker | The git credential helper each clone sets after an empty one. It sends the repo service the protocol, host and path git asks about. The service answers only for the remote of a repo it serves; it does not check that the remote is the calling clone's own. |
+| `credential-helper.mjs` | each worker | The git credential helper each clone sets after an empty one. It sends the repo service the protocol, host and path git asks about, and a gateway clone's own credential. The service answers only for the remote of a repo it serves; it checks that the remote is the calling clone's own only for gateway repos. When the service refuses, the helper prints its reason, which git shows. |
+| `repo-submodule.mjs` | each worker | `repo-submodule init <path>`: initializes a submodule of a gateway clone through the gateway, with a child clone credential of its own and no global git credentials. |
+| `repo-branch.mjs` | each worker | `repo-branch fetch <branch>` and `repo-branch pull-request <branch> ...` in a gateway clone: has the repo service fetch a branch someone else pushed now, and opens a pull request through the gateway. |
 | `home-provider.mjs` | each worker | The home root's provider: each person's own folder (below). `defaultFolders` names the person's folder and the default extra folders; `ensureAttached` allows only the session owner's folder, makes it on first use and copies the starter files into it. |
 | `seed/home/`, `seed/shared/` | each worker, the repo pod | Starter files: a new person's folder gets `seed/home` (an `AGENTS.md`, a `notes` skill, a `summarizer` agent); the repo pod copies `seed/shared` into the shared folder at every start (a `README.md`, a `reviewer` agent, a `share-a-file` skill). |
 | `index.mjs` | each worker | `register(worker)`: the providers (repo roots, plain roots from `PS_PLAIN_ROOTS`, the home root from `PS_HOME_ROOT`) and the tools, loaded through `PILOTSWARM_EXTENSION_MODULES`. |
@@ -45,6 +49,7 @@ Every session also gets two default folders (proposal section 4.11):
   .pilotswarm-export      root 0644   the marker the providers check
   repos/<repo>.git        root        mirrors; sessions only read them
   remotes/<repo>.git      root        sandbox remotes; reached over HTTP, never through the mount
+  gateways/<repo>.git     root        push gateway repositories (opt-in); over HTTP only, too
   sessions/               1000 0755   session clones, made as uid 1000 (the worker's uid)
 /ws/shared                root 1777   a plain root, exported over NFS: every session may
   .pilotswarm-export      root 0644   read and write; the sticky bit keeps the marker
@@ -101,6 +106,19 @@ REPO_SERVICE_REGISTER_PREFIXES=https://github.com/acme/   optional: URL prefixes
 REPO_SERVICE_REGISTER_MAX=50                optional: how many repos may be added
 REPO_SERVICE_CHECKOUT_WORKERS=16            optional: how many processes write a new clone's
                                             files (git's checkout.workers; default 16)
+REPO_SERVICE_GATEWAY=on                     optional: every repo with a real remote pushes through
+                                            the push gateway, and repos added at run time are
+                                            gateway repos (default off; see The push gateway)
+REPO_SERVICE_GATEWAY_BRANCH_PREFIX=agent/   optional: limits gateway pushes to branches under this
+                                            prefix (default: none; any branch but the default
+                                            branch, main, master and release/*)
+REPO_SERVICE_GATEWAY_FORWARD_TIMEOUT_S=600  optional: the longest one forward may take
+REPO_SERVICE_UPSTREAM_TOKENS=off            optional: /v1/token gives out no minted upstream token
+                                            for any repo (default on)
+REPO_SERVICE_REGISTER_CREDENTIAL_KEY=shared optional: the credential reference repos added in
+                                            gateway mode get
+REPO_SERVICE_REGISTER_VOLUME_PERCENT=80     optional: gateway-mode adds stop once the repo volume
+                                            is this full (100 = never)
 ```
 
 A repo with `remote` instead of `sandbox` uses its real remote, and the
@@ -127,7 +145,10 @@ const receipt = await service.adoptPreparedRepository("app", {
 ```
 
 - Only `remote`, optional `upstream`, `sandbox`, `credentialKey` and optional
-  `adopt` are accepted. URLs must be credential-free HTTPS, without a query
+  `adopt` are accepted, and the [push gateway](#the-push-gateway-opt-in)'s
+  optional `gateway` (a boolean) and `prTargets` (an allow-list of 1 to 32
+  pull request target branches).
+  URLs must be credential-free HTTPS, without a query
   or fragment. `sandbox` must be exactly `false`. `credentialKey` is an
   opaque, non-secret lookup reference (1–128 letters, digits, `.`, `_`, `:`
   or `-`, starting with a letter or digit), never a token or provider config.
@@ -147,7 +168,9 @@ const receipt = await service.adoptPreparedRepository("app", {
   remote or upstream cannot be adopted under another alias. A conflicting
   definition, including credentials or adoption flags, is refused even
   while the first call is running (change a credential reference with a
-  [credential rebind](#moving-a-repository-to-another-credential-reference)).
+  [credential rebind](#moving-a-repository-to-another-credential-reference),
+  and the gateway settings with a
+  [gateway settings change](#changing-a-repos-gateway-settings)).
   Exact normalized concurrent retries join
   that call; later retries return its original `{ repo, defaultBranch }`
   receipt without rewriting state. Matching startup-configured repositories
@@ -226,7 +249,8 @@ await service.abortCredentialRebind("app", { credentialKey: "shared-credential" 
 - **Begin** records `{ from, to }` under the name in the state file
   (`credentialRebinds`); the live configuration doesn't change. An exact
   retry returns the recorded rebind; another target while one is pending,
-  or an adoption or addition of the name in progress, is refused. Asking for
+  or an adoption, addition or gateway settings change of the name in
+  progress, is refused. Asking for
   the reference the repository already uses returns `pending: false`
   without writing state. An adoption of a name with a pending rebind is
   refused.
@@ -269,9 +293,12 @@ served repos, the ones being added, the failed adds and the allowed prefixes.
   reach the port can therefore have it mirror any repo those credentials read
   under the prefixes: list narrow prefixes (an organization, not a host) in a
   shared deployment.
-- An added repo always gets a sandbox remote, so pushes from its clones never
-  reach the URL. Nothing is adopted: its agents, skills and instructions are
-  not loaded, whatever its files say.
+- An added repo gets a sandbox remote, so pushes from its clones never reach
+  the URL. With the [push gateway](#the-push-gateway-opt-in) on for every
+  repo (`REPO_SERVICE_GATEWAY=on`) it is a gateway repo instead, whose
+  gateway settings can change later like a configured repo's. Nothing is
+  adopted: its agents, skills and instructions are not loaded, whatever its
+  files say.
 - The call waits up to two minutes for the first mirror, then answers
   `status: "mirroring"` and goes on in the background; the same call again
   waits for it. A clone of the repo is refused with `REPO_PREPARING` until
@@ -289,6 +316,395 @@ ATTACHER_ROOTS=a=repo-cache.pilotswarm.svc.cluster.local:/ws/a,shared=repo-cache
 ATTACHER_MOUNT_BASE=/mnt/ps
 ATTACHER_SOCKET=/run/pilotswarm-attacher/sock
 ```
+
+## The push gateway (opt-in)
+
+With a real remote, a session clone otherwise pushes straight to the
+repository with an upstream token from `/v1/token`, and any session can ask
+for any served repo's token. The push gateway takes the token out of the
+sessions' hands: a gateway repo's clones push to the repo service, which
+checks each push and forwards it to the repository with the deployment's
+own credentials, and opens pull requests for the branches a clone pushed.
+
+It is off unless the deployment turns it on, per repo with `"gateway": true`
+in its definition (configured or adopted), or for every repo with a real
+remote with `REPO_SERVICE_GATEWAY=on`. Sandbox repos never push upstream and
+stay sandbox repos; a definition with both is refused at start. The gateway
+needs `REPO_SERVICE_PUBLIC_URL`. Without it nothing below happens: clones,
+tokens, state and routes are as before.
+
+```text
+session clone                    repo service (repo pod)                 repository
+  git push origin fix/x    --->  /git/<repo>.git  (push token, this repo)
+                                 gateway repo's pre-receive hook
+                                   one branch, not a protected one, no deletion
+                                   intent written to the state file
+                                   forwardPush: git push --porcelain <remote> <new>:<ref>  --->
+                                   outcome; unclear: read the remote's ref        <---
+                                   record, then fetch the branch into the mirror
+  remote: forwarded ...    <---
+```
+
+### Clones and tokens
+
+- `POST /v1/clones` gives a gateway clone a credential of its own: 32
+  random bytes in `.git/repo-service/credential` (mode 0600, the clone's
+  uid). The service keeps only its SHA-256, in the clone's record. The
+  clone's `origin`, for fetch and push, is `<public URL>/git/<repo>.git`.
+  `POST /v1/clones/restore` gives the new clone a new credential; the old
+  one and the push tokens given for it stop working.
+- The credential helper sends the clone's credential to `POST /v1/token`.
+  For a gateway repo the service checks it against the clones of the repo
+  the path names, comparing SHA-256 digests in constant time, and answers
+  `{ username: "x-clone", password }`: a random push token for 15 minutes,
+  bound to that clone and repo. A missing or another repo's credential is
+  refused (403, with a reason git shows). A gateway repo's own remote never
+  gets an upstream token.
+- A clone follows its repo onto or off the gateway at its next lease (a
+  session's next turn), as the clone's uid. A clone made before its repo
+  moved to the gateway gets a credential and the gateway as origin, so the
+  commits it has not pushed yet go through the gateway; until then git shows
+  a message saying so. A clone of a repo that left the gateway gets the
+  repository back as origin (`remote.origin.url` and `remote.origin.fetch`,
+  written whole, so a renamed origin moves too), and its credential stops
+  working. Such a clone need not wait for a lease: its old gateway remote
+  answers git with 401 while clones made through the gateway are left, the
+  credential helper's token request moves it at once, also when no gateway
+  repo is left, and git fails once with "Run the command again". While the
+  clone is being made, removed or recovering locks, that request moves
+  nothing and answers `CLONE_BUSY` (409, "run the command again shortly");
+  a removal waits for a move that started first. A clone whose folder or
+  `.git` is a link is not moved (`clone.migrate_failed`); a move that fails
+  is tried again at the next lease (`clone.migrated` when done).
+- `REPO_SERVICE_UPSTREAM_TOKENS=off` refuses minted upstream tokens for
+  every repo, so none leaves the service. Sandbox tokens are not upstream
+  tokens and are given as before.
+- The gateway's git smart HTTP takes a push token for its own repo only; a
+  sandbox token, or another repo's push token, gets 401. Only git's smart
+  protocol is served.
+
+### Forwarding
+
+A gateway repo has a bare repository of its own, `gateways/<repo>.git` next
+to the sandbox remotes, with the mirror as its alternate. Its branches and
+tags follow the mirror at start and at each refresh, pruned like the
+mirror's. It refuses deletions; the fast-forward rule is the upstream's,
+because its own refs can lag the upstream and it never forces. Its
+`pre-receive` hook (`gateway-pre-receive.mjs`, rewritten at each start)
+hands each push to the service over a loopback port worker pods never
+reach, with a one-time key bound to the pushing clone. The key travels in a
+header and is checked before the request's body is read; a body over 256 KiB
+is refused unread:
+
+1. Sessions name their branches as a developer does. A push is refused
+   before anything leaves when it updates more than one ref, deletes one,
+   or names anything but a branch, or one of the protected branches: the
+   repo's default branch, `main`, `master` and `release/*`, in any letter
+   case. The default branch is the one the mirror's `HEAD` names, read at
+   each push; each refresh points that `HEAD` where the repository's own
+   points (adopted repos too), and while it names no branch the mirror has,
+   no push is taken. A deployment may also limit pushes to the branches under
+   `REPO_SERVICE_GATEWAY_BRANCH_PREFIX` (such as `agent/`; unset or empty:
+   no limit). Any other branch can be pushed, also one someone else made,
+   such as an automation's pull request branch: a commit on top of it is a
+   fast-forward, and the upstream takes nothing else.
+2. One forward per repo and branch runs at a time, and a push the gateway
+   takes keeps its branch's lock until receive-pack has updated the gateway
+   repository's ref and exited. Its intent
+   `{ opId, cloneId, rootSessionId, repo, ref, old, new }` is written to the
+   state file first.
+3. `forwardPush` forwards it: by default `git push --porcelain <remote>
+   <new>:<ref>`, run in the push's quarantine, so the pushed objects are
+   read where they are and sent once. It pushes to the URL, never to a named
+   remote, and never with `--atomic` or force: git updates no ref while the
+   objects are in quarantine, and the upstream refuses what is not a
+   fast-forward.
+4. A definite refusal (`[rejected]`, `[remote rejected]`) fails the push
+   with the upstream's own messages and keeps nothing. Not a fast-forward
+   (`[rejected]`): the branch is fetched into the mirror and the gateway
+   repository first, so the session's next `git fetch` brings the commits
+   its push did not have, to merge or rebase onto.
+5. A timeout (`REPO_SERVICE_GATEWAY_FORWARD_TIMEOUT_S`, 10 minutes) or any
+   unclear outcome reads the remote's ref: when it holds the pushed commit
+   the push succeeded, otherwise it fails. When the remote cannot be read,
+   the intent stays; the next start, and each refresh, settle every intent
+   left that way, as they settle those a restart cut short.
+6. A push that landed is recorded `{ cloneId, rootSessionId, repo, ref, sha,
+   identity, forwardedAt }` (the newest per branch, at most 5,000) and its
+   branch is fetched into the mirror. Pull requests trust these records only.
+
+A push to a branch B the session may not push to itself, refused by the
+gateway (a protected branch, or one outside the prefix) or by the upstream
+for a permission or a policy (`[remote rejected]`), ends with the way on:
+
+```text
+remote: push-gateway: B takes no direct push from this session. Ask the person first; if they agree:
+remote: push-gateway:   1. create a new branch from B,
+remote: push-gateway:   2. commit there, and push that branch,
+remote: push-gateway:   3. open a pull request from it into B,
+remote: push-gateway:   4. merge it into B by asking for auto-complete; B's policies still decide.
+```
+
+The deployment injects the forward. `forwardPush(request)` gets `{ repo,
+url, config, ref, oldSha, newSha, cloneId, args, cwd, env, timeoutMs,
+signal, run }` and resolves git's `{ code, stdout, stderr }` and, optionally,
+an opaque, non-secret `identity` for the record. `run(args, extraEnv)` runs
+git in the quarantine and stops at the timeout, so an adapter can add its
+credential to the push. A credential goes in `extraEnv` only, as git
+configuration from the environment: any process in the container can read a
+command line. `run` refuses arguments with a URL password anywhere in them,
+and configuration values given with `-c` or `--config` that set an HTTP
+header (`http.extraHeader`) or hold an authorization; `--config-env`
+(`--config-env=http.extraHeader=VARIABLE`, with the value in `extraEnv`) is
+fine. The refspec, which may name any branch, is never looked at.
+
+```js
+createRepoService({
+    // ...
+    forwardPush: async (request) => request.run(request.args, {
+        GIT_CONFIG_COUNT: "1",
+        GIT_CONFIG_KEY_0: "http.extraHeader",
+        GIT_CONFIG_VALUE_0: `Authorization: Bearer ${await deploymentToken(request.config)}`,
+    }),
+});
+```
+
+The service reads remote refs and fetches mirrors with its own `runGit`, as
+it always did; a deployment's `runGit` keeps credentials out of git's
+arguments the same way, and for the gateway's read of a remote ref and its
+fetch of a forwarded branch the service applies `run`'s rule too. What the
+service answers a caller never carries a git command line or a hook's own
+text: those go to the log, git's part as what git wrote on stderr. Any
+failure the service did not foresee, on any endpoint, is answered
+`INTERNAL` (500) with fixed text and logged as `request.failed`.
+
+### Pull requests
+
+`POST /v1/pull-requests { cloneCredential, sourceRef, targetRef?, title,
+description?, isDraft?, autoComplete?, workItemIds?, requestedBy? }`, with
+the deployment's `createPullRequest` hook (without one it answers 403):
+
+| Check | Refusal |
+|---|---|
+| The credential is a gateway clone's | 403 `CLONE_CREDENTIAL_INVALID` |
+| This clone forwarded `sourceRef` through the gateway | 403 `PR_SOURCE_NOT_PUSHED` |
+| Its recorded commit is still the remote's tip | 403 `PR_SOURCE_MOVED` |
+| `targetRef` is a branch the repository has (read from the remote with the source's tip), other than `sourceRef`; none named: the repo's default branch | 404 `PR_TARGET_NOT_FOUND`, 400 `BAD_REQUEST` |
+| When the entry lists `prTargets`, an allow-list, `targetRef` is one of them; none named and the default branch not among them: name one | 400 `PR_TARGET_NOT_ALLOWED`, `PR_TARGET_REQUIRED` |
+| The clone has asked for at most three pull requests, then one per 10 s ([limits](#a-sessions-helper-repo-branch)) | 429 `RATE_LIMITED` |
+
+The service appends a footer naming the session tree, and `requestedBy`
+when given, to the description (the two together may have at most 4,000
+characters, a common provider limit), then calls `createPullRequest({ repo, url,
+config, sourceRef, targetRef, title, description, isDraft, autoComplete,
+workItemIds, cloneId, rootSessionId, requestedBy? })`. With `autoComplete`
+the hook sets the pull request to complete, and so merge, once the target's
+branch policies pass; the policies still decide. The hook returns
+`{ pullRequestId, url, createdBy }`, or the active pull request for the same
+source and target with `existing: true`; the service answers that, with the
+`targetRef` it chose. Two requests for the same one at once call it once.
+There is no endpoint to comment on, vote on or complete a pull request.
+
+### A session's helper: repo-branch
+
+In a gateway clone, or a folder inside it, with `REPO_SERVICE_URL` set as in
+the worker:
+
+```text
+node /app/packages/sdk/examples/repo-workspaces/repo-branch.mjs fetch <branch>
+node /app/packages/sdk/examples/repo-workspaces/repo-branch.mjs pull-request <branch> --title <text>
+    [--into <branch>] [--description <text> | --description-file <file>] [--draft]
+    [--auto-complete] [--requested-by <who>] [--work-item <id>]...
+```
+
+- `fetch` is for a branch someone else pushed since the service last
+  fetched, such as an automation's pull request branch a session is to add
+  a correction to. `POST /v1/branches/fetch { cloneCredential, branch }`
+  reads the branch from the remote (404 `BRANCH_NOT_FOUND` when the
+  repository has none), fetches it into the mirror and the gateway
+  repository, not while a push of it is forwarded or receive-pack still
+  takes it, and answers
+  `{ repo, branch, sha }`; the helper then fetches it into the clone as
+  `origin/<branch>`. Any session can clone any served repo, and each
+  refresh fetches every branch, so this adds no reach.
+- `pull-request` opens a pull request (above) from a branch the clone
+  pushed. `--auto-complete` is the last step of the way on after a refused
+  push ([Forwarding](#forwarding)).
+
+Both read the clone's credential from its git directory and print the
+service's answer as JSON. The `repo-coder` agent's instructions describe
+the way on after a refused push, asking the person first, and the starter
+`AGENTS.md` a person's folder gets says to ask.
+
+Branch fetches and pull requests reach the repository with the
+deployment's identity, so they are limited. Each clone may ask for one
+branch fetch every 10 s, three at once, and, on a budget of its own, for
+one pull request the same way (`cloneRequestLimit`); beyond that the
+service answers 429 `RATE_LIMITED`, with `Retry-After` and
+`retryAfterSeconds`, and the helper prints when to try again. At most four
+branch fetches run at once, for all clones together (429 `TOO_BUSY`), and a
+branch the repository does not have is answered from memory for 30 s, until
+a push through the gateway makes it.
+
+### Submodules and first use
+
+The gateway also serves a repo by its URL: `/git/by-url/<host>/<path>`.
+Every Azure DevOps form, `https://dev.azure.com/<org>/<project>/_git/<repo>`,
+`https://<org>@dev.azure.com/...` and `https://<org>.visualstudio.com/[DefaultCollection/]...`,
+names the same repo, ignoring case. A URL resolves to a served gateway repo;
+with the gateway on for every repo, a URL under `REPO_SERVICE_REGISTER_PREFIXES`
+is mirrored on first use, and git reports `being mirrored; retry shortly`
+until it is ready; anything else is not found.
+
+A submodule's clone never passes through `POST /v1/clones`, and the parent's
+credential works for the parent's repo only. In the clone, run
+
+```text
+node /app/packages/sdk/examples/repo-workspaces/repo-submodule.mjs init <path>
+```
+
+1. It calls `POST /v1/clones/submodules { cloneCredential, path }`. The
+   service reads the path's URL from `.gitmodules` at the clone's HEAD (a
+   relative URL is taken from the parent's remote), resolves it as above,
+   and records a child clone bound to the session tree and the submodule's
+   repo, with a credential of its own. Any session can clone any served
+   repo already, so this adds no reach. While a first mirror is made it
+   answers `REPO_PREPARING`, and the helper tries again for up to ten minutes.
+2. It points the parent's `submodule.<name>.url` at the submodule repo's
+   gateway remote (the service returns both; a relative URL in `.gitmodules`
+   would otherwise name the parent's gateway), then runs
+   `git submodule update --init <path>` with the gateway's
+   credential helper and URL rewrites (`url.<gateway>/git/by-url/dev.azure.com/<org>/.insteadOf`
+   for each form of each organization the service knows) on the command
+   line, which git hands to the submodule's own git processes.
+3. It writes the child credential, the helper, the rewrites,
+   `protocol.file.allow=never` and `submodule.recurse=false` into the
+   submodule's git directory, so later fetches and pushes there work without
+   global credentials. Pushes go through the gateway like the parent's.
+
+Removing the parent clone removes its child clones' records. A child clone
+whose repo leaves the gateway (or is no longer served) moves back with its
+session clone, at that clone's next lease or at the submodule's own first
+token request at its old gateway remote, as the clone's uid: the
+submodule's origin names the repository, its by-url rewrites go, its
+parent's `submodule.<name>.url` names the repository too, and the child's
+record, and so its credential, goes. A submodule of a submodule, registered
+with that submodule's own credential, moves the same way. The service finds
+each submodule's git directory at `modules/<name>` inside its parent's (the
+session clone's `.git` at the top), with the name from `.gitmodules` at the
+parent's HEAD; when it cannot (no such directory, a link, or a name with
+`..` or `\`), only the record goes. A child whose repo is still a gateway
+repo stays as it is, also when its parent's repo leaves.
+
+A repo added in gateway mode, by `POST /v1/repos` or on first use, gets the
+credential reference `REPO_SERVICE_REGISTER_CREDENTIAL_KEY` and the gateway,
+kept in the state file and restored after a restart, also with the gateway
+or adding turned off later. It gets no `prTargets`, so its pull requests may
+target any branch it has; a record written with them before keeps them. A
+[gateway settings change](#changing-a-repos-gateway-settings) can set or
+change its `prTargets` or take it off the gateway; its record keeps that as
+well (`gateway: false` off the gateway), and off the gateway it is restored
+as a real remote, its upstream, that gets upstream tokens, never as a
+sandbox.
+`REPO_SERVICE_REGISTER_MAX` bounds adds as before, and gateway-mode adds are
+refused once the repo volume is `REPO_SERVICE_REGISTER_VOLUME_PERCENT` full
+(80 by default).
+
+### Changing a repo's gateway settings
+
+A configured or adopted repo, or one added in gateway mode, can move onto or
+off the gateway, or change its `prTargets`, without a restart, in the same
+two phases as a
+[credential rebind](#moving-a-repository-to-another-credential-reference)
+around the embedding application's own configuration update (design rollback:
+the entry's `gateway` off). These are programmatic seams too, not HTTP
+endpoints or agent tools.
+
+```js
+// 1. Record the change; the live configuration doesn't change yet.
+await service.beginGatewayChange("app", { gateway: false });
+// { repo: "app", from: { gateway: true, prTargets: ["main"] }, to: { gateway: false }, pending: true }
+
+// 2. Update the configuration the service starts from, then:
+await service.commitGatewayChange("app", { gateway: false });
+// { repo: "app", gateway: false, changed: true }
+
+// Or, if the configuration update failed:
+await service.abortGatewayChange("app", { gateway: false });
+// { repo: "app", aborted: true }
+```
+
+- The request is the entry's new settings: `gateway` (true or false) and
+  optional `prTargets`, an allow-list of pull request targets; without it a
+  pull request may target any branch the repository has. Begin records
+  `{ from, to }` (`gatewayChanges` in the state file).
+  An exact retry joins it; another target, or a credential rebind, adoption
+  or addition of the name meanwhile, is refused. Commit writes the new
+  definition (to `trustedRepositories` for an adopted repo, to its
+  `registeredRepos` record for an added one) and removes the record in the
+  same snapshot, then switches the live configuration; abort removes the
+  record. Retries after either write nothing.
+- A restart settles a record left by a crash as it settles a rebind: the
+  startup configuration's settings complete or roll it back, other settings
+  fail startup with `STATE_INVALID`, an adopted repo the configuration omits
+  keeps its trusted settings, and a repo no longer served drops its record.
+  An added repo settles from its restored record: since its commit writes
+  that record in the snapshot that removes the change, a change left behind
+  rolls back.
+- A repo leaving the gateway loses its push tokens at once and gets upstream
+  tokens again. With `REPO_SERVICE_UPSTREAM_TOKENS=off` it would get no
+  token at all, so a request to take it off the gateway is refused
+  (`UPSTREAM_TOKENS_OFF`): turn repository tokens on first. Its clones
+  follow at their next lease ([Clones and tokens](#clones-and-tokens)).
+- Errors: `BAD_REQUEST` (400); `REPO_UNKNOWN` (404); `REPO_SANDBOX` (a
+  sandbox repo, configured or added without the gateway), `GATEWAY_FOR_ALL`
+  (`gateway: false` while `REPO_SERVICE_GATEWAY=on`), `UPSTREAM_TOKENS_OFF`
+  (`gateway: false` while `REPO_SERVICE_UPSTREAM_TOKENS=off`),
+  `STATE_REQUIRED`, `REPO_BUSY`, `CHANGE_NOT_PENDING` and `STATE_CONFLICT`
+  (409).
+
+### State and records
+
+The gateway's records share the service's state file and its single-writer
+rules: `childClones`, `gatewayIntents`, `gatewayForwards` and
+`gatewayChanges`, each written only once there is one. Credentials and push
+tokens are never written;
+clone records keep `credentialHash`, which `GET /v1/clones` does not show.
+Log lines: `gateway.push_forwarded`, `gateway.push_rejected`,
+`gateway.push_failed`, `gateway.push_unknown`, `gateway.intent_reconciled`,
+`gateway.pull_request` and `clone.submodule_registered`, among others.
+
+### Deployment settings with the gateway on
+
+With the gateway on, the repo service's pod holds the deployment's write
+credentials, while git and other commands on session files run in that same
+pod as the clone uid (1000), on configuration a session wrote. The service
+keeps those processes away from its credentials (a fixed environment, no
+credential on a command line, a key-checked hook port); the deployment must
+keep the pod's own credentials away from that uid too:
+
+- **Workload identity token.** Kubernetes writes the projected service
+  account token that workload identity exchanges with mode 0600 only when
+  every container in the pod has the same `runAsUser`. Otherwise the file is
+  0644, and uid 1000 could read it and exchange it for the write identities.
+  Give every container in the repo service's pod the same `runAsUser`.
+- **Instance metadata.** Deny pods egress to the instance metadata endpoint
+  (169.254.169.254), so no process in them gets a node's identity.
+- **Egress allow-lists.** Let the repo service's pod reach DNS, the identity
+  provider's endpoints (Microsoft Entra ID) and the upstream repository hosts,
+  and nothing else.
+- **Service account token.** Set `automountServiceAccountToken: false` on the
+  pod; the repo service does not call the Kubernetes API.
+- **Operator socket.** An embedding application that takes adoptions,
+  credential rebinds or gateway settings changes over a local socket keeps
+  that socket root-only: owned by root, mode 0600, in a folder only root can
+  enter.
+- **The forwarding identity.** Gateway pushes are not confined to a branch
+  prefix unless `REPO_SERVICE_GATEWAY_BRANCH_PREFIX` names one: a session can
+  update any branch but the protected ones, including branches people and
+  automations push to. The repository's branch policies guard the rest, so
+  the identity `forwardPush` and `createPullRequest` use must not be able to
+  bypass branch policies, force-push or delete branches upstream.
 
 ## What `adopt` does
 
@@ -363,6 +779,11 @@ Start working in a repo:
 4. git push -u origin agent/<topic>             -> the sandbox remote; the helper supplies a token
 ```
 
+In a clone of a [push gateway](#the-push-gateway-opt-in) repo, step 4
+reaches the repository itself, to any branch but the protected ones, and
+`repo-branch.mjs` fetches a branch someone else pushed and opens pull
+requests ([A session's helper](#a-sessions-helper-repo-branch)).
+
 Add the shared folder next to the clone, as an extra folder (section 4.10).
 With `PS_DEFAULT_EXTRAS=shared` (the release stamp) every session has it
 already; the record's own entry then takes its place:
@@ -409,6 +830,23 @@ Checks never restore: the check behind `set_session_workspace` or
 `spawn_agent` attaches with `purpose: "check"` and gets `WORKSPACE_FOLDER_MISSING`.
 The agent can then call `create_session_clone`, whose answer shows the old
 removal.
+
+Looking inside a clone (step 1a, and the same look before a removal on
+request) runs git next to the service, on files the session wrote, so it
+runs nothing the clone's configuration names. The status that finds
+uncommitted work uses the clone's work tree, index and objects with a git
+directory the service makes for it outside the exports: a `HEAD` at the
+clone's commit and a configuration of the service's own, taken from the
+mirror (what git found the volume can do, the object format). The clone's
+own configuration and `info/attributes`, which could name a filter or a file
+system monitor, and which the session could change while git reads them,
+are never read for it. Submodules are not looked into, and a missing object
+is never fetched (`GIT_NO_LAZY_FETCH`, git 2.44 or later). Untracked files
+that only the clone's `info/exclude` ignores count as uncommitted work.
+Every command the service runs on a clone, git or not, runs as the clone's
+uid with a fixed environment: `PATH`, no home, no global or system git
+configuration. Git there never goes through the deployment's `runGit`,
+which may add credentials.
 
 Where to look afterwards:
 
@@ -500,7 +938,9 @@ What a copy with real repos changes: its repo list and `adopt` per repo, real
 remotes with a token minter that uses the deployment identity, server-side
 branch rules in its git servers instead of the sandbox hook, and the worker
 registry the lease rules read (`isWorkerAlive`). Without `isWorkerAlive`, only
-an entry's age decides. Proposal section 12.2 has the list.
+an entry's age decides. Proposal section 12.2 has the list. A copy that turns
+the push gateway on also needs its
+[deployment settings](#deployment-settings-with-the-gateway-on).
 
 ## Tests
 
@@ -512,6 +952,23 @@ an entry's age decides. Proposal section 12.2 has the list.
 - `test/unit/repo-workspaces-credential-rebind.test.mjs`: moving a repository to
   another credential reference, its refusals, and settling an interrupted
   rebind at the next start.
+- `test/unit/repo-workspaces-gateway.test.mjs`: the push gateway's clone
+  credentials and push tokens, forwarding and its refusals, a developer's
+  branch rules (any branch but the protected ones, a correction on someone
+  else's branch, a branch refused as not a fast-forward fetched for the
+  session, a prefix as a deployment's limit), pull requests (into any
+  branch the repository has, its default branch when none is named,
+  `prTargets` as an allow-list, auto-complete passed to the hook), the
+  `repo-branch` helper (a branch fetched now, a pull request opened, and
+  their limits),
+  adoption with the gateway, changing a repo's gateway settings (and settling
+  an interrupted change at the next start), clones following their repo onto
+  and off the gateway, unchanged behaviour without it, and, on Windows, a
+  service root given by its 8.3 short name while git reports long ones.
+- `test/unit/repo-workspaces-gateway-recovery.test.mjs`: unclear and timed-out
+  forwards, intents left by a restart, submodules through `repo-submodule`
+  (a submodule's own submodule included) and their move when their repo
+  leaves the gateway, and first-use mirroring in gateway mode.
 - `test/unit/repo-workspaces-idle-cleanup.test.mjs`: idle cleanup, removal
   records, restore and the one-time note (I1 to I8).
 - `test/unit/repo-workspaces-home.test.mjs`: the home provider: folder names,

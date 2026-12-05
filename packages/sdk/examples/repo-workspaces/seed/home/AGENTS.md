@@ -8,3 +8,5 @@ your sessions how you like to work.
   skill says how.
 - Put files you want other people to see in the shared folder: extra folder
   "shared", at /ws/shared.
+- When a push is refused and the way on is a pull request into the branch
+  you meant to change, ask me first.

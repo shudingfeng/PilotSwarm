@@ -260,6 +260,7 @@ describe("adding a repo at run time (POST /v1/repos)", () => {
         const failed = await call("POST", "/v1/repos", { upstream: upstream("missing") });
         assert.equal(failed.status, 502);
         assert.equal(failed.body.error.code, "REPO_FETCH_FAILED");
+        assert.doesNotMatch(failed.body.error.message, /fetch -q|--prune|git -C/, "the answer carries no git command line");
         assert.equal(fs.existsSync(path.join(root, "repos", "missing.git")), false);
         assert.equal(fs.existsSync(path.join(root, "remotes", "missing.git")), false);
         const listed = (await call("GET", "/v1/repos")).body;
@@ -650,9 +651,11 @@ describe("a clone made as another uid than the mirror's owner", () => {
             root,
             rootName: "a",
             repos: { app: { remote: fixture.remote } },
-            runGit: (args) => {
+            runGit: (args) => git(args),
+            // Git in the clone, as another uid would run it.
+            runCloneGit: (args, opts = {}) => {
                 calls.push(args);
-                return git(args, args.includes("clone") ? { env: knob } : {});
+                return git(args, { env: { ...opts.env, ...(args.includes("clone") ? knob : {}) } });
             },
         });
         base = await service.listen(0);

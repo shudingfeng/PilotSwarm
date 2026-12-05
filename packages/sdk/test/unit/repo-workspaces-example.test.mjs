@@ -8,7 +8,8 @@
  *   R1, R2      leases: one tree per clone; cleanup refused while an entry is live
  *   R5          lock files stay while any entry is live, and go when all are dead
  *   G2          forbidden mirror maintenance is refused; allowed runs keep clones fsck-clean
- *   G6          the per-clone helper wins over a global one; a clone without it cannot push
+ *   G6          the per-clone helper wins over a global one; a clone without it cannot push;
+ *               git in a clone never goes through the deployment's runGit
  */
 import { describe, it, after } from "node:test";
 import assert from "node:assert/strict";
@@ -106,6 +107,21 @@ describe("repo service: clones", () => {
         for (const checkoutWorkers of [0, 1.5]) {
             assert.throws(() => createRepoService({ root: fx.root, repos: {}, checkoutWorkers }), /checkoutWorkers must be a whole number from 1/);
         }
+    });
+
+    it("answers a failure it did not expect in its own words, and logs what went wrong", async () => {
+        const fx = await fixture();
+        const events = [];
+        const svc = await serviceFor(fx, {
+            repos: { broken: { remote: "https://example.com/team/broken.git", upstream: path.join(fx.root, "no-such-upstream.git") } },
+            log: (entry) => events.push(entry),
+        });
+        const made = await svc.call("POST", "/v1/clones", { rootSessionId: "tree-x", repo: "broken" });
+        assert.deepEqual([made.status, made.body.error.code], [500, "INTERNAL"]);
+        assert.doesNotMatch(made.body.error.message, /fetch|no-such-upstream|git /, "no git command line reaches the caller");
+        const logged = events.find((entry) => entry.event === "request.failed");
+        assert.deepEqual([logged?.method, logged?.path], ["POST", "/v1/clones"]);
+        assert.match(logged.message, /no-such-upstream/, "the log has what git said");
     });
 });
 
@@ -337,6 +353,20 @@ describe("repo service: credentials (G6)", () => {
         assert.match(own, /password=/, "the clone's own remote gets a token (the helper is reachable)");
         const other = await fill("evil.example", "x.git");
         assert.ok(!/password=/.test(other), `no token for another host: ${other}`);
+    });
+
+    it("git in a clone never goes through the deployment's runGit, which may add credentials", async () => {
+        const fx = await fixture();
+        const seen = [];
+        const svc = await serviceFor(fx, { runGit: (args) => { seen.push(args); return git(args); } });
+        const made = (await svc.call("POST", "/v1/clones", { rootSessionId: "tree-own", repo: "app" })).body;
+        const lease = { checkout: made.workspace.folder, sessionId: "s1", rootSessionId: "tree-own", workerNodeId: "w1", turnIndex: 1 };
+        assert.equal((await svc.call("POST", "/v1/leases", lease)).body.ok, true);
+        await svc.call("DELETE", "/v1/leases", lease);
+        assert.equal((await svc.call("DELETE", "/v1/clones", { rootSessionId: "tree-own", repo: "app" })).body.deleted, true);
+        await svc.service.refresh();
+        assert.ok(seen.some((args) => args.includes("fetch")), "the mirror's git still does");
+        assert.deepEqual(seen.filter((args) => args[0] === "clone" || args.some((arg) => String(arg).startsWith(made.path))), []);
     });
 });
 

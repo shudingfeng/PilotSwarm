@@ -131,7 +131,10 @@ writer pod; its child processes require the same offline fencing as the
 service. Put any pod-local Unix socket on a local volume, not on the retained
 NFS state export.
 
-The managed entrypoint leaves HTTP runtime URL registration off. Use the
+The managed entrypoint leaves HTTP runtime URL registration off unless the
+push gateway is on (`REPO_SERVICE_GATEWAY=on`, see the repo-workspaces
+README): a repo added in gateway mode gets only a mirror in `repos/` and a
+gateway repository on the private export, never a sandbox. Otherwise, use the
 trusted programmatic adoption seam for prepared non-sandbox mirrors.
 
 ## Writer loss, updates and recovery

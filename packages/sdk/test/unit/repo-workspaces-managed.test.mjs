@@ -6,7 +6,7 @@ import assert from "node:assert/strict";
 import { promisify } from "node:util";
 import { acquireWriterGuard, createManagedRepoService, WRITER_GUARD } from "../../examples/repo-workspaces/managed-repo-service.mjs";
 import { verifyManagedMounts } from "../../examples/repo-workspaces/managed-workspace-mounts.mjs";
-import { createRepoService } from "../../examples/repo-workspaces/repo-service.mjs";
+import { createRepoService, createRepoServiceFromEnv } from "../../examples/repo-workspaces/repo-service.mjs";
 import { createGitFixture, git } from "../helpers/git-fixture.mjs";
 
 const exec = promisify(execFile);
@@ -113,7 +113,8 @@ test("managed construction cannot read service state before mount validation and
             starts++;
             assert.deepEqual(storage, {
                 root: "/ws/a", rootName: "a", cloneUid: 1000, stateFile: "/var/lib/repo-service/state.json",
-                remotesDir: "/var/lib/repo-service/remotes", operateOnClonesAsOwner: true, registerPrefixes: [],
+                remotesDir: "/var/lib/repo-service/remotes", gatewaysDir: "/var/lib/repo-service/gateways",
+                operateOnClonesAsOwner: true, registerPrefixes: [],
             });
             throw new Error("failed after acquiring");
         },
@@ -129,6 +130,53 @@ test("managed construction cannot read service state before mount validation and
     assert.throws(() => createManagedRepoService(managedEnv, {}, fake), /guard exists/);
     assert.equal(starts, 1);
     assert.throws(() => acquireWriterGuard(path.join(dir, "absent")), { code: "ENOENT" });
+});
+
+test("managed writers add repos at run time only with the push gateway on, keeping its repositories private", () => {
+    const seen = [];
+    const fake = {
+        verifyMounts() {},
+        acquireGuard() {},
+        create(env, storage) { seen.push({ env, storage }); return "service"; },
+    };
+    const adding = { ...managedEnv, REPO_SERVICE_REGISTER_PREFIXES: "https://example.test/team/" };
+    assert.throws(() => createManagedRepoService(adding, {}, fake), /do not accept runtime URL registration without the push gateway/);
+    assert.throws(() => createManagedRepoService({ ...adding, REPO_SERVICE_GATEWAY: "maybe" }, {}, fake), /REPO_SERVICE_GATEWAY must be on or off/);
+    assert.equal(seen.length, 0);
+    assert.equal(createManagedRepoService({ ...adding, REPO_SERVICE_GATEWAY: "on" }, {}, fake), "service");
+    const [{ env, storage }] = seen;
+    assert.equal(env.REPO_SERVICE_REGISTER_PREFIXES, "https://example.test/team/");
+    assert.equal(Object.hasOwn(storage, "registerPrefixes"), false, "the deployment's prefixes reach the service");
+    assert.deepEqual([storage.remotesDir, storage.gatewaysDir], ["/var/lib/repo-service/remotes", "/var/lib/repo-service/gateways"]);
+});
+
+test("no deployment entry point passes on the tests-only runner for git in a clone", async (t) => {
+    const seen = [];
+    createManagedRepoService(managedEnv, { runCloneGit: () => "never", adminToken: "admin" }, {
+        verifyMounts() {}, acquireGuard() {}, create(_env, storage) { seen.push(storage); return "service"; },
+    });
+    assert.equal(Object.hasOwn(seen[0], "runCloneGit"), false, "a managed writer drops it");
+    assert.equal(seen[0].adminToken, "admin", "and passes on the rest");
+
+    const fixture = await createGitFixture();
+    t.after(() => fixture.cleanup());
+    const dir = scratch(t);
+    const used = [];
+    const service = createRepoServiceFromEnv({
+        REPO_SERVICE_ROOT: path.join(dir, "a"),
+        REPO_SERVICE_STATE_FILE: path.join(dir, "private", "state.json"),
+        REPO_SERVICE_REPOS: JSON.stringify({ app: { remote: fixture.remote } }),
+    }, {
+        cloneUid: undefined, runGit: (args) => git(args), log: () => {},
+        runCloneGit: (args, options) => { used.push(args); return git(args, { env: options?.env }); },
+    });
+    t.after(() => service.close());
+    const url = await service.listen();
+    const response = await fetch(`${url}/v1/clones`, {
+        method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ rootSessionId: "tree", repo: "app" }),
+    });
+    assert.equal(response.status, 200, await response.text());
+    assert.deepEqual(used, [], "the service from the environment made the clone with its own runner");
 });
 
 test("a private sandbox survives a service restart and never appears below the data root", async (t) => {

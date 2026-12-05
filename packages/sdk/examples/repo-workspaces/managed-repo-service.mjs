@@ -2,7 +2,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { pathToFileURL } from "node:url";
 import { verifyManagedMounts } from "./managed-workspace-mounts.mjs";
-import { createRepoServiceFromEnv, startRepoService } from "./repo-service.mjs";
+import { createRepoServiceFromEnv, onOffFromEnv, startRepoService } from "./repo-service.mjs";
 
 const REQUIRED_SETTINGS = Object.freeze({
     REPO_SERVICE_ROOT: "/ws/a",
@@ -36,19 +36,26 @@ export function createManagedRepoService(env = process.env, repoServiceOptions =
     if (Object.entries(REQUIRED_SETTINGS).some(([key, value]) => env[key] !== value)) {
         throw new Error("Unexpected managed repo-service paths or clone UID.");
     }
-    if (env.REPO_SERVICE_REGISTER_PREFIXES?.trim() || repoServiceOptions.registerPrefixes?.length) {
-        throw new Error("Managed workspace writers do not accept runtime URL registration.");
+    // A repo added without the push gateway gets a sandbox remote; with it, a
+    // mirror in repos/ and a gateway repository in the private root only.
+    const gateway = repoServiceOptions.gateway === true || onOffFromEnv(env.REPO_SERVICE_GATEWAY, "REPO_SERVICE_GATEWAY", false);
+    if (!gateway && (env.REPO_SERVICE_REGISTER_PREFIXES?.trim() || repoServiceOptions.registerPrefixes?.length)) {
+        throw new Error("Managed workspace writers do not accept runtime URL registration without the push gateway (REPO_SERVICE_GATEWAY=on).");
     }
     verifyMounts(["a", "private"], env.PS_WORKSPACE_NFS_LAYOUT_ID, { requireWritable: true });
     acquireGuard(PRIVATE_ROOT);
+    // runCloneGit replaces git in session clones for tests only: a managed writer never passes it on.
+    const { runCloneGit: _testsOnly, ...deployment } = repoServiceOptions;
     return create(env, {
-        ...repoServiceOptions,
+        ...deployment,
         root: REQUIRED_SETTINGS.REPO_SERVICE_ROOT,
         rootName: REQUIRED_SETTINGS.REPO_SERVICE_ROOT_NAME,
         cloneUid: Number(REQUIRED_SETTINGS.REPO_SERVICE_CLONE_UID),
         stateFile: REQUIRED_SETTINGS.REPO_SERVICE_STATE_FILE,
         remotesDir: `${PRIVATE_ROOT}/remotes`,
-        operateOnClonesAsOwner: true, registerPrefixes: [],
+        gatewaysDir: `${PRIVATE_ROOT}/gateways`,
+        operateOnClonesAsOwner: true,
+        ...(gateway ? {} : { registerPrefixes: [] }),
     });
 }
 
