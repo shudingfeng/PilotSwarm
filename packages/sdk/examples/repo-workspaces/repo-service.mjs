@@ -69,6 +69,13 @@
  * new clone is fresh, and every session that used the old one is told once.
  * Pushed branches live in the remote, so they outlast the clone.
  *
+ * Mirror refresh (startRefresh): each mirror is fetched on its own schedule,
+ * one interval after its last refresh ended, a few mirrors at once, so a slow
+ * mirror never holds back the others. A mirror's full git operations (its
+ * refresh, an admin fetch or maintenance, its first mirror) run one at a
+ * time. After a refresh, a mirror that is due is maintained: a geometric
+ * repack and a commit graph, which never drop an object a clone may borrow.
+ *
  * Run on the pod: node repo-service.mjs (configuration from the environment,
  * see startRepoService() at the end). Tests import createRepoService().
  */
@@ -123,8 +130,43 @@ export const DEFAULT_REGISTER_TIMEOUT_MS = 30 * 60 * 1000;
  * 4,700-file checkout took 110 s with one, 26 s with 16 and 24 s with 32.
  */
 export const DEFAULT_CHECKOUT_WORKERS = 16;
+/** How many mirrors the background refresh fetches at once. */
+export const DEFAULT_REFRESH_CONCURRENCY = 2;
+/** How often the background refresh looks for mirrors that are due (each interval, when that is shorter). */
+const REFRESH_TICK_MS = 1000;
+/** A mirror with this many packs is maintained after its next refresh. */
+export const DEFAULT_MAINTENANCE_PACKS = 16;
+/** A mirror is maintained after a refresh once this long has passed since its last maintenance. */
+export const DEFAULT_MAINTENANCE_INTERVAL_MS = 24 * 60 * 60 * 1000;
 const REGISTER_PROTOCOLS = new Set(["https:", "http:", "file:"]);
 const MIRROR_FETCH_REFS = ["+refs/heads/*:refs/heads/*", "+refs/tags/*:refs/tags/*"];
+/**
+ * A full fetch of a mirror: every branch and tag, pruned. On a network file
+ * system each file git reads or writes costs round trips. So the fetch keeps
+ * what it receives as a pack, never one loose file per object
+ * (fetch.unpackLimit=1); does not walk the history to tell whether a branch
+ * was forced (fetch.showForcedUpdates=false); and writes no FETCH_HEAD, which
+ * would list every ref and which nothing reads in a mirror. `-C <mirror>`
+ * stays first and `fetch` a word of its own: a deployment's runGit may find
+ * the mirror and the fetch by them.
+ */
+const mirrorFetchArgs = (mirror) => ["-C", mirror, "-c", "fetch.showForcedUpdates=false", "-c", "fetch.unpackLimit=1",
+    "fetch", "-q", "--prune", "--no-write-fetch-head", "origin"];
+/**
+ * The service's own maintenance of a mirror, after a refresh when due. A
+ * geometric repack writes the loose objects and the smaller packs, whole,
+ * into one new pack, reachable or not, and deletes only what that pack now
+ * holds; the commit graph writes files of its own. Neither drops an object,
+ * so the session clones that borrow the mirror's objects stay whole. The
+ * repack runs at most two threads with a 256 MiB delta window each, so the
+ * first repack of a large mirror that was never maintained stays within a
+ * small pod's memory.
+ */
+const MIRROR_MAINTENANCE = [
+    ["-c", "gc.pruneExpire=never", "-c", "pack.threads=2", "-c", "pack.windowMemory=256m",
+        "repack", "-d", "-q", "--geometric=2", "--write-midx"],
+    ["commit-graph", "write", "--reachable", "--split", "--no-progress"],
+];
 const ADOPT_FIELDS = ["agents", "skills", "instructions"];
 const DEFINITION_FIELDS = ["remote", "upstream", "sandbox", "credentialKey", "adopt", "gateway", "prTargets"];
 const CREDENTIAL_KEY = /^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$/;
@@ -572,6 +614,14 @@ export function removeStaleGitLocks(clonePath) {
  *        gateway mode get
  * @param {number} [options.registerVolumePercent]  gateway-mode adds are refused once the repo
  *        volume is this full (default 80; 100 = never)
+ * @param {number} [options.refreshConcurrency]  how many mirrors the background refresh
+ *        (startRefresh) fetches at once (default 2)
+ * @param {boolean} [options.maintenance]  false: no mirror is maintained after its refresh
+ *        (default true)
+ * @param {number} [options.maintenancePacks]  a mirror with this many packs is maintained after
+ *        its next refresh (default 16)
+ * @param {number} [options.maintenanceIntervalMs]  a mirror is maintained after a refresh once
+ *        this long has passed since its last maintenance (default 24 hours)
  * @param {(dir: string) => { blocks: number, bfree: number, bavail: number }} [options.statfs]
  */
 export function createRepoService(options) {
@@ -635,6 +685,17 @@ export function createRepoService(options) {
     const registerTimeoutMs = options.registerTimeoutMs ?? DEFAULT_REGISTER_TIMEOUT_MS;
     const checkoutWorkers = options.checkoutWorkers ?? DEFAULT_CHECKOUT_WORKERS;
     if (!Number.isInteger(checkoutWorkers) || checkoutWorkers < 1) throw new Error(`checkoutWorkers must be a whole number from 1, not "${checkoutWorkers}"`);
+    const refreshConcurrency = options.refreshConcurrency ?? DEFAULT_REFRESH_CONCURRENCY;
+    if (!Number.isInteger(refreshConcurrency) || refreshConcurrency < 1) {
+        throw new Error(`refreshConcurrency must be a whole number from 1, not "${refreshConcurrency}"`);
+    }
+    const maintenance = options.maintenance !== false;
+    const maintenancePacks = options.maintenancePacks ?? DEFAULT_MAINTENANCE_PACKS;
+    if (!Number.isInteger(maintenancePacks) || maintenancePacks < 1) {
+        throw new Error(`maintenancePacks must be a whole number from 1, not "${maintenancePacks}"`);
+    }
+    const maintenanceIntervalMs = options.maintenanceIntervalMs ?? DEFAULT_MAINTENANCE_INTERVAL_MS;
+    if (!(maintenanceIntervalMs > 0)) throw new Error(`maintenanceIntervalMs must be a positive number, not "${maintenanceIntervalMs}"`);
     const cloneRequestLimit = { ...DEFAULT_CLONE_REQUEST_LIMIT, ...(options.cloneRequestLimit ?? {}) };
     if (!(cloneRequestLimit.intervalMs > 0) || !Number.isInteger(cloneRequestLimit.burst) || cloneRequestLimit.burst < 1) {
         throw new Error("cloneRequestLimit needs an intervalMs above 0 and a whole burst from 1");
@@ -694,6 +755,8 @@ export function createRepoService(options) {
     const pushContexts = new Map();
     // The forwards running now (operation ids), so a reconciliation pass leaves them alone.
     const forwardsInFlight = new Set();
+    // The end of the last reconciliation pass asked for: passes run one at a time.
+    let reconciliation = Promise.resolve();
     const refLocks = new Map();
     const pullRequestsInFlight = new Map();
     const branchFetches = new Map();
@@ -719,8 +782,8 @@ export function createRepoService(options) {
     };
     /**
      * A fetch writes each ref it changes as a file of its own, and nothing else
-     * packs a mirror's refs (automatic maintenance is off), so every clone would
-     * read one file per branch and tag: seconds on a network file system.
+     * packs a mirror's refs (git's automatic maintenance is off), so every clone
+     * would read one file per branch and tag: seconds on a network file system.
      * pack-refs never touches objects, so shared clones stay valid. A failure
      * leaves the refs loose, which is only slower.
      */
@@ -731,6 +794,80 @@ export function createRepoService(options) {
             emit("mirror.pack_refs_failed", { repo, message: String(error?.message ?? error) });
         }
     };
+    /** A full fetch of a mirror from its upstream (mirrorFetchArgs); the caller holds the mirror (withMirror). */
+    const fetchMirror = (mirror, { timeoutMs } = {}) => runGit(mirrorFetchArgs(mirror), { env: networkGitEnv(), timeoutMs });
+    // Each mirror's full git operations wait for one another: a refresh (its fetch, the syncs
+    // and maintenance after it), an admin fetch or maintenance, the first mirror and an added
+    // repo's fetch. Different mirrors go on at once. Lock order: a gateway branch's lock
+    // (acquireRefLock) may be held while waiting for a mirror, never the reverse; nothing that
+    // holds a mirror waits for a branch lock. The gateway's one-branch fetches into a mirror take
+    // no mirror lock, so a push never waits out a refresh; git's ref locks keep two fetches from
+    // writing one ref at once. repo -> the end of the last operation queued for its mirror.
+    const mirrorLocks = new Map();
+    /** Runs `fn` once every full git operation queued for the repo's mirror before it has ended. */
+    function withMirror(repo, fn) {
+        const run = (mirrorLocks.get(repo) ?? Promise.resolve()).then(() => fn());
+        const ended = run.then(() => undefined, () => undefined);
+        mirrorLocks.set(repo, ended);
+        ended.then(() => { if (mirrorLocks.get(repo) === ended) mirrorLocks.delete(repo); });
+        return run;
+    }
+    // The last maintenance of each mirror in this process: repo -> { at, failed }.
+    const maintenanceRuns = new Map();
+    const serviceStartedAt = now();
+    /**
+     * A mirror's packs, and whether it has a multi-pack index and a commit
+     * graph, read from its folders: git's count-objects would also read every
+     * loose object folder, 256 of them. A pack is `pack-<hash>.pack`; a
+     * repack cut short can leave a temporary `.tmp-...` one, which is not.
+     */
+    const mirrorStore = (mirror) => {
+        const objects = path.join(mirror, "objects");
+        let names = [];
+        try { names = fs.readdirSync(path.join(objects, "pack")); } catch { /* no pack yet */ }
+        return {
+            packs: names.filter((name) => /^pack-[0-9a-f]+\.pack$/.test(name)).length,
+            multiPackIndex: names.includes("multi-pack-index"),
+            commitGraph: [["commit-graph"], ["commit-graphs", "commit-graph-chain"]]
+                .some((parts) => fs.existsSync(path.join(objects, "info", ...parts))),
+        };
+    };
+    /**
+     * Maintains a mirror after a refresh, under its lock, when it is due: it
+     * has no multi-pack index or no commit graph, `maintenancePacks` packs or
+     * more, or `maintenanceIntervalMs` passed since its last maintenance (or
+     * since the service started). Without a multi-pack index git looks for an
+     * object pack by pack, and without a commit graph it reads each commit out
+     * of its pack: on a network file system a big mirror's fetch then spends
+     * minutes in its connectivity check alone. MIRROR_MAINTENANCE never drops
+     * an object. A failure is logged and leaves the mirror valid and the
+     * refresh done; that mirror is not tried again until
+     * `maintenanceIntervalMs` has passed.
+     */
+    async function maintainMirror(repo, mirror) {
+        if (!maintenance) return;
+        const last = maintenanceRuns.get(repo);
+        if (last?.failed && now() - last.at < maintenanceIntervalMs) return;
+        const before = mirrorStore(mirror);
+        const reason = !before.multiPackIndex ? "no_multi_pack_index"
+            : !before.commitGraph ? "no_commit_graph"
+                : before.packs >= maintenancePacks ? "packs"
+                    : now() - (last?.at ?? serviceStartedAt) >= maintenanceIntervalMs ? "interval" : null;
+        if (!reason) return;
+        const began = now();
+        try {
+            for (const args of MIRROR_MAINTENANCE) await runGit(["-C", mirror, ...args]);
+        } catch (error) {
+            maintenanceRuns.set(repo, { at: now(), failed: true });
+            emit("mirror.maintenance_failed", {
+                repo, reason, packsBefore: before.packs, durationMs: now() - began,
+                message: error?.stderr ? gitSaid(error) : String(error?.message ?? error).slice(0, 500),
+            });
+            return;
+        }
+        maintenanceRuns.set(repo, { at: now(), failed: false });
+        emit("mirror.maintained", { repo, reason, packsBefore: before.packs, packsAfter: mirrorStore(mirror).packs, durationMs: now() - began });
+    }
     // clones: checkout -> { rootSessionId, repo, createdAt, lastUsedAt, users, previous?, credentialHash? }
     //   users     the sessions that took a lease on it, newest last
     //   previous  set when the clone was made again after a removal: the
@@ -1542,8 +1679,16 @@ export function createRepoService(options) {
      * Settles every intent left by a forward that did not finish (a restart,
      * or an upstream that could not be read): landed when the upstream's ref
      * holds the pushed commit, else dropped. Running forwards are left alone.
+     * One pass at a time: a pass asked for while one runs (the refresh timer's,
+     * refresh()'s, prepare()'s) starts when it ends.
      */
-    async function reconcileGatewayIntents() {
+    function reconcileGatewayIntents() {
+        const pass = reconciliation.then(settleGatewayIntents);
+        reconciliation = pass.catch(() => undefined);
+        return pass;
+    }
+
+    async function settleGatewayIntents() {
         for (const intent of [...gatewayIntents.values()]) {
             if (forwardsInFlight.has(intent.opId)) continue;
             const config = repos[intent.repo];
@@ -1726,20 +1871,24 @@ export function createRepoService(options) {
             return mirror;
         }
         if (fs.existsSync(mirror)) return mirror;
-        fs.mkdirSync(path.dirname(mirror), { recursive: true });
-        await runGit(["init", "-q", "--bare", mirror]);
-        for (const [key, value] of [
-            ["remote.origin.url", config.upstream ?? config.remote],
-            ["remote.origin.fetch", MIRROR_FETCH_REFS[0]],
-            ["gc.auto", "0"],
-            ["maintenance.auto", "false"],
-            ["gc.pruneExpire", "never"],
-        ]) await runGit(["-C", mirror, "config", key, value]);
-        await runGit(["-C", mirror, "config", "--add", "remote.origin.fetch", MIRROR_FETCH_REFS[1]]);
-        await runGit(["-C", mirror, "fetch", "-q", "--prune", "origin"], { env: networkGitEnv(), timeoutMs });
-        await packMirrorRefs(repo, mirror);
-        await followUpstreamHead(mirror, { timeoutMs });
-        return mirror;
+        return withMirror(repo, async () => {
+            // Made by a call that held the mirror first.
+            if (fs.existsSync(mirror)) return mirror;
+            fs.mkdirSync(path.dirname(mirror), { recursive: true });
+            await runGit(["init", "-q", "--bare", mirror]);
+            for (const [key, value] of [
+                ["remote.origin.url", config.upstream ?? config.remote],
+                ["remote.origin.fetch", MIRROR_FETCH_REFS[0]],
+                ["gc.auto", "0"],
+                ["maintenance.auto", "false"],
+                ["gc.pruneExpire", "never"],
+            ]) await runGit(["-C", mirror, "config", key, value]);
+            await runGit(["-C", mirror, "config", "--add", "remote.origin.fetch", MIRROR_FETCH_REFS[1]]);
+            await fetchMirror(mirror, { timeoutMs });
+            await packMirrorRefs(repo, mirror);
+            await followUpstreamHead(mirror, { timeoutMs });
+            return mirror;
+        });
     }
 
     /**
@@ -2541,9 +2690,11 @@ export function createRepoService(options) {
                     if (repoUrlKey(origin) !== repoUrlKey(href)) {
                         throw new ServiceError(409, "REPO_EXISTS", `${path.relative(root, mirror)} exists and mirrors another URL; pass another name`);
                     }
-                    await runGit(["-C", mirror, "fetch", "-q", "--prune", "origin"], { env: networkGitEnv(), timeoutMs: registerTimeoutMs });
-                    await packMirrorRefs(repo, mirror);
-                    await followUpstreamHead(mirror, { timeoutMs: registerTimeoutMs });
+                    await withMirror(repo, async () => {
+                        await fetchMirror(mirror, { timeoutMs: registerTimeoutMs });
+                        await packMirrorRefs(repo, mirror);
+                        await followUpstreamHead(mirror, { timeoutMs: registerTimeoutMs });
+                    });
                 } else {
                     madeMirror = true;
                     await ensureMirror(repo, config, { timeoutMs: registerTimeoutMs });
@@ -2787,8 +2938,10 @@ export function createRepoService(options) {
             requireAdmin(req);
             repoConfig(repo);
             const mirror = await ensureMirror(repo);
-            await runGit(["-C", mirror, "fetch", "-q", "--prune", "origin"]);
-            await packMirrorRefs(repo, mirror);
+            await withMirror(repo, async () => {
+                await fetchMirror(mirror);
+                await packMirrorRefs(repo, mirror);
+            });
             return { fetched: true };
         },
 
@@ -2798,7 +2951,7 @@ export function createRepoService(options) {
             if (!Object.hasOwn(MAINTENANCE_OPERATIONS, String(operation))) {
                 throw new ServiceError(400, "MAINTENANCE_UNKNOWN", `unknown maintenance operation "${operation}"; use one of ${Object.keys(MAINTENANCE_OPERATIONS).join(", ")}`);
             }
-            await runGit(["-C", mirrorPath(repo), ...MAINTENANCE_OPERATIONS[operation]]);
+            await withMirror(repo, () => runGit(["-C", mirrorPath(repo), ...MAINTENANCE_OPERATIONS[operation]]));
             return { ran: operation };
         },
 
@@ -3079,22 +3232,72 @@ export function createRepoService(options) {
     }
 
     /**
-     * Fetches every mirror from its upstream and points its HEAD where the
+     * Fetches one mirror from its upstream and points its HEAD where the
      * upstream's points (adopted repos too: the gateway refuses pushes to the
-     * repo's default branch), then brings each sandbox's protected branches,
-     * and each gateway repository's refs and HEAD, up to date.
+     * repo's default branch), then brings its sandbox's protected branches, or
+     * its gateway repository's refs and HEAD, up to date, and maintains it
+     * when due. All of it holds the mirror (withMirror). A mirror not made
+     * yet is left alone.
      */
-    async function refresh() {
-        await eachRepo("refresh", async (repo, config) => {
-            const mirror = mirrorPath(repo);
+    function refreshMirror(repo, config) {
+        const mirror = mirrorPath(repo);
+        return withMirror(repo, async () => {
             if (!fs.existsSync(mirror)) return;
-            await runGit(["-C", mirror, "fetch", "-q", "--prune", "origin"], { env: networkGitEnv() });
+            await fetchMirror(mirror);
             await followUpstreamHead(mirror);
             await packMirrorRefs(repo, mirror);
             if (config?.sandbox) await sandboxRemotes().syncFromMirror(repo, mirror);
             if (isGateway(config)) await gateways().syncFromMirror(repo, mirror);
+            await maintainMirror(repo, mirror);
         });
+    }
+
+    /** Refreshes every mirror once, one after another (refreshMirror); then settles the gateway intents left. */
+    async function refresh() {
+        await eachRepo("refresh", (repo, config) => refreshMirror(repo, config));
         await reconcileGatewayIntents();
+    }
+
+    /**
+     * The background refresh (startRefresh): each mirror on its own schedule.
+     * A mirror is refreshed once at a time, and is due again `intervalMs`
+     * after its last refresh ended; one not seen before (at start, or added
+     * since) is due `intervalMs` after it is first seen. Each tick starts the
+     * due mirrors that have waited longest, up to `refreshConcurrency` at once,
+     * so a slow mirror holds one slot and never delays the others. A mirror
+     * another call holds (an admin fetch or maintenance, its first mirror) is
+     * left for a later tick, so no slot waits for it. A refresh's error goes
+     * to `onError(repo, config, error)`. Returns the tick's timer.
+     */
+    function startMirrorRefresh(intervalMs, onError) {
+        // repo -> { dueAt, running }
+        const schedule = new Map();
+        let running = 0;
+        const tick = () => {
+            const at = now();
+            for (const [repo, entry] of schedule) if (!entry.running && !Object.hasOwn(repos, repo)) schedule.delete(repo);
+            for (const repo of Object.keys(repos)) if (!schedule.has(repo)) schedule.set(repo, { dueAt: at + intervalMs, running: false });
+            const due = [...schedule].filter(([repo, entry]) => !entry.running && entry.dueAt <= at && !mirrorLocks.has(repo))
+                .sort(([, left], [, right]) => left.dueAt - right.dueAt);
+            for (const [repo, entry] of due.slice(0, Math.max(0, refreshConcurrency - running))) {
+                const config = repos[repo];
+                entry.running = true;
+                running += 1;
+                let refreshed;
+                try { refreshed = refreshMirror(repo, config); } catch (error) { refreshed = Promise.reject(error); }
+                refreshed.catch((error) => {
+                    try { onError(repo, config, error); } catch { /* logging never stops the refresh */ }
+                }).finally(() => {
+                    running -= 1;
+                    entry.running = false;
+                    entry.dueAt = now() + intervalMs;
+                });
+            }
+        };
+        tick();
+        const timer = setInterval(tick, Math.min(intervalMs, REFRESH_TICK_MS));
+        timer.unref?.();
+        return timer;
     }
 
     const server = http.createServer(async (req, res) => {
@@ -3139,6 +3342,7 @@ export function createRepoService(options) {
     });
 
     let refreshTimer = null;
+    let reconcileTimer = null;
     let idleTimer = null;
     return {
         server,
@@ -3158,11 +3362,20 @@ export function createRepoService(options) {
             return Object.fromEntries(Object.entries(repos).map(([name, config]) => [name, normalizedConfig(config)]));
         },
         removeIdleClones,
-        /** Refreshes every `intervalMs` in the background, one pass at a time; errors are logged, not thrown. */
+        /**
+         * Refreshes each mirror every `intervalMs` in the background, on its own schedule and a few at
+         * a time (startMirrorRefresh), and settles the gateway intents left on a timer of its own,
+         * one pass at a time. Errors are logged, not thrown.
+         */
         startRefresh(intervalMs, log = console.error) {
             if (refreshTimer || !(intervalMs > 0)) return;
-            refreshTimer = startPassTimer(intervalMs, refresh,
-                (error) => log(`[repo-service] refresh failed: ${error?.message ?? error}`));
+            const report = (error) => log(`[repo-service] refresh failed: ${error?.message ?? error}`);
+            // A configured repo's failure goes to `log`; an added repo's is an event, as in refresh().
+            refreshTimer = startMirrorRefresh(intervalMs, (repo, config, error) => {
+                if (config?.registeredAt === undefined) report(error);
+                else emit("repo.pass_failed", { pass: "refresh", repo, message: String(error?.message ?? error) });
+            });
+            reconcileTimer = startPassTimer(intervalMs, reconcileGatewayIntents, report);
         },
         /** Runs the idle pass every `intervalMs` in the background, one at a time; off when idleCloneMs is 0. */
         startIdleCleanup(intervalMs = idleCheckIntervalMs(idleCloneMs)) {
@@ -3187,6 +3400,8 @@ export function createRepoService(options) {
         async close() {
             if (refreshTimer) clearInterval(refreshTimer);
             refreshTimer = null;
+            if (reconcileTimer) clearInterval(reconcileTimer);
+            reconcileTimer = null;
             if (idleTimer) clearInterval(idleTimer);
             idleTimer = null;
             server.closeAllConnections?.();
@@ -3202,8 +3417,13 @@ export function createRepoService(options) {
  *   REPO_SERVICE_ROOT_NAME   its name in workspace records (default a)
  *   REPO_SERVICE_REPOS       JSON: { "<repo>": { "remote": "<url>", "upstream"?: "<url>", "sandbox"?: true, "adopt": { ... } } }
  *   REPO_SERVICE_PUBLIC_URL  this service's URL as workers reach it (sandbox remotes need it)
- *   REPO_SERVICE_REFRESH_S   how often mirrors fetch and sandboxes follow them (default 300; 0 = never);
- *                            a tick while the last pass still runs is skipped
+ *   REPO_SERVICE_REFRESH_S   how often each mirror fetches and its sandbox follows it (default 300;
+ *                            0 = never): a mirror is due again this long after its last refresh ended
+ *   REPO_SERVICE_REFRESH_CONCURRENCY  how many mirrors refresh at once (default 2)
+ *   REPO_SERVICE_MAINTENANCE        off: no mirror is maintained after its refresh (default on)
+ *   REPO_SERVICE_MAINTENANCE_PACKS  maintain a mirror once it has this many packs (default 16)
+ *   REPO_SERVICE_MAINTENANCE_HOURS  maintain a mirror once this many hours have passed since its
+ *                            last maintenance, or since the service started (default 24)
  *   REPO_SERVICE_STATE_FILE  service-private state (default /var/lib/repo-service/state.json)
  *   REPO_SERVICE_PORT        default 8080
  *   REPO_SERVICE_HOST        the address to listen on (default 0.0.0.0; a laptop run uses 127.0.0.1)
@@ -3274,6 +3494,10 @@ export function createRepoServiceFromEnv(env, serviceOptions) {
         upstreamTokens: onOffFromEnv(env.REPO_SERVICE_UPSTREAM_TOKENS, "REPO_SERVICE_UPSTREAM_TOKENS", true),
         registerCredentialKey: env.REPO_SERVICE_REGISTER_CREDENTIAL_KEY || undefined,
         registerVolumePercent: env.REPO_SERVICE_REGISTER_VOLUME_PERCENT ? Number(env.REPO_SERVICE_REGISTER_VOLUME_PERCENT) : undefined,
+        refreshConcurrency: env.REPO_SERVICE_REFRESH_CONCURRENCY ? Number(env.REPO_SERVICE_REFRESH_CONCURRENCY) : undefined,
+        maintenance: onOffFromEnv(env.REPO_SERVICE_MAINTENANCE, "REPO_SERVICE_MAINTENANCE", true),
+        maintenancePacks: env.REPO_SERVICE_MAINTENANCE_PACKS ? Number(env.REPO_SERVICE_MAINTENANCE_PACKS) : undefined,
+        maintenanceIntervalMs: env.REPO_SERVICE_MAINTENANCE_HOURS ? Number(env.REPO_SERVICE_MAINTENANCE_HOURS) * 60 * 60 * 1000 : undefined,
         ...deployment,
     });
 }

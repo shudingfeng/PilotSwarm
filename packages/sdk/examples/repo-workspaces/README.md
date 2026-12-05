@@ -26,7 +26,7 @@ Every session also gets two default folders (proposal section 4.11):
 
 | File | Runs on | What it does |
 |---|---|---|
-| `repo-service.mjs` | the repo pod | Owns the mirrors (`repos/<repo>.git`) and the session clones (`sessions/<rootSessionId>/<repo>`). Mirrors each repo at start and fetches every few minutes, following the repository's default branch and packing the mirror's refs after each fetch so a clone reads one file rather than one per branch and tag. Makes clones that check out in parallel (`checkout.workers`) and keep that and the untracked cache in their config, which matters on a network file system. Keeps the leases, removes stale git lock files, removes clones no session has used for a while (idle cleanup, below), runs named mirror maintenance only, and mints tokens for the remotes of the repos it serves. Mirror fetch and maintenance need the admin token (`REPO_SERVICE_ADMIN_TOKEN`), which workers never get. `node repo-service.mjs` starts the legacy/local service; see `startRepoService()` for the environment. |
+| `repo-service.mjs` | the repo pod | Owns the mirrors (`repos/<repo>.git`) and the session clones (`sessions/<rootSessionId>/<repo>`). Mirrors each repo at start and fetches each mirror every few minutes on a schedule of its own, following the repository's default branch, packing the mirror's refs after each fetch so a clone reads one file rather than one per branch and tag, and maintaining the mirror's packs when due ([Keeping mirrors fresh](#keeping-mirrors-fresh)). Makes clones that check out in parallel (`checkout.workers`) and keep that and the untracked cache in their config, which matters on a network file system. Keeps the leases, removes stale git lock files, removes clones no session has used for a while (idle cleanup, below), runs named mirror maintenance only, and mints tokens for the remotes of the repos it serves. Mirror fetch and maintenance need the admin token (`REPO_SERVICE_ADMIN_TOKEN`), which workers never get. `node repo-service.mjs` starts the legacy/local service; see `startRepoService()` for the environment. |
 | `sandbox-remote.mjs` | the repo pod | A sandbox remote per repo (`remotes/<repo>.git`), served over git smart HTTP by the repo service. Session clones push there, never to the real upstream. Its `pre-receive` hook refuses deletions, pushes to `main`, `master` and `release/*`, and non-fast-forward updates. Its git smart HTTP serving is shared with the push gateway. |
 | `push-gateway.mjs` | the repo pod | The opt-in push gateway's pieces (see [The push gateway](#the-push-gateway-opt-in)): a gateway repository per repo (`gateways/<repo>.git`, the mirror as its alternate), repository URL forms, the forward's outcome, and the loopback server its hook calls back on. |
 | `gateway-pre-receive.mjs` | the repo pod | The gateway repository's `pre-receive` hook: hands a push and its quarantine to the repo service, which checks and forwards it, and exits with the service's answer. |
@@ -101,6 +101,14 @@ REPO_SERVICE_PUBLIC_URL=http://repo-cache:8080   how workers reach this service;
 REPO_SERVICE_CREDENTIAL_HELPER=!node /app/packages/sdk/examples/repo-workspaces/credential-helper.mjs
 REPO_SERVICE_IDLE_CLONE_HOURS=168           remove a clone no session has used for this long
                                             (default 168 = 7 days; 0 = never; the test stamp uses 6)
+REPO_SERVICE_REFRESH_S=300                  optional: each mirror is fetched again this long after
+                                            its last refresh ended (default 300; 0 = never)
+REPO_SERVICE_REFRESH_CONCURRENCY=2          optional: how many mirrors are refreshed at once (default 2)
+REPO_SERVICE_MAINTENANCE=off                optional: maintain no mirror after its refresh (default on;
+                                            see Keeping mirrors fresh)
+REPO_SERVICE_MAINTENANCE_PACKS=16           optional: maintain a mirror once it has this many packs
+REPO_SERVICE_MAINTENANCE_HOURS=24           optional: maintain a mirror once this long has passed
+                                            since its last maintenance
 REPO_SERVICE_REGISTER_PREFIXES=https://github.com/acme/   optional: URL prefixes agents may add
                                             repos from with add_repo (comma list; unset = off)
 REPO_SERVICE_REGISTER_MAX=50                optional: how many repos may be added
@@ -800,6 +808,79 @@ with the repo provider (`combineWorkspaceProviders`). A plain root that has a
 repo root's name, or whose path overlaps a repo root's path, stops the worker
 at start.
 
+## Keeping mirrors fresh
+
+In the background (`startRefresh`, every `REPO_SERVICE_REFRESH_S`, 5 minutes
+by default) the service refreshes each mirror: it fetches every branch and
+tag from the repository, pruned, points the mirror's `HEAD` where the
+repository's points, packs the mirror's refs, and brings the sandbox or
+gateway repository up to date. On a network file system every file git
+reads or writes costs round trips, so a large mirror can take minutes.
+
+- **Each mirror on a schedule of its own.** A mirror is due again one
+  interval after its last refresh ended. A tick each second starts the
+  mirrors that are due, the one that has waited longest first, up to
+  `REPO_SERVICE_REFRESH_CONCURRENCY` at once (2). A mirror is never refreshed
+  twice at once, and a slow one holds a single slot while the others are
+  refreshed on time. A failed refresh is logged
+  (`[repo-service] refresh failed: ...` for a configured repo,
+  `repo.pass_failed` for an added one), and that mirror is due again one
+  interval later. The gateway intents left unsettled are settled on a timer
+  of their own, at the same interval, one pass at a time. `service.refresh()`
+  still refreshes every mirror once, one after another, then settles the
+  intents.
+- **One full git operation per mirror at a time.** A refresh,
+  `POST /v1/mirrors/fetch`, `POST /v1/maintenance`, a first mirror, and the
+  fetch of a mirror an added repo finds left from an earlier run wait for one
+  another on the same mirror; other mirrors go on. The background refresh
+  leaves a mirror another call holds for a later tick rather than wait in a
+  slot. The gateway's one-branch fetches into a mirror (after a forwarded
+  push, and `repo-branch fetch`) take no such lock, so a push never waits out
+  a refresh; git's own ref locks keep two fetches from writing one ref at
+  once. Lock order: a gateway branch's lock may be held while waiting for a
+  mirror, never the other way round.
+- **The fetch.** Every full fetch of a mirror is
+
+  ```text
+  git -C <mirror> -c fetch.showForcedUpdates=false -c fetch.unpackLimit=1 fetch -q --prune --no-write-fetch-head origin
+  ```
+
+  What it receives stays one pack: by default git unpacks a fetch of fewer
+  than 100 objects into a loose file each. It does not walk the history to
+  tell whether a branch was forced, and it writes no `FETCH_HEAD`, which would
+  list every ref and which nothing reads in a mirror. A deployment's `runGit`
+  still finds the mirror after `-C` and the word `fetch`.
+- **Maintenance.** After a successful refresh, still holding the mirror, the
+  service maintains it when it has no multi-pack index or no commit graph,
+  has `REPO_SERVICE_MAINTENANCE_PACKS` packs or more (16), or
+  `REPO_SERVICE_MAINTENANCE_HOURS` (24) have passed since its last
+  maintenance, or since the service started (this is kept in memory):
+
+  ```text
+  git -C <mirror> -c gc.pruneExpire=never -c pack.threads=2 -c pack.windowMemory=256m repack -d -q --geometric=2 --write-midx
+  git -C <mirror> commit-graph write --reachable --split --no-progress
+  ```
+
+  The repack runs at most two threads with a 256 MiB delta window each, so the
+  first repack of a large mirror that was never maintained stays within a
+  small pod's memory; it holds that mirror and one refresh slot while it runs.
+  Without a multi-pack index git looks for each object pack by pack, and
+  without a commit graph it reads each commit out of its pack: a fetch's
+  connectivity check and ref updates then take minutes on a large mirror.
+  Each run logs `mirror.maintained` (`reason`, `packsBefore`, `packsAfter`,
+  `durationMs`) or `mirror.maintenance_failed` (`reason`, `message`). A failure
+  leaves the mirror valid and the refresh done, and that mirror is tried again
+  after `REPO_SERVICE_MAINTENANCE_HOURS`. `REPO_SERVICE_MAINTENANCE=off` turns
+  maintenance off; the refresh is then as before.
+- **No object is ever dropped.** Session clones borrow the mirror's objects
+  through their alternates, reachable from a mirror ref or not, so
+  maintenance never removes one. A geometric repack writes the loose objects
+  and the smaller packs, whole, into one new pack, whatever reaches them, and
+  deletes only the packs and loose files that pack now holds; it never prunes.
+  The commit graph writes files of its own. Nothing runs `gc`, `prune` or an
+  expiry. The named operations of `POST /v1/maintenance` follow the same rule
+  (proposal section 5.1).
+
 ## Idle cleanup
 
 A clone that no session has used for `REPO_SERVICE_IDLE_CLONE_HOURS` is
@@ -944,7 +1025,15 @@ the push gateway on also needs its
 
 ## Tests
 
-- `test/unit/repo-workspaces-example.test.mjs`: the service rules.
+- `test/unit/repo-workspaces-example.test.mjs`: the service rules, and its
+  mirrors: every full fetch keeps a pack and writes no `FETCH_HEAD`, a mirror's
+  full git operations run one at a time, maintenance runs when due and only
+  then, and, with a real git, rolls many packs into few and keeps an object no
+  ref reaches that a clone borrows.
+- `test/unit/repo-workspaces-pass-timer.test.mjs`: the background passes: the
+  idle pass and the settling of gateway intents, one pass at a time, and each
+  mirror's refresh schedule (a slow mirror holds one slot, never twice at once,
+  due one interval after its refresh ended, at most `refreshConcurrency` at once).
 - `test/unit/repo-workspaces-phase3.test.mjs`: the sandbox remote, clones made
   as another uid than the mirror's owner, the attacher, the plain-root provider.
 - `test/unit/repo-workspaces-managed.test.mjs`: managed NFS layout checks,

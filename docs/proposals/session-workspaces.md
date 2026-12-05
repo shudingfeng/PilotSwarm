@@ -1458,7 +1458,13 @@ change them either.
   inside a clone passes `-l` and copies nothing) inside every live clone and
   remove its alternates file, then prune the mirror. This copies the whole
   object store into each clone. Or prune only when the mirror has no live
-  clones.
+  clones. The service also maintains each mirror itself after a refresh, when
+  it is due: `git repack -d --geometric=2 --write-midx` with
+  `gc.pruneExpire=never` pinned, then
+  `git commit-graph write --reachable --split`. A geometric repack writes the
+  packs it rolls up, whole, and every loose object, reachable or not, into
+  one new pack and deletes only what that pack holds, so it keeps every
+  object too (the reference README, "Keeping mirrors fresh").
 - **Each root has one unique path, the same on the repo pod and the agent
   pods.** `git clone --shared` writes the alternates entry and
   `remote.origin.url` as absolute mirror paths. The repo service rewrites
