@@ -121,6 +121,7 @@ function mirrorsService(t, names, extra = () => ({})) {
         repos: Object.fromEntries(names.map((name) => [name, { remote: `https://example.test/team/${name}.git` }])),
         runGit: (args) => env.runGit(args),
         now: () => env.clock,
+        maintenance: false,
         log: (entry) => env.events.push(entry),
         ...extra(root),
     });
