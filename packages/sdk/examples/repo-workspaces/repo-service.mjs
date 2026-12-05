@@ -69,8 +69,11 @@
  * new clone is fresh, and every session that used the old one is told once.
  * Pushed branches live in the remote, so they outlast the clone.
  *
- * A mirror's full git operations (a refresh, an admin fetch or maintenance,
- * its first mirror) run one at a time; different mirrors go on at once.
+ * Mirror refresh (startRefresh): each mirror is fetched on its own schedule,
+ * one interval after its last refresh ended, a few mirrors at once, so a slow
+ * mirror never holds back the others. A mirror's full git operations (its
+ * refresh, an admin fetch or maintenance, its first mirror) run one at a
+ * time.
  *
  * Run on the pod: node repo-service.mjs (configuration from the environment,
  * see startRepoService() at the end). Tests import createRepoService().
@@ -126,6 +129,10 @@ export const DEFAULT_REGISTER_TIMEOUT_MS = 30 * 60 * 1000;
  * 4,700-file checkout took 110 s with one, 26 s with 16 and 24 s with 32.
  */
 export const DEFAULT_CHECKOUT_WORKERS = 16;
+/** How many mirrors the background refresh fetches at once. */
+export const DEFAULT_REFRESH_CONCURRENCY = 2;
+/** How often the background refresh looks for mirrors that are due (each interval, when that is shorter). */
+const REFRESH_TICK_MS = 1000;
 const REGISTER_PROTOCOLS = new Set(["https:", "http:", "file:"]);
 const MIRROR_FETCH_REFS = ["+refs/heads/*:refs/heads/*", "+refs/tags/*:refs/tags/*"];
 /**
@@ -587,6 +594,8 @@ export function removeStaleGitLocks(clonePath) {
  *        gateway mode get
  * @param {number} [options.registerVolumePercent]  gateway-mode adds are refused once the repo
  *        volume is this full (default 80; 100 = never)
+ * @param {number} [options.refreshConcurrency]  how many mirrors the background refresh
+ *        (startRefresh) fetches at once (default 2)
  * @param {(dir: string) => { blocks: number, bfree: number, bavail: number }} [options.statfs]
  */
 export function createRepoService(options) {
@@ -650,6 +659,10 @@ export function createRepoService(options) {
     const registerTimeoutMs = options.registerTimeoutMs ?? DEFAULT_REGISTER_TIMEOUT_MS;
     const checkoutWorkers = options.checkoutWorkers ?? DEFAULT_CHECKOUT_WORKERS;
     if (!Number.isInteger(checkoutWorkers) || checkoutWorkers < 1) throw new Error(`checkoutWorkers must be a whole number from 1, not "${checkoutWorkers}"`);
+    const refreshConcurrency = options.refreshConcurrency ?? DEFAULT_REFRESH_CONCURRENCY;
+    if (!Number.isInteger(refreshConcurrency) || refreshConcurrency < 1) {
+        throw new Error(`refreshConcurrency must be a whole number from 1, not "${refreshConcurrency}"`);
+    }
     const cloneRequestLimit = { ...DEFAULT_CLONE_REQUEST_LIMIT, ...(options.cloneRequestLimit ?? {}) };
     if (!(cloneRequestLimit.intervalMs > 0) || !Number.isInteger(cloneRequestLimit.burst) || cloneRequestLimit.burst < 1) {
         throw new Error("cloneRequestLimit needs an intervalMs above 0 and a whole burst from 1");
@@ -709,6 +722,8 @@ export function createRepoService(options) {
     const pushContexts = new Map();
     // The forwards running now (operation ids), so a reconciliation pass leaves them alone.
     const forwardsInFlight = new Set();
+    // The end of the last reconciliation pass asked for: passes run one at a time.
+    let reconciliation = Promise.resolve();
     const refLocks = new Map();
     const pullRequestsInFlight = new Map();
     const branchFetches = new Map();
@@ -1575,8 +1590,16 @@ export function createRepoService(options) {
      * Settles every intent left by a forward that did not finish (a restart,
      * or an upstream that could not be read): landed when the upstream's ref
      * holds the pushed commit, else dropped. Running forwards are left alone.
+     * One pass at a time: a pass asked for while one runs (the refresh timer's,
+     * refresh()'s, prepare()'s) starts when it ends.
      */
-    async function reconcileGatewayIntents() {
+    function reconcileGatewayIntents() {
+        const pass = reconciliation.then(settleGatewayIntents);
+        reconciliation = pass.catch(() => undefined);
+        return pass;
+    }
+
+    async function settleGatewayIntents() {
         for (const intent of [...gatewayIntents.values()]) {
             if (forwardsInFlight.has(intent.opId)) continue;
             const config = repos[intent.repo];
@@ -3144,6 +3167,48 @@ export function createRepoService(options) {
         await reconcileGatewayIntents();
     }
 
+    /**
+     * The background refresh (startRefresh): each mirror on its own schedule.
+     * A mirror is refreshed once at a time, and is due again `intervalMs`
+     * after its last refresh ended; one not seen before (at start, or added
+     * since) is due `intervalMs` after it is first seen. Each tick starts the
+     * due mirrors that have waited longest, up to `refreshConcurrency` at once,
+     * so a slow mirror holds one slot and never delays the others. A mirror
+     * another call holds (an admin fetch or maintenance, its first mirror) is
+     * left for a later tick, so no slot waits for it. A refresh's error goes
+     * to `onError(repo, config, error)`. Returns the tick's timer.
+     */
+    function startMirrorRefresh(intervalMs, onError) {
+        // repo -> { dueAt, running }
+        const schedule = new Map();
+        let running = 0;
+        const tick = () => {
+            const at = now();
+            for (const [repo, entry] of schedule) if (!entry.running && !Object.hasOwn(repos, repo)) schedule.delete(repo);
+            for (const repo of Object.keys(repos)) if (!schedule.has(repo)) schedule.set(repo, { dueAt: at + intervalMs, running: false });
+            const due = [...schedule].filter(([repo, entry]) => !entry.running && entry.dueAt <= at && !mirrorLocks.has(repo))
+                .sort(([, left], [, right]) => left.dueAt - right.dueAt);
+            for (const [repo, entry] of due.slice(0, Math.max(0, refreshConcurrency - running))) {
+                const config = repos[repo];
+                entry.running = true;
+                running += 1;
+                let refreshed;
+                try { refreshed = refreshMirror(repo, config); } catch (error) { refreshed = Promise.reject(error); }
+                refreshed.catch((error) => {
+                    try { onError(repo, config, error); } catch { /* logging never stops the refresh */ }
+                }).finally(() => {
+                    running -= 1;
+                    entry.running = false;
+                    entry.dueAt = now() + intervalMs;
+                });
+            }
+        };
+        tick();
+        const timer = setInterval(tick, Math.min(intervalMs, REFRESH_TICK_MS));
+        timer.unref?.();
+        return timer;
+    }
+
     const server = http.createServer(async (req, res) => {
         if (gatewayActive()) {
             try {
@@ -3186,6 +3251,7 @@ export function createRepoService(options) {
     });
 
     let refreshTimer = null;
+    let reconcileTimer = null;
     let idleTimer = null;
     return {
         server,
@@ -3205,11 +3271,20 @@ export function createRepoService(options) {
             return Object.fromEntries(Object.entries(repos).map(([name, config]) => [name, normalizedConfig(config)]));
         },
         removeIdleClones,
-        /** Refreshes every `intervalMs` in the background, one pass at a time; errors are logged, not thrown. */
+        /**
+         * Refreshes each mirror every `intervalMs` in the background, on its own schedule and a few at
+         * a time (startMirrorRefresh), and settles the gateway intents left on a timer of its own,
+         * one pass at a time. Errors are logged, not thrown.
+         */
         startRefresh(intervalMs, log = console.error) {
             if (refreshTimer || !(intervalMs > 0)) return;
-            refreshTimer = startPassTimer(intervalMs, refresh,
-                (error) => log(`[repo-service] refresh failed: ${error?.message ?? error}`));
+            const report = (error) => log(`[repo-service] refresh failed: ${error?.message ?? error}`);
+            // A configured repo's failure goes to `log`; an added repo's is an event, as in refresh().
+            refreshTimer = startMirrorRefresh(intervalMs, (repo, config, error) => {
+                if (config?.registeredAt === undefined) report(error);
+                else emit("repo.pass_failed", { pass: "refresh", repo, message: String(error?.message ?? error) });
+            });
+            reconcileTimer = startPassTimer(intervalMs, reconcileGatewayIntents, report);
         },
         /** Runs the idle pass every `intervalMs` in the background, one at a time; off when idleCloneMs is 0. */
         startIdleCleanup(intervalMs = idleCheckIntervalMs(idleCloneMs)) {
@@ -3234,6 +3309,8 @@ export function createRepoService(options) {
         async close() {
             if (refreshTimer) clearInterval(refreshTimer);
             refreshTimer = null;
+            if (reconcileTimer) clearInterval(reconcileTimer);
+            reconcileTimer = null;
             if (idleTimer) clearInterval(idleTimer);
             idleTimer = null;
             server.closeAllConnections?.();
@@ -3249,8 +3326,9 @@ export function createRepoService(options) {
  *   REPO_SERVICE_ROOT_NAME   its name in workspace records (default a)
  *   REPO_SERVICE_REPOS       JSON: { "<repo>": { "remote": "<url>", "upstream"?: "<url>", "sandbox"?: true, "adopt": { ... } } }
  *   REPO_SERVICE_PUBLIC_URL  this service's URL as workers reach it (sandbox remotes need it)
- *   REPO_SERVICE_REFRESH_S   how often mirrors fetch and sandboxes follow them (default 300; 0 = never);
- *                            a tick while the last pass still runs is skipped
+ *   REPO_SERVICE_REFRESH_S   how often each mirror fetches and its sandbox follows it (default 300;
+ *                            0 = never): a mirror is due again this long after its last refresh ended
+ *   REPO_SERVICE_REFRESH_CONCURRENCY  how many mirrors refresh at once (default 2)
  *   REPO_SERVICE_STATE_FILE  service-private state (default /var/lib/repo-service/state.json)
  *   REPO_SERVICE_PORT        default 8080
  *   REPO_SERVICE_HOST        the address to listen on (default 0.0.0.0; a laptop run uses 127.0.0.1)
@@ -3321,6 +3399,7 @@ export function createRepoServiceFromEnv(env, serviceOptions) {
         upstreamTokens: onOffFromEnv(env.REPO_SERVICE_UPSTREAM_TOKENS, "REPO_SERVICE_UPSTREAM_TOKENS", true),
         registerCredentialKey: env.REPO_SERVICE_REGISTER_CREDENTIAL_KEY || undefined,
         registerVolumePercent: env.REPO_SERVICE_REGISTER_VOLUME_PERCENT ? Number(env.REPO_SERVICE_REGISTER_VOLUME_PERCENT) : undefined,
+        refreshConcurrency: env.REPO_SERVICE_REFRESH_CONCURRENCY ? Number(env.REPO_SERVICE_REFRESH_CONCURRENCY) : undefined,
         ...deployment,
     });
 }
