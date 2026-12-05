@@ -157,10 +157,14 @@ const mirrorFetchArgs = (mirror) => ["-C", mirror, "-c", "fetch.showForcedUpdate
  * geometric repack writes the loose objects and the smaller packs, whole,
  * into one new pack, reachable or not, and deletes only what that pack now
  * holds; the commit graph writes files of its own. Neither drops an object,
- * so the session clones that borrow the mirror's objects stay whole.
+ * so the session clones that borrow the mirror's objects stay whole. The
+ * repack runs at most two threads with a 256 MiB delta window each, so the
+ * first repack of a large mirror that was never maintained stays within a
+ * small pod's memory.
  */
 const MIRROR_MAINTENANCE = [
-    ["-c", "gc.pruneExpire=never", "repack", "-d", "-q", "--geometric=2", "--write-midx"],
+    ["-c", "gc.pruneExpire=never", "-c", "pack.threads=2", "-c", "pack.windowMemory=256m",
+        "repack", "-d", "-q", "--geometric=2", "--write-midx"],
     ["commit-graph", "write", "--reachable", "--split", "--no-progress"],
 ];
 const ADOPT_FIELDS = ["agents", "skills", "instructions"];

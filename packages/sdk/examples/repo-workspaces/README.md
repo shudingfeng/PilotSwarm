@@ -857,10 +857,13 @@ reads or writes costs round trips, so a large mirror can take minutes.
   maintenance, or since the service started (this is kept in memory):
 
   ```text
-  git -C <mirror> -c gc.pruneExpire=never repack -d -q --geometric=2 --write-midx
+  git -C <mirror> -c gc.pruneExpire=never -c pack.threads=2 -c pack.windowMemory=256m repack -d -q --geometric=2 --write-midx
   git -C <mirror> commit-graph write --reachable --split --no-progress
   ```
 
+  The repack runs at most two threads with a 256 MiB delta window each, so the
+  first repack of a large mirror that was never maintained stays within a
+  small pod's memory; it holds that mirror and one refresh slot while it runs.
   Without a multi-pack index git looks for each object pack by pack, and
   without a commit graph it reads each commit out of its pack: a fetch's
   connectivity check and ref updates then take minutes on a large mirror.

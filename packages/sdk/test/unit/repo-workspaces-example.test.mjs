@@ -499,7 +499,8 @@ describe("repo service: keeping mirrors fresh", () => {
         await fake.service.refresh();
         assert.deepEqual(fake.verbs("app"), ["fetch", "ls-remote", "pack-refs", "repack", "commit-graph"], "maintenance follows the refresh");
         assert.deepEqual(fake.calls.filter((call) => call.verb === "repack" || call.verb === "commit-graph").map((call) => call.args), [
-            ["-C", mirror, "-c", "gc.pruneExpire=never", "repack", "-d", "-q", "--geometric=2", "--write-midx"],
+            ["-C", mirror, "-c", "gc.pruneExpire=never", "-c", "pack.threads=2", "-c", "pack.windowMemory=256m",
+            "repack", "-d", "-q", "--geometric=2", "--write-midx"],
             ["-C", mirror, "commit-graph", "write", "--reachable", "--split", "--no-progress"],
         ], "a geometric repack that prunes nothing, then the commit graph");
         const { reason, packsBefore, packsAfter, durationMs } = fake.events.find((entry) => entry.event === "mirror.maintained");
