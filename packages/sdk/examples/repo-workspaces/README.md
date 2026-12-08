@@ -584,11 +584,22 @@ node /app/packages/sdk/examples/repo-workspaces/repo-submodule.mjs init <path>
    `git submodule update --init <path>` with the gateway's
    credential helper and URL rewrites (`url.<gateway>/git/by-url/dev.azure.com/<org>/.insteadOf`
    for each form of each organization the service knows) on the command
-   line, which git hands to the submodule's own git processes.
-3. It writes the child credential, the helper, the rewrites,
+   line, which git hands to the submodule's own git processes. A path not
+   checked out yet gets `--checkout` too: `git submodule update` skips a
+   path whose update mode is `none` and still exits 0, even for a path named
+   on its command line (a `.gitmodules` may set `update = none`, so that a
+   plain update leaves a large submodule out). A submodule checked out
+   already keeps its own update mode.
+3. It checks that git checked the path out, as a work tree of its own, then
+   writes the child credential, the helper, the rewrites,
    `protocol.file.allow=never` and `submodule.recurse=false` into the
    submodule's git directory, so later fetches and pushes there work without
-   global credentials. Pushes go through the gateway like the parent's.
+   global credentials. Pushes go through the gateway like the parent's. When
+   git checked nothing out (it skips an unmerged path too, and exits 0), git
+   in the empty folder would find the parent clone, so nothing is written
+   and the command fails: the parent's credential and settings stay as they
+   were, and the child credential, kept in the parent's git directory while
+   the submodule is cloned, is removed.
 
 Removing the parent clone removes its child clones' records. A child clone
 whose repo leaves the gateway (or is no longer served) moves back with its
@@ -1056,8 +1067,10 @@ the push gateway on also needs its
   service root given by its 8.3 short name while git reports long ones.
 - `test/unit/repo-workspaces-gateway-recovery.test.mjs`: unclear and timed-out
   forwards, intents left by a restart, submodules through `repo-submodule`
-  (a submodule's own submodule included) and their move when their repo
-  leaves the gateway, and first-use mirroring in gateway mode.
+  (a submodule's own submodule included, one `.gitmodules` marks
+  `update = none`, and an unmerged one, which leaves the parent clone as it
+  was) and their move when their repo leaves the gateway, and first-use
+  mirroring in gateway mode.
 - `test/unit/repo-workspaces-idle-cleanup.test.mjs`: idle cleanup, removal
   records, restore and the one-time note (I1 to I8).
 - `test/unit/repo-workspaces-home.test.mjs`: the home provider: folder names,
