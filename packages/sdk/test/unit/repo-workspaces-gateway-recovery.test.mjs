@@ -3,10 +3,10 @@
  * forwards whose outcome is unclear or that time out, settled by reading the
  * upstream's ref, and intents a restart left behind (4.4); submodules of a
  * gateway clone through child clone credentials and repo-submodule, with no
- * global git credentials (4.6); and first-use mirroring in gateway mode,
- * persisted across a restart (4.6). Local bare repositories and stub hooks
- * only: the fake Azure DevOps URLs are sent to local repositories by git's
- * own url.<base>.insteadOf.
+ * global git credentials (4.6); first-use mirroring in gateway mode,
+ * persisted across a restart (4.6); and a gateway repository made with its
+ * refs packed. Local bare repositories and stub hooks only: the fake Azure
+ * DevOps URLs are sent to local repositories by git's own url.<base>.insteadOf.
  */
 import { describe, it, before, after } from "node:test";
 import assert from "node:assert/strict";
@@ -508,5 +508,41 @@ describe("push gateway: first-use mirroring in gateway mode (4.6)", () => {
         await svc.service.close();
         svc = await startService(options({ registerPrefixes: undefined }));
         assert.equal(svc.service.getRepositoryConfig("newrepo").credentialKey, "other-key");
+    });
+});
+
+describe("push gateway: setting a gateway repository up", () => {
+    it("makes a missing gateway repository with its refs packed: every branch and tag the mirror has, none a file of its own", async () => {
+        const fx = await fixture();
+        const upstream = await upstreamRepo(fx, scratch("ps-gw-packed-up-"), "app.git");
+        const main = await git(["-C", upstream, "rev-parse", "refs/heads/main"]);
+        for (const ref of ["refs/heads/feature/a", "refs/heads/team/x/topic", "refs/tags/v1"]) await git(["-C", upstream, "update-ref", ref, main]);
+        const root = scratch("ps-gw-packed-");
+        await startService({ root, stateFile: path.join(scratch("ps-gw-packed-state-"), "state.json"), repos: { app: { remote: upstream, gateway: true } } });
+        const gateways = path.join(root, "gateways");
+        const gateway = path.join(gateways, "app.git");
+        const mirror = path.join(root, "repos", "app.git");
+        const refs = (repo) => git(["-C", repo, "for-each-ref", "--format=%(refname) %(objectname)"]);
+        assert.equal(await refs(gateway), await refs(mirror));
+        const loose = [];
+        const walk = (dir) => {
+            for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
+                if (entry.isDirectory()) walk(path.join(dir, entry.name));
+                else loose.push(entry.name);
+            }
+        };
+        walk(path.join(gateway, "refs"));
+        assert.deepEqual(loose, [], "no ref is a file of its own");
+        assert.match(fs.readFileSync(path.join(gateway, "packed-refs"), "utf8"), /^[0-9a-f]+ refs\/heads\/team\/x\/topic$/m);
+        assert.equal(await git(["-C", gateway, "symbolic-ref", "HEAD"]), await git(["-C", mirror, "symbolic-ref", "HEAD"]));
+        // As one made before: no remote, the mirror as a relative alternate, the settings and the hook.
+        assert.equal((await tryGit(["-C", gateway, "config", "--get-regexp", "^remote\\."])).stdout, "", "no remote");
+        const objects = path.join(gateway, "objects");
+        assert.equal(fs.readFileSync(path.join(objects, "info", "alternates"), "utf8"), `${path.relative(objects, path.join(mirror, "objects"))}\n`);
+        assert.deepEqual([await git(["-C", gateway, "config", "http.receivepack"]), await git(["-C", gateway, "config", "receive.denyDeletes"])],
+            ["true", "true"]);
+        assert.equal(path.resolve(await git(["-C", gateway, "config", "core.hooksPath"])), path.join(gateway, "hooks"));
+        assert.ok(fs.existsSync(path.join(gateway, "hooks", "pre-receive")));
+        assert.deepEqual(fs.readdirSync(gateways), ["app.git"], "nothing is left beside it");
     });
 });

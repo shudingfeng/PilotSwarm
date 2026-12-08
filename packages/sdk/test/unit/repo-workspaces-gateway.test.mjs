@@ -907,7 +907,7 @@ describe("push gateway: compatibility (4.7)", () => {
         let failGateway = false;
         // The service's own git, failing with a deployment's argument in its command line.
         const runGit = async (args) => {
-            if (failGateway && args[0] === "init" && String(args.at(-1)).includes(`${path.sep}gateways${path.sep}`)) {
+            if (failGateway && args[0] === "clone" && String(args.at(-1)).includes(`${path.sep}gateways${path.sep}`)) {
                 throw Object.assign(new Error(`git -c http.extraHeader=Authorization: Bearer leaked-value ${args.join(" ")} failed`),
                     { stderr: "fatal: cannot make the gateway repository" });
             }
@@ -924,7 +924,7 @@ describe("push gateway: compatibility (4.7)", () => {
         const notReady = await svc.call("POST", "/v1/clones", { rootSessionId: "tree-a", repo: "app" });
         failGateway = false;
         assert.deepEqual([notReady.status, notReady.body.error.code], [502, "GATEWAY_NOT_READY"]);
-        assert.doesNotMatch(notReady.body.error.message, /leaked-value|init/, "no git command line reaches the caller");
+        assert.doesNotMatch(notReady.body.error.message, /leaked-value|clone/, "no git command line reaches the caller");
         assert.equal(svc.events.findLast((entry) => entry.event === "gateway.not_ready").message, "fatal: cannot make the gateway repository");
         const made = await svc.call("POST", "/v1/clones", { rootSessionId: "tree-a", repo: "app" });
         assert.equal(made.status, 200, JSON.stringify(made.body));

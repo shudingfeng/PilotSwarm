@@ -394,10 +394,15 @@ session clone                    repo service (repo pod)                 reposit
 ### Forwarding
 
 A gateway repo has a bare repository of its own, `gateways/<repo>.git` next
-to the sandbox remotes, with the mirror as its alternate. Its branches and
-tags follow the mirror at start and at each refresh, pruned like the
-mirror's. It refuses deletions; the fast-forward rule is the upstream's,
-because its own refs can lag the upstream and it never forces. Its
+to the sandbox remotes, with the mirror as its alternate. A missing one is
+made as a bare clone of the mirror that shares its objects, in a folder next
+to it (`.<repo>.git.new`) that is renamed into place once whole, so its
+branches and tags arrive packed, in one file: a fetch into an empty
+repository would write a file per ref, which takes many minutes for a large
+repository on a network file system. Its branches and tags follow the
+mirror at start and at each refresh, pruned like the mirror's. It refuses
+deletions; the fast-forward rule is the upstream's, because its own refs can
+lag the upstream and it never forces. Its
 `pre-receive` hook (`gateway-pre-receive.mjs`, rewritten at each start)
 hands each push to the service over a loopback port worker pods never
 reach, with a one-time key bound to the pushing clone. The key travels in a
