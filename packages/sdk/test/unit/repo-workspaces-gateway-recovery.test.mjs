@@ -14,10 +14,11 @@ import { execFile } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
 import { GATEWAY_PRE_RECEIVE_MESSAGES as MESSAGES } from "../../examples/repo-workspaces/push-gateway.mjs";
+import { createRepoService } from "../../examples/repo-workspaces/repo-service.mjs";
 import { git, gitEnv, tryGit } from "../helpers/git-fixture.mjs";
 import {
-    ADO, CREDENTIAL_HELPER, ISOLATED, SUBMODULE, adoRewrite, commitIn, credentialOf, fixture, runCleanups, scratch, sha256,
-    startService, tokenAsk, upstreamRepo, waitFor,
+    ADO, CREDENTIAL_HELPER, ISOLATED, SUBMODULE, adoRewrite, commitIn, credentialOf, fixture, freePort, runCleanups, scratch, sha256,
+    startService, tokenAsk, track, upstreamRepo, waitFor,
 } from "../helpers/push-gateway-fixture.mjs";
 
 after(runCleanups);
@@ -544,5 +545,103 @@ describe("push gateway: setting a gateway repository up", () => {
         assert.equal(path.resolve(await git(["-C", gateway, "config", "core.hooksPath"])), path.join(gateway, "hooks"));
         assert.ok(fs.existsSync(path.join(gateway, "hooks", "pre-receive")));
         assert.deepEqual(fs.readdirSync(gateways), ["app.git"], "nothing is left beside it");
+    });
+
+    it("takes requests while a slow gateway repository is set up at start; each use of that repo waits for it, then works", { timeout: 120_000 }, async () => {
+        const fx = await fixture();
+        const upstream = await upstreamRepo(fx, scratch("ps-gw-slow-up-"), "app.git");
+        const root = scratch("ps-gw-slow-");
+        const stateFile = path.join(scratch("ps-gw-slow-state-"), "state.json");
+        const repos = { app: { remote: upstream, gateway: true } };
+        const forwardPush = (request) => request.run(request.args, ISOLATED);
+        // A first run makes the gateway repository, and a clone with its credential.
+        const first = await startService({ root, stateFile, repos, forwardPush });
+        const clone = (await first.call("POST", "/v1/clones", { rootSessionId: "tree-slow", repo: "app" })).body.path;
+        await first.service.close();
+        // A push reached the upstream while the service was down: its intent is left.
+        await git(["-C", clone, "switch", "-q", "-c", "agent/landed"]);
+        const landed = await commitIn(clone, "landed.txt");
+        await git(["-C", clone, "push", "-q", upstream, "HEAD:refs/heads/agent/landed"]);
+        const saved = JSON.parse(fs.readFileSync(stateFile, "utf8"));
+        saved.gatewayIntents = { left: {
+            opId: "left", cloneId: "sessions/tree-slow/app", rootSessionId: "tree-slow", repo: "app", ref: "refs/heads/agent/landed",
+            old: "0".repeat(40), new: landed, startedAt: 1,
+        } };
+        fs.writeFileSync(stateFile, JSON.stringify(saved));
+
+        // The restart: the gateway repository's sync from the mirror, minutes for a large repository, is held.
+        const gateway = path.join(root, "gateways", "app.git");
+        let open;
+        const held = new Promise((resolve) => { open = resolve; });
+        let syncs = 0;
+        let syncing = 0;
+        let most = 0;
+        const runGit = async (args) => {
+            if (args[0] !== "-C" || path.resolve(args[1]) !== gateway || !args.includes("fetch")) return git(args);
+            syncs += 1;
+            syncing += 1;
+            most = Math.max(most, syncing);
+            try {
+                await held;
+                return await git(args);
+            } finally {
+                syncing -= 1;
+            }
+        };
+        const port = await freePort();
+        const base = `http://127.0.0.1:${port}`;
+        const events = [];
+        const service = createRepoService({
+            root, rootName: "a", stateFile, repos, publicUrl: base, credentialHelper: CREDENTIAL_HELPER, runGit, forwardPush,
+            log: (entry) => events.push(entry),
+        });
+        const listening = (async () => {
+            await service.prepare();
+            await service.listen(port);
+            return "listening";
+        })();
+        track(async () => {
+            open();
+            await listening.catch(() => undefined);
+            await service.close();
+        });
+        const call = async (method, pathname, body) => {
+            const response = await fetch(new URL(pathname, base), {
+                method, headers: { "content-type": "application/json" }, body: body === undefined ? undefined : JSON.stringify(body),
+            });
+            return { status: response.status, body: await response.json().catch(() => null) };
+        };
+        const within = (promise, ms) => {
+            let timer;
+            return Promise.race([promise, new Promise((resolve) => { timer = setTimeout(() => resolve("waiting"), ms); })])
+                .finally(() => clearTimeout(timer));
+        };
+        await waitFor(() => syncs === 1);
+        assert.equal(await within(listening, 5_000), "listening", "the start does not wait for the gateway repository");
+        assert.equal((await call("GET", "/v1/repos")).status, 200, "other requests are answered meanwhile");
+        // A push token, a fetch through the gateway (its token, then git's smart HTTP), a new clone and a refresh wait for it.
+        const asking = call("POST", "/v1/token", { protocol: "http", host: new URL(base).host, path: "git/app.git", cloneCredential: credentialOf(clone) });
+        const fetching = tryGit(["-C", clone, "fetch", "-q", `${base}/git/app.git`], { env: { REPO_SERVICE_URL: base } });
+        const making = call("POST", "/v1/clones", { rootSessionId: "tree-new", repo: "app" });
+        const refreshing = service.refresh();
+        const ended = Promise.race([asking.then(() => "token"), fetching.then(() => "fetched"), making.then(() => "made"), refreshing.then(() => "refreshed")]);
+        assert.equal(await within(ended, 1_500), "waiting", "none of them ends while the set-up runs");
+        assert.equal(service.state().gatewayIntents.length, 1, "the intents a restart left wait for the gateway repositories too");
+
+        open();
+        const token = await asking;
+        assert.deepEqual([token.status, token.body.username, typeof token.body.password], [200, "x-clone", "string"]);
+        const fetched = await fetching;
+        assert.equal(fetched.ok, true, fetched.stderr);
+        const made = await making;
+        assert.equal(made.status, 200, JSON.stringify(made.body));
+        assert.equal(await git(["-C", made.body.path, "remote", "get-url", "origin"]), `${base}/git/app.git`);
+        await refreshing;
+        await service.prepared();
+        assert.deepEqual([syncs, most], [2, 1], "the refresh synced the gateway repository after its set-up, never at once");
+        assert.deepEqual(service.state().gatewayIntents, []);
+        assert.deepEqual(service.state().gatewayForwards.map((record) => [record.ref, record.sha]), [["refs/heads/agent/landed", landed]]);
+        assert.ok(events.some((entry) => entry.event === "gateway.intent_reconciled" && entry.outcome === "landed"));
+        assert.ok(events.some((entry) => entry.event === "gateway.ready" && entry.repo === "app" && entry.made === false));
     });
 });

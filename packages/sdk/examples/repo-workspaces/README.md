@@ -402,12 +402,25 @@ repository would write a file per ref, which takes many minutes for a large
 repository on a network file system. Its branches and tags follow the
 mirror at start and at each refresh, pruned like the mirror's. It refuses
 deletions; the fast-forward rule is the upstream's, because its own refs can
-lag the upstream and it never forces. Its
-`pre-receive` hook (`gateway-pre-receive.mjs`, rewritten at each start)
-hands each push to the service over a loopback port worker pods never
-reach, with a one-time key bound to the pushing clone. The key travels in a
-header and is checked before the request's body is read; a body over 256 KiB
-is refused unread:
+lag the upstream and it never forces.
+
+Each start sets every gateway repository up again in the background: its
+settings and hook are rewritten and its refs brought to the mirror's, which
+takes minutes for a large repository on a network file system. The service
+takes requests meanwhile, and each use of a repo waits for that repo's
+set-up: a push token, git's smart HTTP (and so a push), a clone or its
+restore, a submodule's or a branch fetch's request, and the mirror's
+refresh, since the set-up is one of the mirror's full git operations. The
+intents a restart left are settled once every set-up has ended. A set-up
+logs `gateway.ready` (`made`, `durationMs`) when it ends; one that fails is
+logged (`gateway.not_ready`) and tried again at the repo's next use.
+`service.prepared()` resolves once this background work has ended.
+
+The gateway repository's `pre-receive` hook (`gateway-pre-receive.mjs`,
+rewritten at each start) hands each push to the service over a loopback port
+worker pods never reach, with a one-time key bound to the pushing clone. The
+key travels in a header and is checked before the request's body is read; a
+body over 256 KiB is refused unread:
 
 1. Sessions name their branches as a developer does. A push is refused
    before anything leaves when it updates more than one ref, deletes one,
@@ -685,7 +698,8 @@ tokens are never written;
 clone records keep `credentialHash`, which `GET /v1/clones` does not show.
 Log lines: `gateway.push_forwarded`, `gateway.push_rejected`,
 `gateway.push_failed`, `gateway.push_unknown`, `gateway.intent_reconciled`,
-`gateway.pull_request` and `clone.submodule_registered`, among others.
+`gateway.pull_request`, `gateway.ready`, `gateway.not_ready` and
+`clone.submodule_registered`, among others.
 
 ### Deployment settings with the gateway on
 
@@ -835,9 +849,10 @@ reads or writes costs round trips, so a large mirror can take minutes.
   still refreshes every mirror once, one after another, then settles the
   intents.
 - **One full git operation per mirror at a time.** A refresh,
-  `POST /v1/mirrors/fetch`, `POST /v1/maintenance`, a first mirror, and the
-  fetch of a mirror an added repo finds left from an earlier run wait for one
-  another on the same mirror; other mirrors go on. The background refresh
+  `POST /v1/mirrors/fetch`, `POST /v1/maintenance`, a first mirror, the
+  fetch of a mirror an added repo finds left from an earlier run, and the
+  set-up of its gateway repository (at start, or at its first use) wait for
+  one another on the same mirror; other mirrors go on. The background refresh
   leaves a mirror another call holds for a later tick rather than wait in a
   slot. The gateway's one-branch fetches into a mirror (after a forwarded
   push, and `repo-branch fetch`) take no such lock, so a push never waits out
@@ -1059,7 +1074,9 @@ the push gateway on also needs its
   an interrupted change at the next start), clones following their repo onto
   and off the gateway, unchanged behaviour without it, and, on Windows, a
   service root given by its 8.3 short name while git reports long ones.
-- `test/unit/repo-workspaces-gateway-recovery.test.mjs`: unclear and timed-out
+- `test/unit/repo-workspaces-gateway-recovery.test.mjs`: a start that takes
+  requests while a slow gateway repository is set up, each use of that repo
+  waiting for it, a new gateway repository's packed refs, unclear and timed-out
   forwards, intents left by a restart, submodules through `repo-submodule`
   (a submodule's own submodule included) and their move when their repo
   leaves the gateway, and first-use mirroring in gateway mode.
