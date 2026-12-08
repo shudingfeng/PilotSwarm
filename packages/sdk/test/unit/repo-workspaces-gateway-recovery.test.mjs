@@ -508,6 +508,7 @@ describe("push gateway: first-use mirroring in gateway mode (4.6)", () => {
         const preparing = await advertise("newrepo");
         assert.equal(preparing.status, 200);
         assert.match(preparing.body, /ERR being mirrored; retry shortly/);
+        assert.deepEqual(svc.service.getAddedRepositories(), [], "a repo being mirrored is not served yet");
         const listed = await tryGit(["ls-remote", `${svc.base}/git/by-url/dev.azure.com/contoso/project/_git/newrepo`], { env: svc.env });
         assert.equal(listed.ok, false);
         assert.match(listed.stderr, /remote error: being mirrored; retry shortly/);
@@ -516,6 +517,7 @@ describe("push gateway: first-use mirroring in gateway mode (4.6)", () => {
         await waitFor(() => events.some((entry) => entry.event === "repo.added" && entry.repo === "newrepo"));
         assert.deepEqual((await svc.call("GET", "/v1/repos")).body.repos.map((repo) => [repo.repo, repo.gateway, repo.added, repo.sandbox]),
             [["newrepo", true, true, false]]);
+        assert.deepEqual(svc.service.getAddedRepositories(), ["newrepo"]);
         assert.deepEqual(svc.service.getRepositoryConfig("newrepo"), {
             remote: `${ADO}newrepo`, upstream: `${ADO}newrepo`, sandbox: false, credentialKey: "shared-key",
             adopt: { agents: false, skills: false, instructions: false }, gateway: true,
@@ -534,6 +536,7 @@ describe("push gateway: first-use mirroring in gateway mode (4.6)", () => {
         await svc.service.close();
         svc = await startService(options({ registerPrefixes: undefined }));
         assert.equal(svc.service.getRepositoryConfig("newrepo").gateway, true);
+        assert.deepEqual(svc.service.getAddedRepositories(), ["newrepo"], "a restored add is still one added at run time");
         const saved = JSON.parse(fs.readFileSync(stateFile, "utf8")).registeredRepos.newrepo;
         assert.deepEqual({ ...saved, registeredAt: 0 }, {
             upstream: `${ADO}newrepo`, registeredAt: 0, gateway: true, credentialKey: "shared-key",

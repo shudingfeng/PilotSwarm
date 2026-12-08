@@ -3410,6 +3410,10 @@ export function createRepoService(options) {
         getRepositoryCatalog() {
             return Object.fromEntries(Object.entries(repos).map(([name, config]) => [name, normalizedConfig(config)]));
         },
+        /** The repos added at run time (POST /v1/repos or a gateway's first use), sorted: no deployment catalog names them. */
+        getAddedRepositories() {
+            return Object.entries(repos).filter(([, config]) => config?.registeredAt !== undefined).map(([name]) => name).sort();
+        },
         removeIdleClones,
         /**
          * Refreshes each mirror every `intervalMs` in the background, on its own schedule and a few at

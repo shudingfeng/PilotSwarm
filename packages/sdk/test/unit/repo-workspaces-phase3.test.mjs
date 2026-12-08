@@ -371,6 +371,7 @@ describe("programmatic adoption of prepared repositories", () => {
         assert.deepEqual(receipt, { repo: "app", defaultBranch: "trunk" });
         const expected = { ...config, adopt: { agents: false, skills: true, instructions: false } };
         assert.deepEqual(service.getRepositoryCatalog(), { app: expected });
+        assert.deepEqual(service.getAddedRepositories(), [], "an adopted repo is not one added at run time");
         assert.deepEqual(service.getRepositoryConfig("app"), expected);
         assert.equal(service.getRepositoryConfig("missing"), null);
         const copy = service.getRepositoryCatalog();
