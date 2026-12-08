@@ -18,9 +18,15 @@
  *      gateway), then runs git submodule update --init <path>, with the
  *      gateway's credential helper and URL rewrites on the command line: git
  *      hands them to the submodule's own git processes (GIT_CONFIG_PARAMETERS).
- *   3. Writes the child credential, the helper, the rewrites,
+ *      A path not checked out yet gets --checkout as well: git skips a path
+ *      whose update mode is none (.gitmodules may set it) and still exits 0.
+ *   3. Checks that git checked the path out: a work tree of its own. Then
+ *      writes the child credential, the helper, the rewrites,
  *      protocol.file.allow=never and submodule.recurse=false into the
  *      submodule's git directory, so later fetches and pushes in it work.
+ *      When git checked nothing out (it skips an unmerged path too), git in
+ *      the empty folder would find the parent clone: nothing is written, and
+ *      the command fails.
  */
 import { execFile } from "node:child_process";
 import { createHash } from "node:crypto";
@@ -56,6 +62,20 @@ function writeSecret(file, secret) {
  * names (not 8.3 short ones) in their own letter case, as git reports them.
  */
 const canonicalPath = (file) => fs.realpathSync.native(path.resolve(file));
+
+/**
+ * Whether `folder` is a work tree of its own: git run in it finds its top
+ * level there, not at a parent clone's. False when the folder is missing or
+ * git finds no work tree in it.
+ */
+async function isOwnWorkTree(folder, env) {
+    try {
+        const top = await git(["rev-parse", "--show-toplevel"], { cwd: folder, env });
+        return path.relative(canonicalPath(folder), canonicalPath(top)) === "";
+    } catch {
+        return false;
+    }
+}
 
 async function registerChild({ serviceUrl, credential, submodulePath, waitMs, retryMs, log }) {
     const deadline = Date.now() + waitMs;
@@ -112,18 +132,27 @@ export async function initSubmodule({
     // URL would resolve against the parent's gateway remote, which serves the parent only. `submodule update
     // --init` keeps a URL that is set already.
     await git(["config", `submodule.${child.name}.url`, child.url], { cwd: top, env });
+    const submodule = path.join(top, ...relative.split("/"));
     // Until the submodule has a git directory, the helper reads the child credential from here.
     const pending = path.join(gitDir, "repo-service", `submodule-${createHash("sha256").update(relative).digest("hex").slice(0, 16)}.credential`);
     writeSecret(pending, child.credential);
     try {
+        // `submodule update` skips a path whose update mode is none, and still exits 0: --checkout checks the
+        // path asked for out anyway. A submodule checked out already keeps its own update mode.
+        const checkout = await isOwnWorkTree(submodule, env) ? [] : ["--checkout"];
         const output = await git([
             // The empty helper clears every other one, global ones included.
             "-c", "credential.helper=", "-c", `credential.helper=${helper(pending)}`, "-c", "credential.useHttpPath=true",
             "-c", "protocol.file.allow=never",
             ...rewrites.flatMap(({ base, insteadOf }) => insteadOf.flatMap((form) => ["-c", `url.${base}.insteadOf=${form}`])),
-            "submodule", "update", "--init", "--", relative,
+            "submodule", "update", "--init", ...checkout, "--", relative,
         ], { cwd: top, env });
-        const submodule = path.join(top, ...relative.split("/"));
+        // It skips an unmerged path too. git in a folder it checked nothing out in finds the parent clone, whose git
+        // directory would then get the child's credential and settings, and whose own pushes would fail.
+        if (!await isOwnWorkTree(submodule, env)) {
+            throw new Error(`git did not check out ${relative} (it skips an unmerged path, for one), so its credential`
+                + " and settings were not written; this clone's own are unchanged");
+        }
         const subGitDir = await git(["rev-parse", "--absolute-git-dir"], { cwd: submodule, env });
         writeSecret(path.join(subGitDir, "repo-service", "credential"), child.credential);
         // The submodule asks the repo service the same way its parent does.

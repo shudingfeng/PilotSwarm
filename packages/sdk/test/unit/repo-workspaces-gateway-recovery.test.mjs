@@ -22,6 +22,9 @@ import {
 
 after(runCleanups);
 
+/** Whether two paths name one folder, each as the file system names it (git reports long names on Windows). */
+const samePlace = (a, b) => path.relative(fs.realpathSync.native(a), fs.realpathSync.native(b)) === "";
+
 describe("push gateway: unclear forwards and a restart (4.4)", () => {
     let svc;
     let root;
@@ -205,16 +208,17 @@ describe("push gateway: submodules through child clone credentials (4.6)", () =>
         const lib = await upstreamRepo(fx, ado, "lib");
         libMain = await git(["-C", lib, "rev-parse", "refs/heads/main"]);
         const app = await upstreamRepo(fx, ado, "app");
-        // The parent names its submodules with one of the Azure DevOps URL forms, and with a relative URL.
+        // The parent names its submodules with one of the Azure DevOps URL forms, and with a relative URL; a plain
+        // `git submodule update` leaves the last one out (update = none).
         const work = path.join(scratch("ps-gw-ado-work-"), "app");
         await git(["clone", "-q", app, work]);
         fs.writeFileSync(path.join(work, ".gitmodules"), [
             `[submodule "lib"]\n\tpath = libs/lib\n\turl = https://contoso@dev.azure.com/contoso/project/_git/lib\n`,
             `[submodule "rel"]\n\tpath = libs/rel\n\turl = ../lib\n`,
+            `[submodule "none"]\n\tpath = libs/none\n\turl = ../lib\n\tupdate = none\n`,
         ].join(""));
         await git(["-C", work, "add", ".gitmodules"]);
-        await git(["-C", work, "update-index", "--add", "--cacheinfo", `160000,${libMain},libs/lib`]);
-        await git(["-C", work, "update-index", "--add", "--cacheinfo", `160000,${libMain},libs/rel`]);
+        for (const at of ["libs/lib", "libs/rel", "libs/none"]) await git(["-C", work, "update-index", "--add", "--cacheinfo", `160000,${libMain},${at}`]);
         await git(["-C", work, "commit", "-q", "-m", "lib as a submodule"]);
         await git(["-C", work, "push", "-q", "origin", "HEAD:refs/heads/main"]);
         const rewrite = adoRewrite(ado);
@@ -272,6 +276,46 @@ describe("push gateway: submodules through child clone credentials (4.6)", () =>
         const rel = path.join(parent, "libs", "rel");
         assert.equal(await git(["-C", rel, "rev-parse", "HEAD"]), libMain);
         assert.equal(await git(["-C", rel, "remote", "get-url", "origin"]), `${svc.base}/git/lib.git`);
+    });
+
+    it("checks out a submodule whose update mode is none, which a plain git submodule update leaves out", async () => {
+        const clone = (await svc.call("POST", "/v1/clones", { rootSessionId: "tree-u", repo: "app" })).body.path;
+        const parentSecret = credentialOf(clone);
+        const result = await runSubmodule(clone, ["init", "libs/none"]);
+        assert.equal(result.ok, true, result.stderr);
+        const sub = path.join(clone, "libs", "none");
+        assert.ok(samePlace(await git(["-C", sub, "rev-parse", "--show-toplevel"]), sub), "a work tree of its own");
+        assert.equal(await git(["-C", sub, "rev-parse", "HEAD"]), libMain);
+        assert.equal(await git(["-C", sub, "remote", "get-url", "origin"]), `${svc.base}/git/lib.git`);
+        const childSecret = fs.readFileSync(path.join(await git(["-C", sub, "rev-parse", "--absolute-git-dir"]), "repo-service", "credential"), "utf8");
+        assert.equal(sha256(childSecret), svc.service.state().childClones["sessions/tree-u/app/libs/none"].credentialHash);
+        assert.equal(credentialOf(clone), parentSecret, "the parent keeps its own credential");
+        assert.equal((await svc.call("DELETE", "/v1/clones", { rootSessionId: "tree-u", repo: "app" })).body.deleted, true);
+    });
+
+    it("writes nothing and keeps the parent clone as it was when git checks nothing out, as for an unmerged path", async () => {
+        const clone = (await svc.call("POST", "/v1/clones", { rootSessionId: "tree-m", repo: "app" })).body.path;
+        // Two branches point libs/lib at different commits; their merge leaves it unmerged, which `git submodule
+        // update` skips while it exits 0.
+        for (const [branch, sha] of [["ours", "1".repeat(40)], ["theirs", "2".repeat(40)]]) {
+            await git(["-C", clone, "switch", "-q", "-c", branch, "main"]);
+            await git(["-C", clone, "update-index", "--cacheinfo", `160000,${sha},libs/lib`]);
+            await git(["-C", clone, "commit", "-q", "-m", `libs/lib on ${branch}`]);
+        }
+        await git(["-C", clone, "switch", "-q", "ours"]);
+        assert.equal((await tryGit(["-C", clone, "merge", "-q", "theirs"])).ok, false, "the merge stops at libs/lib");
+        // Everything but the submodule's own registration, which the helper writes first.
+        const settings = async () => (await git(["-C", clone, "config", "--local", "--list"])).split("\n")
+            .filter((line) => !line.startsWith("submodule.lib."));
+        const before = { credential: credentialOf(clone), settings: await settings() };
+
+        const result = await runSubmodule(clone, ["init", "libs/lib"]);
+        assert.deepEqual({ credential: credentialOf(clone), settings: await settings() }, before, "the parent's credential and settings");
+        assert.deepEqual(fs.readdirSync(path.join(clone, ".git", "repo-service")), ["credential"], "no child credential is left behind");
+        assert.equal((await tokenAsk(svc, "git/app.git", credentialOf(clone))).status, 200, "the parent's credential still works");
+        assert.equal(result.ok, false);
+        assert.match(result.stderr, /git did not check out libs\/lib/);
+        assert.equal((await svc.call("DELETE", "/v1/clones", { rootSessionId: "tree-m", repo: "app" })).body.deleted, true);
     });
 
     it("the submodule later fetches and pushes with its own configuration only, and opens a pull request to its default branch", async () => {
