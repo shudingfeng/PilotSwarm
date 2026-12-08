@@ -219,6 +219,9 @@ alias containing defensive configs: `remote`, `upstream`, `sandbox`,
 `adopt` and `credentialKey` when configured. These are embedding APIs;
 the HTTP list does not expose credential references. Existing configured
 repos need not have a credential reference.
+`service.getAddedRepositories()` returns the sorted names of the repos added
+at run time (`POST /v1/repos` or a gateway's first use), which an embedding
+application's own catalog doesn't name; `GET /v1/repos` marks them `added`.
 
 A token callback receives `{ repo, url, config }`, with a defensive current
 config, so it can resolve a credential reference at request time instead of
