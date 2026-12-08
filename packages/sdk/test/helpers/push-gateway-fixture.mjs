@@ -77,7 +77,10 @@ export const adoRewrite = (dir) => ({
     GIT_CONFIG_VALUE_0: ADO,
 });
 
-/** A prepared, listening repo service; `env` is what a session's git needs to reach it. */
+/**
+ * A prepared, listening repo service; `env` is what a session's git needs to reach it. It also waits for
+ * what prepare() leaves running in the background (gateway repositories, then the intents a restart left).
+ */
 export async function startService(options) {
     const port = await freePort();
     const base = `http://127.0.0.1:${port}`;
@@ -93,6 +96,7 @@ export async function startService(options) {
     await service.prepare();
     await service.listen(port);
     track(() => service.close());
+    await service.prepared();
     const call = async (method, pathname, body) => {
         const response = await fetch(new URL(pathname, base), {
             method,

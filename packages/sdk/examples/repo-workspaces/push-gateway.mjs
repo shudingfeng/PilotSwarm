@@ -257,18 +257,16 @@ export function createGatewayRemotes(options) {
     const hookScript = () => `#!/bin/sh\nexec ${shellQuote(shPath(options.nodePath ?? process.execPath))} ${shellQuote(shPath(GATEWAY_HOOK_FILE))}\n`;
 
     /**
-     * Makes the gateway repository when it is not there, then sets its
-     * settings and hook (every time, so a change to either does not stay)
-     * and brings its refs to the mirror's. Deletions are refused; the
-     * fast-forward rule is the upstream's, because the gateway's refs can
-     * lag the upstream's and the gateway never forces.
+     * Makes the gateway repository when it is not there (makeFromMirror),
+     * then sets its settings and hook (every time, so a change to either
+     * does not stay) and brings its refs to the mirror's. Deletions are
+     * refused; the fast-forward rule is the upstream's, because the
+     * gateway's refs can lag the upstream's and the gateway never forces.
      */
     async function ensure(repo, mirror) {
         const target = gatewayPath(repo);
-        if (!fs.existsSync(target)) {
-            fs.mkdirSync(gatewaysDir, { recursive: true });
-            await options.runGit(["init", "-q", "--bare", target]);
-        }
+        const made = !fs.existsSync(target);
+        if (made) await makeFromMirror(repo, mirror);
         const objects = path.join(target, "objects");
         fs.mkdirSync(path.join(objects, "info"), { recursive: true });
         fs.writeFileSync(path.join(objects, "info", "alternates"), `${path.relative(objects, path.join(mirror, "objects"))}\n`);
@@ -285,8 +283,42 @@ export function createGatewayRemotes(options) {
         fs.mkdirSync(hooks, { recursive: true });
         fs.writeFileSync(hook, hookScript(), { mode: 0o755 });
         fs.chmodSync(hook, 0o755);
-        await syncFromMirror(repo, mirror);
+        // A repository just made has the mirror's branches and tags already.
+        if (made) await followMirrorHead(target, mirror);
+        else await syncFromMirror(repo, mirror);
         return target;
+    }
+
+    /**
+     * A new gateway repository: a bare clone of the mirror that shares its
+     * objects, so every branch and tag arrives in one packed-refs file. A
+     * fetch into an empty repository would write each ref as a file of its
+     * own, which on a network file system takes many minutes for a
+     * repository with many branches and tags. The clone is made next to its
+     * place, drops its origin (a gateway repository names no remote) and is
+     * renamed into place, so no gateway repository is ever there half made.
+     */
+    async function makeFromMirror(repo, mirror) {
+        const target = gatewayPath(repo);
+        // A repo's name starts with a letter or a digit, so no gateway repository is named like this.
+        const temporary = path.join(gatewaysDir, `.${repo}.git.new`);
+        fs.mkdirSync(gatewaysDir, { recursive: true });
+        // Left by a start that stopped halfway.
+        fs.rmSync(temporary, { recursive: true, force: true });
+        try {
+            await options.runGit(["clone", "-q", "--bare", "--shared", mirror, temporary]);
+            await options.runGit(["-C", temporary, "config", "--remove-section", "remote.origin"]);
+            fs.renameSync(temporary, target);
+        } catch (error) {
+            try { fs.rmSync(temporary, { recursive: true, force: true }); } catch { /* the next try removes it */ }
+            throw error;
+        }
+    }
+
+    /** Points the gateway repository's HEAD where the mirror's points. */
+    async function followMirrorHead(target, mirror) {
+        const head = await options.runGit(["-C", mirror, "symbolic-ref", "HEAD"]).catch(() => "");
+        if (head) await options.runGit(["-C", target, "symbolic-ref", "HEAD", head]);
     }
 
     /** Every branch and tag as the mirror has them, pruned like the mirror; HEAD follows the mirror's. */
@@ -294,8 +326,7 @@ export function createGatewayRemotes(options) {
         const target = gatewayPath(repo);
         if (!fs.existsSync(target)) return;
         await options.runGit(["-C", target, "fetch", "-q", "--prune", mirror, "+refs/heads/*:refs/heads/*", "+refs/tags/*:refs/tags/*"]);
-        const head = await options.runGit(["-C", mirror, "symbolic-ref", "HEAD"]).catch(() => "");
-        if (head) await options.runGit(["-C", target, "symbolic-ref", "HEAD", head]);
+        await followMirrorHead(target, mirror);
     }
 
     /** One ref as the mirror has it now, ahead of the next full sync: a branch the service just fetched. */

@@ -72,9 +72,10 @@
  * Mirror refresh (startRefresh): each mirror is fetched on its own schedule,
  * one interval after its last refresh ended, a few mirrors at once, so a slow
  * mirror never holds back the others. A mirror's full git operations (its
- * refresh, an admin fetch or maintenance, its first mirror) run one at a
- * time. After a refresh, a mirror that is due is maintained: a geometric
- * repack and a commit graph, which never drop an object a clone may borrow.
+ * refresh, an admin fetch or maintenance, its first mirror, its gateway
+ * repository's set-up) run one at a time. After a refresh, a mirror that is
+ * due is maintained: a geometric repack and a commit graph, which never drop
+ * an object a clone may borrow.
  *
  * Run on the pod: node repo-service.mjs (configuration from the environment,
  * see startRepoService() at the end). Tests import createRepoService().
@@ -797,12 +798,13 @@ export function createRepoService(options) {
     /** A full fetch of a mirror from its upstream (mirrorFetchArgs); the caller holds the mirror (withMirror). */
     const fetchMirror = (mirror, { timeoutMs } = {}) => runGit(mirrorFetchArgs(mirror), { env: networkGitEnv(), timeoutMs });
     // Each mirror's full git operations wait for one another: a refresh (its fetch, the syncs
-    // and maintenance after it), an admin fetch or maintenance, the first mirror and an added
-    // repo's fetch. Different mirrors go on at once. Lock order: a gateway branch's lock
-    // (acquireRefLock) may be held while waiting for a mirror, never the reverse; nothing that
-    // holds a mirror waits for a branch lock. The gateway's one-branch fetches into a mirror take
-    // no mirror lock, so a push never waits out a refresh; git's ref locks keep two fetches from
-    // writing one ref at once. repo -> the end of the last operation queued for its mirror.
+    // and maintenance after it), an admin fetch or maintenance, the first mirror, an added
+    // repo's fetch and the set-up of its gateway repository (ensureGateway). Different mirrors
+    // go on at once. Lock order: a gateway branch's lock (acquireRefLock) may be held while
+    // waiting for a mirror, never the reverse; nothing that holds a mirror waits for a branch
+    // lock. The gateway's one-branch fetches into a mirror take no mirror lock, so a push never
+    // waits out a refresh; git's ref locks keep two fetches from writing one ref at once.
+    // repo -> the end of the last operation queued for its mirror.
     const mirrorLocks = new Map();
     /** Runs `fn` once every full git operation queued for the repo's mirror before it has ended. */
     function withMirror(repo, fn) {
@@ -1149,11 +1151,15 @@ export function createRepoService(options) {
     const gatewayActive = () => gatewayAll || Object.values(repos).some(isGateway);
     const gatewayUrl = (repo) => `${publicBase}/git/${repo}.git`;
 
-    /** Makes the mirror and the gateway repository once; a failed attempt is tried again by the next caller. */
+    /**
+     * Makes the mirror and the gateway repository once; a failed attempt is tried again by the next caller.
+     * Setting the gateway repository up (its settings and hook, its refs brought to the mirror's) is one of the
+     * mirror's full git operations (withMirror): a refresh, which syncs those refs too, waits for it.
+     */
     function ensureGateway(repo) {
         let pending = ensuredGateways.get(repo);
         if (!pending) {
-            pending = ensureMirror(repo).then((mirror) => gateways().ensure(repo, mirror));
+            pending = ensureMirror(repo).then((mirror) => withMirror(repo, () => gateways().ensure(repo, mirror)));
             pending.catch(() => { if (ensuredGateways.get(repo) === pending) ensuredGateways.delete(repo); });
             ensuredGateways.set(repo, pending);
         }
@@ -1168,6 +1174,29 @@ export function createRepoService(options) {
             emit("gateway.not_ready", { repo, message: error instanceof ServiceError ? error.message : gitSaid(error) });
             throw new ServiceError(502, "GATEWAY_NOT_READY", "the gateway repository is not ready; try again shortly");
         }
+    }
+
+    // What prepare() left running: the gateway repositories it sets up, then the settling of intents.
+    const backgroundWork = new Set();
+    /** Lets `promise` run on in the background; prepared() and close() wait for it. Its failure is logged already. */
+    const inBackground = (promise) => {
+        const ended = promise.then(() => undefined, () => undefined);
+        backgroundWork.add(ended);
+        ended.then(() => backgroundWork.delete(ended));
+        return ended;
+    };
+
+    /**
+     * Sets a gateway repository up again, as each start does: its settings and hook rewritten, so a change to
+     * either does not stay, and its refs brought to the mirror's, which takes minutes for a large repository on
+     * a network file system. It runs in the background, and each use of the repo waits for it (readyGateway).
+     * A failure is logged (gateway.not_ready), and the repo's next use tries again.
+     */
+    function setUpGateway(repo) {
+        const began = now();
+        const made = !fs.existsSync(gateways().gatewayPath(repo));
+        ensuredGateways.delete(repo);
+        return inBackground(readyGateway(repo).then(() => emit("gateway.ready", { repo, made, durationMs: now() - began })));
     }
 
     const mintPushToken = (binding) => {
@@ -1311,16 +1340,26 @@ export function createRepoService(options) {
             : `"${repo}" left the repo service gateway, and this clone could not be moved back to the repository: restore or recreate the session clone.`);
     }
 
-    /** A push token for a gateway repo, for the holder of a clone credential of that repo. */
-    function issuePushToken(repo, cloneCredential) {
-        if (cloneCredential === undefined || cloneCredential === null || cloneCredential === "") {
-            throw new ServiceError(403, "CLONE_CREDENTIAL_REQUIRED",
-                `"${repo}" pushes through the repo service gateway, which needs the clone's credential: restore or recreate the session clone`);
-        }
-        const clone = cloneByCredential(cloneCredential, repo);
-        if (!clone) {
-            throw new ServiceError(403, "CLONE_CREDENTIAL_INVALID", `the clone credential is not valid for "${repo}": restore or recreate the session clone`);
-        }
+    /**
+     * A push token for a gateway repo, for the holder of a clone credential of that repo, once the repo's
+     * gateway repository is set up: after a start that can take minutes (setUpGateway). The credential is
+     * checked before the wait, and again after it: the clone may have been removed or made again meanwhile.
+     */
+    async function issuePushToken(repo, cloneCredential) {
+        const holder = () => {
+            if (cloneCredential === undefined || cloneCredential === null || cloneCredential === "") {
+                throw new ServiceError(403, "CLONE_CREDENTIAL_REQUIRED",
+                    `"${repo}" pushes through the repo service gateway, which needs the clone's credential: restore or recreate the session clone`);
+            }
+            const clone = cloneByCredential(cloneCredential, repo);
+            if (!clone) {
+                throw new ServiceError(403, "CLONE_CREDENTIAL_INVALID", `the clone credential is not valid for "${repo}": restore or recreate the session clone`);
+            }
+            return clone;
+        };
+        holder();
+        await readyGateway(repo);
+        const clone = holder();
         return { username: "x-clone", password: mintPushToken({ cloneId: clone.cloneId, rootSessionId: clone.record.rootSessionId, repo }) };
     }
 
@@ -3209,11 +3248,15 @@ export function createRepoService(options) {
     }
 
     /**
-     * Mirrors every repo, and makes its sandbox or gateway repository; then
-     * settles the forwards a restart cut short. At start, before the first
-     * clone asks.
+     * Mirrors every repo and makes its sandbox repository. At start, before
+     * the first clone asks. Each gateway repository is set up in the
+     * background (setUpGateway), and once they all have been, the forwards a
+     * restart cut short are settled, in the background too: a large gateway
+     * repository can take minutes, while the service already takes requests,
+     * and each use of a repo waits for its own. prepared() waits for both.
      */
     async function prepare() {
+        const setUps = [];
         await eachRepo("prepare", async (repo, config) => {
             const existed = fs.existsSync(mirrorPath(repo));
             const mirror = await ensureMirror(repo);
@@ -3222,13 +3265,11 @@ export function createRepoService(options) {
                 await sandboxRemotes().ensure(repo, mirror);
                 await sandboxRemotes().syncFromMirror(repo, mirror);
             }
-            if (isGateway(config)) {
-                // Rewrites the hook and settings each start, so a change to either does not stay.
-                const target = await gateways().ensure(repo, mirror);
-                ensuredGateways.set(repo, Promise.resolve(target));
-            }
+            if (isGateway(config)) setUps.push(setUpGateway(repo));
         });
-        await reconcileGatewayIntents();
+        inBackground(Promise.all(setUps).then(() => reconcileGatewayIntents()).catch((error) => {
+            emit("gateway.intent_reconcile_failed", { message: String(error?.message ?? error).slice(0, 500) });
+        }));
     }
 
     /**
@@ -3347,6 +3388,14 @@ export function createRepoService(options) {
     return {
         server,
         prepare,
+        /**
+         * Resolves once the background work prepare() started has ended: the
+         * gateway repositories' set-up, then the settling of the forwards a
+         * restart cut short. Never rejects: failures are logged.
+         */
+        async prepared() {
+            await Promise.all([...backgroundWork]);
+        },
         refresh,
         adoptPreparedRepository,
         beginCredentialRebind,
@@ -3407,6 +3456,8 @@ export function createRepoService(options) {
             server.closeAllConnections?.();
             await new Promise((resolve) => server.close(resolve));
             await hookServer.close();
+            // What prepare() left running in the background runs git in the service's folders: it ends first.
+            await Promise.all([...backgroundWork]);
         },
     };
 }
@@ -3504,7 +3555,8 @@ export function createRepoServiceFromEnv(env, serviceOptions) {
 
 export async function startRepoService(env = process.env, service = createRepoServiceFromEnv(env)) {
     // Mirror and sandbox every repo before taking requests: a first clone
-    // then finds a ready mirror.
+    // then finds a ready mirror. Gateway repositories are set up in the
+    // background (prepare()), and each use of a repo waits for its own.
     await service.prepare();
     const url = await service.listen(Number(env.REPO_SERVICE_PORT || 8080), env.REPO_SERVICE_HOST || "0.0.0.0");
     service.startRefresh(Number(env.REPO_SERVICE_REFRESH_S ?? 300) * 1000);
