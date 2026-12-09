@@ -11,7 +11,9 @@
  *
  * Leases live here, in the service's own state file, never on the export.
  *
- *   POST   /v1/clones        { rootSessionId, repo, sessionId? }   make a session clone
+ *   POST   /v1/clones        { rootSessionId, repo, sessionId?, upstream? }   make a session clone; with
+ *                                                        upstream, a repo not served yet is added first
+ *                                                        (as POST /v1/repos), and the answer names the repo
  *   GET    /v1/clones?rootSessionId=                     list clones, and the removed ones
  *   DELETE /v1/clones        { rootSessionId, repo }     remove one (refused while a lease entry is live)
  *   POST   /v1/clones/restore { rootSessionId, repo, sessionId }  make again a clone that
@@ -57,9 +59,11 @@
  * lists the URL prefixes it may come from (`registerPrefixes`). An added repo
  * is mirrored from its URL with this service's own git credentials, and it
  * always gets a sandbox remote: pushes from its clones never reach the URL.
- * Its agents, skills and instructions are not adopted (a repo's files cannot
- * turn adoption on). Added repos are kept in the state file and served again
- * after a restart; the repos from the configuration win a name clash.
+ * Its agents, skills and instructions are adopted only as the deployment's
+ * `registerAdopt` says (a repo's files cannot turn adoption on). Added repos
+ * are kept in the state file, with what they adopt and their pull request
+ * targets (`registerPrTargets`), and served again after a restart; the repos
+ * from the configuration win a name clash.
  *
  * Idle cleanup (section 5.3): a clone no session has used for `idleCloneMs`
  * (7 days by default) is removed. "Used" means a lease taken or released.
@@ -280,10 +284,16 @@ function withGatewaySettings(config, settings) {
     return normalizedConfig({ ...config, gateway: settings.gateway, prTargets: settings.prTargets });
 }
 
-/** A repo added at run time with other gateway settings: still its upstream, its time of adding and nothing adopted. */
+/** A repo added at run time with other gateway settings: still its upstream, its time of adding and what it adopts. */
 function addedWithGatewaySettings(config, settings) {
     const { gateway: _gateway, prTargets: _prTargets, ...rest } = config;
     return { ...rest, ...(settings.gateway ? { gateway: true } : {}), ...(settings.prTargets ? { prTargets: [...settings.prTargets] } : {}) };
+}
+
+/** What an added repo adopts as a state record keeps it, or null: boolean agents, skills and instructions and nothing else. */
+function adoptRecord(value) {
+    if (!dataFields(value, ADOPT_FIELDS) || Object.values(value).some((flag) => typeof flag !== "boolean")) return null;
+    return Object.fromEntries(ADOPT_FIELDS.map((field) => [field, value[field] === true]));
 }
 
 /** Gateway settings as a state record keeps them, or null: { gateway, prTargets? } and nothing else. */
@@ -314,6 +324,32 @@ export function parseRegisterPrefixes(value) {
     });
 }
 
+/**
+ * What repos added at run time adopt (REPO_SERVICE_REGISTER_ADOPT): a comma
+ * list or an array of agents, skills and instructions, in any letter case.
+ * Returns the ones listed, each once; none means they adopt nothing.
+ */
+export function parseRegisterAdopt(value, setting = "registerAdopt") {
+    const list = Array.isArray(value) ? value : String(value ?? "").split(",");
+    const named = list.map((entry) => String(entry).trim().toLowerCase()).filter(Boolean);
+    const unknown = named.find((entry) => !ADOPT_FIELDS.includes(entry));
+    if (unknown !== undefined) throw new Error(`${setting} may list only agents, skills and instructions, not "${unknown}"`);
+    return ADOPT_FIELDS.filter((field) => named.includes(field));
+}
+
+/**
+ * The pull request targets of repos added at run time in gateway mode
+ * (REPO_SERVICE_REGISTER_PR_TARGETS): only "default-branch", the mirror's
+ * default branch once its first mirror is ready. Returns it, or null when
+ * unset: their pull requests may then target any branch.
+ */
+export function parseRegisterPrTargets(value, setting = "registerPrTargets") {
+    const text = String(value ?? "").trim();
+    if (text === "") return null;
+    if (text.toLowerCase() !== "default-branch") throw new Error(`${setting} must be default-branch (the added repo's own default branch), not "${value}"`);
+    return "default-branch";
+}
+
 /** A repo URL as compared: without user name, trailing "/" or ".git". */
 function repoUrlKey(value) {
     let text = String(value ?? "").trim();
@@ -324,6 +360,15 @@ function repoUrlKey(value) {
         text = url.href;
     } catch { /* a plain path */ }
     return text.replace(/\/+$/, "").replace(/\.git$/, "");
+}
+
+/**
+ * Whether two repo URLs name one repo: as the gateway names repositories
+ * (canonicalRepoUrl) when both are https URLs, otherwise as repoUrlKey.
+ */
+function sameRepoUrl(left, right) {
+    const canonical = [canonicalRepoUrl(left), canonicalRepoUrl(right)];
+    return canonical.every(Boolean) ? canonical[0].key === canonical[1].key : repoUrlKey(left) === repoUrlKey(right);
 }
 
 /** The repo name a URL suggests: its last path segment without ".git". */
@@ -613,6 +658,12 @@ export function removeStaleGitLocks(clonePath) {
  *        intervalMs (default 10 s), up to burst at once (default 3); then 429 RATE_LIMITED
  * @param {string} [options.registerCredentialKey]  the credential reference repos added in
  *        gateway mode get
+ * @param {string[]|string} [options.registerAdopt]  what repos added at run time adopt: agents,
+ *        skills and instructions (comma list or array), kept with each added repo; a repo kept
+ *        without it takes the current setting when it is restored. Without any, they adopt nothing
+ * @param {string} [options.registerPrTargets]  "default-branch": a repo added in gateway mode gets
+ *        its mirror's default branch as its pull request targets (prTargets), kept with it; a repo
+ *        kept without them takes them when it is restored. Without it, any branch
  * @param {number} [options.registerVolumePercent]  gateway-mode adds are refused once the repo
  *        volume is this full (default 80; 100 = never)
  * @param {number} [options.refreshConcurrency]  how many mirrors the background refresh
@@ -684,6 +735,11 @@ export function createRepoService(options) {
     if (!Number.isInteger(registerMax) || registerMax < 0) throw new Error(`registerMax must be a whole number, not "${registerMax}"`);
     const registerWaitMs = options.registerWaitMs ?? DEFAULT_REGISTER_WAIT_MS;
     const registerTimeoutMs = options.registerTimeoutMs ?? DEFAULT_REGISTER_TIMEOUT_MS;
+    const adoptedAtRegister = parseRegisterAdopt(options.registerAdopt);
+    // What a repo added at run time adopts, or null: nothing, like a configured repo without adopt.
+    const registerAdopt = adoptedAtRegister.length > 0
+        ? Object.fromEntries(ADOPT_FIELDS.map((field) => [field, adoptedAtRegister.includes(field)])) : null;
+    const registerPrTargets = parseRegisterPrTargets(options.registerPrTargets);
     const checkoutWorkers = options.checkoutWorkers ?? DEFAULT_CHECKOUT_WORKERS;
     if (!Number.isInteger(checkoutWorkers) || checkoutWorkers < 1) throw new Error(`checkoutWorkers must be a whole number from 1, not "${checkoutWorkers}"`);
     const refreshConcurrency = options.refreshConcurrency ?? DEFAULT_REFRESH_CONCURRENCY;
@@ -711,6 +767,11 @@ export function createRepoService(options) {
     // Gateway settings changes begun and not yet committed or aborted
     // (name -> { from, to }, each { gateway, prTargets? }); a restart settles them too.
     const pendingGatewayChanges = new Map();
+    // Added repos restored without pull request targets while registerPrTargets is set: each takes
+    // its mirror's default branch once that can be read (settlePrTargets).
+    const pendingPrTargets = new Set();
+    // Set when a restored added repo takes registerAdopt or registerPrTargets: prepare() then saves them with its record.
+    let tookSettings = false;
     let settledAtStart = false;
     const registerFailures = new Map();
     const entryTtlMs = options.entryTtlMs ?? DEFAULT_ENTRY_TTL_MS;
@@ -991,6 +1052,13 @@ export function createRepoService(options) {
                 emit("repo.registered_skipped", { repo: name, message: `an added repo needs publicUrl for its ${realRemote ? "gateway" : "sandbox"} remote` });
                 continue;
             }
+            // What it adopts, as kept with it; a record kept without (an add from before registerAdopt was set) takes the setting.
+            const adopt = record.adopt === undefined ? registerAdopt : adoptRecord(record.adopt);
+            if (!adopt && record.adopt !== undefined) {
+                emit("repo.registered_skipped", { repo: name, message: "invalid adopt record" });
+                continue;
+            }
+            if (record.adopt === undefined && adopt) tookSettings = true;
             if (realRemote) {
                 // On the gateway it stays a gateway repo, whatever the switch says now; off it, it uses its upstream.
                 let config;
@@ -1007,11 +1075,17 @@ export function createRepoService(options) {
                     remote: record.upstream, upstream: record.upstream, sandbox: false, ...(record.gateway ? { gateway: true } : {}),
                     ...(record.credentialKey !== undefined ? { credentialKey: record.credentialKey } : {}),
                     ...(config.prTargets ? { prTargets: config.prTargets } : {}),
+                    ...(adopt ? { adopt: { ...adopt } } : {}),
                     registeredAt: record.registeredAt ?? now(),
                 };
+                // Kept without pull request targets: registerPrTargets, once the mirror's default branch can be read.
+                if (!config.prTargets && registerPrTargets) pendingPrTargets.add(name);
                 continue;
             }
-            repos[name] = { upstream: record.upstream, sandbox: true, remote: `${publicBase}/git/${name}.git`, registeredAt: record.registeredAt ?? now() };
+            repos[name] = {
+                upstream: record.upstream, sandbox: true, remote: `${publicBase}/git/${name}.git`,
+                ...(adopt ? { adopt: { ...adopt } } : {}), registeredAt: record.registeredAt ?? now(),
+            };
         }
         const invalid = (what) => new ServiceError(500, "STATE_INVALID", `invalid ${what} record`);
         const text = (value) => typeof value === "string" && value.length > 0 && value.length <= 4096;
@@ -1051,6 +1125,8 @@ export function createRepoService(options) {
     const registeredRecord = (config) => ({
         upstream: config.upstream,
         registeredAt: config.registeredAt,
+        // What it adopts (registerAdopt); a record kept without it takes the setting at the next start.
+        ...(config.adopt ? { adopt: { ...config.adopt } } : {}),
         // Added in gateway mode (a real upstream, never a sandbox): on the gateway or, after a settings change, off it.
         ...(!config.sandbox ? {
             gateway: config.gateway === true,
@@ -2186,6 +2262,8 @@ export function createRepoService(options) {
         if (saved) trustedRepositories.set(name, trusted.get(name));
         pendingGatewayChanges.delete(name);
         repos[name] = next;
+        // The change names the targets now; a default branch still to be read for them (settlePrTargets) is not.
+        pendingPrTargets.delete(name);
         // The gateway repository is set up again at its next use; a repo leaving
         // the gateway takes its push tokens with it.
         ensuredGateways.delete(name);
@@ -2659,17 +2737,8 @@ export function createRepoService(options) {
         return `${base}-${createHash("sha256").update(canonicalRepoUrl(href)?.key ?? href).digest("hex").slice(0, 8)}`;
     }
 
-    /**
-     * Adds a repo (POST /v1/repos, or a gateway's first use). Returns
-     * { answer } when the repo is already served, else { repo, upstream,
-     * done }: `done` settles when the mirror and the repo's remote are ready
-     * and the repo is served. With the gateway on, the repo pushes through
-     * the gateway; otherwise it gets a sandbox remote.
-     */
-    function registerRepo({ upstream, name }, { firstUse = false } = {}) {
-        if (registerPrefixes.length === 0) {
-            throw new ServiceError(403, "REGISTER_DISABLED", "adding repos is off here: only the deployment's repos are served");
-        }
+    /** A URL a repo may be added from, as the service keeps it: no password, query or fragment, and no user name. */
+    function registerUrl(upstream) {
         let url;
         try { url = new URL(String(upstream ?? "").trim()); } catch {
             throw new ServiceError(400, "BAD_REQUEST", "upstream must be the repo's clone URL, for example https://github.com/<owner>/<repo>.git");
@@ -2678,7 +2747,23 @@ export function createRepoService(options) {
         if (url.search || url.hash) throw new ServiceError(400, "BAD_REQUEST", "the URL must not have a query or a fragment");
         // Azure DevOps clone URLs carry the organization as user name; it is not a credential.
         url.username = "";
-        const href = url.href;
+        return url.href;
+    }
+
+    /**
+     * Adds a repo (POST /v1/repos, a clone of a repo not served yet, or a
+     * gateway's first use). Returns { answer } when the repo is already
+     * served, else { repo, upstream, done }: `done` settles when the mirror
+     * and the repo's remote are ready and the repo is served. With the
+     * gateway on, the repo pushes through the gateway; otherwise it gets a
+     * sandbox remote. It adopts what registerAdopt lists, and in gateway mode
+     * registerPrTargets gives it its pull request targets.
+     */
+    function registerRepo({ upstream, name }, { firstUse = false } = {}) {
+        if (registerPrefixes.length === 0) {
+            throw new ServiceError(403, "REGISTER_DISABLED", "adding repos is off here: only the deployment's repos are served");
+        }
+        const href = registerUrl(upstream);
         // Azure DevOps names ignore case; a submodule's URL may spell them differently.
         const allowed = (prefix) => href.startsWith(prefix)
             || (firstUse && href.toLowerCase().startsWith("https://dev.azure.com/") && href.toLowerCase().startsWith(prefix.toLowerCase()));
@@ -2714,9 +2799,13 @@ export function createRepoService(options) {
             ? {
                 remote: href, upstream: href, sandbox: false, gateway: true,
                 ...(options.registerCredentialKey !== undefined ? { credentialKey: options.registerCredentialKey } : {}),
+                ...(registerAdopt ? { adopt: { ...registerAdopt } } : {}),
                 registeredAt: now(),
             }
-            : { upstream: href, sandbox: true, remote: `${publicBase}/git/${repo}.git`, registeredAt: now() };
+            : {
+                upstream: href, sandbox: true, remote: `${publicBase}/git/${repo}.git`,
+                ...(registerAdopt ? { adopt: { ...registerAdopt } } : {}), registeredAt: now(),
+            };
         const done = (async () => {
             const mirror = mirrorPath(repo);
             const remoteDir = gatewayAdd ? gateways().gatewayPath(repo) : sandboxRemotes().sandboxPath(repo);
@@ -2737,6 +2826,11 @@ export function createRepoService(options) {
                 } else {
                     madeMirror = true;
                     await ensureMirror(repo, config, { timeoutMs: registerTimeoutMs });
+                }
+                if (gatewayAdd && registerPrTargets) {
+                    const branch = await defaultBranch(repo).catch(() => null);
+                    if (!branch) throw new ServiceError(409, "REPO_NO_DEFAULT_BRANCH", `${href} has no default branch for its pull requests to target`);
+                    config.prTargets = [branch];
                 }
                 madeRemote = !fs.existsSync(remoteDir);
                 if (gatewayAdd) {
@@ -2768,6 +2862,64 @@ export function createRepoService(options) {
             },
         ).finally(() => registering.delete(repo));
         return { repo, upstream: href, done };
+    }
+
+    /**
+     * Waits up to registerWaitMs for the add of `repo` (`done`) and returns
+     * the name; a failed add rejects. A first mirror that takes longer is
+     * REPO_PREPARING, and asking again joins the same add.
+     */
+    async function addedInTime(repo, done) {
+        let timer;
+        const settled = await Promise.race([
+            done.then(() => true),
+            new Promise((resolve) => { timer = setTimeout(() => resolve(false), registerWaitMs); timer.unref?.(); }),
+        ]).finally(() => clearTimeout(timer));
+        if (!settled) throw new ServiceError(409, "REPO_PREPARING", `"${repo}" is being mirrored; retry shortly`);
+        return repo;
+    }
+
+    /**
+     * The repo POST /v1/clones clones when it names an upstream: `repo` when
+     * that serves the URL; the repo that serves the URL under another name;
+     * else `repo` added from the URL as POST /v1/repos adds it (registerRepo:
+     * its prefixes, cap and joining of an add in progress), once its first
+     * mirror is ready. A `repo` served or being added from another URL is a
+     * conflict, and nothing is added.
+     */
+    async function repoToClone(repo, upstream) {
+        if (typeof repo !== "string" || !SEGMENT.test(repo)) {
+            throw new ServiceError(400, "BAD_REQUEST", "repo must be a repo name: letters, digits, \".\", \"_\" and \"-\"");
+        }
+        const href = registerUrl(upstream);
+        const servesUrl = (config) => [config?.remote, config?.upstream].some((value) => value !== undefined && sameRepoUrl(value, href));
+        const conflict = (message) => new ServiceError(409, "REPO_CONFLICT", `${message}, not ${href}; pass another name`);
+        if (Object.hasOwn(repos, repo)) {
+            if (servesUrl(repos[repo])) return repo;
+            throw conflict(`repo "${repo}" is served from ${describeRepo(repo, repos[repo]).upstream}`);
+        }
+        const served = Object.entries(repos).find(([, config]) => servesUrl(config));
+        if (served) return served[0];
+        const pending = registering.get(repo);
+        if (pending && !sameRepoUrl(pending.upstream, href)) throw conflict(`repo "${repo}" is being added from ${pending.upstream}`);
+        const adding = pending ? [repo, pending] : [...registering].find(([, entry]) => sameRepoUrl(entry.upstream, href));
+        if (adding) return addedInTime(adding[0], adding[1].done);
+        const started = registerRepo({ upstream, name: repo });
+        return started.answer ? started.answer.repo : addedInTime(started.repo, started.done);
+    }
+
+    /**
+     * An added repo restored without pull request targets while
+     * registerPrTargets is set takes its mirror's default branch: at
+     * prepare(), or at its next pull request when it could not be read then.
+     * A gateway settings change committed meanwhile wins. Returns whether it
+     * took them; the caller saves them.
+     */
+    async function settlePrTargets(repo) {
+        const branch = await defaultBranch(repo);
+        if (!pendingPrTargets.delete(repo)) return false;
+        repos[repo] = { ...repos[repo], prTargets: [branch] };
+        return true;
     }
 
     const handlers = {
@@ -2804,8 +2956,11 @@ export function createRepoService(options) {
             return { ...outcome.value, status: "added" };
         },
 
-        async "POST /v1/clones"({ rootSessionId, repo, sessionId }) {
+        async "POST /v1/clones"({ rootSessionId, repo, sessionId, upstream }) {
             if (!SEGMENT.test(String(rootSessionId || ""))) throw new ServiceError(400, "BAD_REQUEST", "rootSessionId is required");
+            const withUpstream = upstream !== undefined && upstream !== null && upstream !== "";
+            // A repo not served yet is added from upstream first; the answer then names the repo cloned.
+            if (withUpstream) repo = await repoToClone(repo, upstream);
             repoConfig(repo);
             const checkout = checkoutFolder(rootSessionId, repo);
             const made = await exclusive(checkout, "make", async () => {
@@ -2820,6 +2975,7 @@ export function createRepoService(options) {
                 return { created: true, ...(record.previous ? { previous: record.previous.removal } : {}) };
             });
             return {
+                ...(withUpstream ? { repo } : {}),
                 workspace: { root: rootName, folder: checkout },
                 path: path.join(root, checkout),
                 ...made,
@@ -3044,15 +3200,7 @@ export function createRepoService(options) {
             const absolute = submoduleUrl(entry.url, repos[parent.record.repo]);
             const identity = absolute ? canonicalRepoUrl(absolute) : null;
             let resolved = identity ? resolveRepository(identity, { start: true }) : null;
-            if (resolved?.preparing) {
-                let timer;
-                const settled = await Promise.race([
-                    resolved.done.then(() => true),
-                    new Promise((resolve) => { timer = setTimeout(() => resolve(false), registerWaitMs); timer.unref?.(); }),
-                ]).finally(() => clearTimeout(timer));
-                if (!settled) throw new ServiceError(409, "REPO_PREPARING", `"${resolved.preparing}" is being mirrored; retry shortly`);
-                resolved = { repo: resolved.preparing };
-            }
+            if (resolved?.preparing) resolved = { repo: await addedInTime(resolved.preparing, resolved.done) };
             if (!resolved || !isGateway(repos[resolved.repo])) {
                 throw new ServiceError(404, "SUBMODULE_NOT_SERVED", `${entry.url} is not a repository this gateway serves`);
             }
@@ -3133,10 +3281,18 @@ export function createRepoService(options) {
             const fields = ["cloneCredential", "sourceRef", "targetRef", "title", "description", "isDraft", "autoComplete", "workItemIds", "requestedBy"];
             if (!dataFields(body, fields)) throw new ServiceError(400, "BAD_REQUEST", `a pull request takes only ${fields.join(", ")}`);
             const clone = cloneByCredential(body.cloneCredential);
-            const config = clone ? repos[clone.record.repo] : undefined;
+            let config = clone ? repos[clone.record.repo] : undefined;
             if (!clone || !isGateway(config)) throw new ServiceError(403, "CLONE_CREDENTIAL_INVALID", "pull requests need the credential of a gateway clone");
             if (!options.createPullRequest) throw new ServiceError(403, "PULL_REQUESTS_DISABLED", "this repo service opens no pull requests");
             const repo = clone.record.repo;
+            if (pendingPrTargets.has(repo)) {
+                // Its targets are its default branch, which prepare() could not read: without them, no pull request.
+                const took = await settlePrTargets(repo).catch(() => {
+                    throw new ServiceError(409, "REPO_NO_DEFAULT_BRANCH", "the repo's default branch, which its pull requests target, cannot be read now; try again shortly");
+                });
+                if (took) persist();
+                config = repos[repo];
+            }
             const bad = (message) => new ServiceError(400, "BAD_REQUEST", message);
             const source = branchName(body.sourceRef);
             if (!source) throw bad("sourceRef must be a branch, for example refs/heads/agent/topic");
@@ -3266,7 +3422,13 @@ export function createRepoService(options) {
                 await sandboxRemotes().syncFromMirror(repo, mirror);
             }
             if (isGateway(config)) setUps.push(setUpGateway(repo));
+            // Restored without pull request targets: registerPrTargets, now that the mirror's HEAD follows the upstream's.
+            if (pendingPrTargets.has(repo) && await settlePrTargets(repo)) tookSettings = true;
         });
+        if (tookSettings) {
+            tookSettings = false;
+            persist();
+        }
         inBackground(Promise.all(setUps).then(() => reconcileGatewayIntents()).catch((error) => {
             emit("gateway.intent_reconcile_failed", { message: String(error?.message ?? error).slice(0, 500) });
         }));
@@ -3410,7 +3572,7 @@ export function createRepoService(options) {
         getRepositoryCatalog() {
             return Object.fromEntries(Object.entries(repos).map(([name, config]) => [name, normalizedConfig(config)]));
         },
-        /** The repos added at run time (POST /v1/repos or a gateway's first use), sorted: no deployment catalog names them. */
+        /** The repos added at run time (POST /v1/repos, a first clone or a gateway's first use), sorted: no deployment catalog names them. */
         getAddedRepositories() {
             return Object.entries(repos).filter(([, config]) => config?.registeredAt !== undefined).map(([name]) => name).sort();
         },
@@ -3505,6 +3667,10 @@ export function createRepoService(options) {
  *   REPO_SERVICE_REGISTER_CREDENTIAL_KEY  the credential reference repos added in gateway mode get
  *   REPO_SERVICE_REGISTER_VOLUME_PERCENT  gateway-mode adds stop once the repo volume is this full
  *                            (default 80; 100 = never)
+ *   REPO_SERVICE_REGISTER_ADOPT     comma list of what repos added at run time adopt: agents, skills,
+ *                            instructions (default: nothing); kept with each added repo
+ *   REPO_SERVICE_REGISTER_PR_TARGETS  default-branch: a repo added in gateway mode takes pull requests
+ *                            into its default branch only (default: into any branch); kept with it
  * Token minting, the gateway's forwardPush and createPullRequest, and the
  * worker registry are deployment-specific; wire them in a wrapper that
  * calls createRepoService() with mintToken, forwardPush, createPullRequest
@@ -3549,6 +3715,8 @@ export function createRepoServiceFromEnv(env, serviceOptions) {
         upstreamTokens: onOffFromEnv(env.REPO_SERVICE_UPSTREAM_TOKENS, "REPO_SERVICE_UPSTREAM_TOKENS", true),
         registerCredentialKey: env.REPO_SERVICE_REGISTER_CREDENTIAL_KEY || undefined,
         registerVolumePercent: env.REPO_SERVICE_REGISTER_VOLUME_PERCENT ? Number(env.REPO_SERVICE_REGISTER_VOLUME_PERCENT) : undefined,
+        registerAdopt: env.REPO_SERVICE_REGISTER_ADOPT ? parseRegisterAdopt(env.REPO_SERVICE_REGISTER_ADOPT, "REPO_SERVICE_REGISTER_ADOPT") : undefined,
+        registerPrTargets: parseRegisterPrTargets(env.REPO_SERVICE_REGISTER_PR_TARGETS, "REPO_SERVICE_REGISTER_PR_TARGETS") ?? undefined,
         refreshConcurrency: env.REPO_SERVICE_REFRESH_CONCURRENCY ? Number(env.REPO_SERVICE_REFRESH_CONCURRENCY) : undefined,
         maintenance: onOffFromEnv(env.REPO_SERVICE_MAINTENANCE, "REPO_SERVICE_MAINTENANCE", true),
         maintenancePacks: env.REPO_SERVICE_MAINTENANCE_PACKS ? Number(env.REPO_SERVICE_MAINTENANCE_PACKS) : undefined,

@@ -127,6 +127,12 @@ REPO_SERVICE_REGISTER_CREDENTIAL_KEY=shared optional: the credential reference r
                                             gateway mode get
 REPO_SERVICE_REGISTER_VOLUME_PERCENT=80     optional: gateway-mode adds stop once the repo volume
                                             is this full (100 = never)
+REPO_SERVICE_REGISTER_ADOPT=agents,skills,instructions   optional: what repos added at run time
+                                            adopt (comma list; unset = nothing; see Adding repos
+                                            at run time)
+REPO_SERVICE_REGISTER_PR_TARGETS=default-branch   optional: pull requests from the clones of a repo
+                                            added in gateway mode target only its default branch
+                                            (unset = any branch)
 ```
 
 A repo with `remote` instead of `sandbox` uses its real remote, and the
@@ -220,8 +226,9 @@ alias containing defensive configs: `remote`, `upstream`, `sandbox`,
 the HTTP list does not expose credential references. Existing configured
 repos need not have a credential reference.
 `service.getAddedRepositories()` returns the sorted names of the repos added
-at run time (`POST /v1/repos` or a gateway's first use), which an embedding
-application's own catalog doesn't name; `GET /v1/repos` marks them `added`.
+at run time (`POST /v1/repos`, a first clone or a gateway's first use), which
+an embedding application's own catalog doesn't name; `GET /v1/repos` marks
+them `added`.
 
 A token callback receives `{ repo, url, config }`, with a defensive current
 config, so it can resolve a credential reference at request time instead of
@@ -293,8 +300,10 @@ reference, and `STATE_CONFLICT` (409).
 
 With `REPO_SERVICE_REGISTER_PREFIXES` set, an agent (or anyone who reaches the
 service's port) can serve one more repo: `add_repo({ url })`, which calls
-`POST /v1/repos { upstream, name? }`. `list_repos` (`GET /v1/repos`) shows the
-served repos, the ones being added, the failed adds and the allowed prefixes.
+`POST /v1/repos { upstream, name? }`, or a clone of a repo not served yet,
+`create_session_clone({ repo, url })` (below). `list_repos` (`GET /v1/repos`)
+shows the served repos, the ones being added, the failed adds and the allowed
+prefixes.
 
 - The URL must start with one of the prefixes. Each prefix ends with `/`, so
   `https://github.com/acme/` does not let `https://github.com/acme-other/` in.
@@ -307,18 +316,48 @@ served repos, the ones being added, the failed adds and the allowed prefixes.
 - An added repo gets a sandbox remote, so pushes from its clones never reach
   the URL. With the [push gateway](#the-push-gateway-opt-in) on for every
   repo (`REPO_SERVICE_GATEWAY=on`) it is a gateway repo instead, whose
-  gateway settings can change later like a configured repo's. Nothing is
-  adopted: its agents, skills and instructions are not loaded, whatever its
-  files say.
+  gateway settings can change later like a configured repo's. It adopts what
+  `REPO_SERVICE_REGISTER_ADOPT` lists (`agents`, `skills`, `instructions`,
+  comma-separated; [what `adopt` does](#what-adopt-does)) and nothing else:
+  without the setting its agents, skills and instructions are not loaded,
+  whatever its files say.
 - The call waits up to two minutes for the first mirror, then answers
   `status: "mirroring"` and goes on in the background; the same call again
   waits for it. A clone of the repo is refused with `REPO_PREPARING` until
   then. A failed first mirror is removed and listed under `failed`.
 - Added repos are kept in the state file and served again after a restart,
-  even with adding turned off later. The configured repos win a name clash.
+  even with adding turned off later, with what they adopt and their pull
+  request targets (`REPO_SERVICE_REGISTER_PR_TARGETS`, in
+  [gateway mode](#submodules-and-first-use)): a later change of either
+  setting leaves them as they were added. A record kept without them, such as
+  one added before they were set, takes the current settings when the service
+  starts, and keeps them from then on. The configured repos win a name clash.
   There is no route to remove one: clones borrow the mirror's objects. To
   remove one, stop the service, delete it from `registeredRepos` in the state
   file and remove its mirror and sandbox after its clones are gone.
+
+`create_session_clone({ repo, url })` adds a repo on its first clone: it
+calls `POST /v1/clones { rootSessionId, repo, upstream }`, which answers with
+the clone's workspace record and `repo`, the name of the repo cloned. Without
+`url` (`upstream`) the tool and the endpoint work exactly as before. The first
+row that fits decides:
+
+| The call | Answer |
+|---|---|
+| `repo` is served from `upstream` | Its clone, as without `upstream` |
+| `repo` is served from another URL | `409 REPO_CONFLICT`; nothing is added |
+| `upstream` is served under another name | That repo's clone; the answer's `repo` names it, and nothing is added |
+| `repo` is being added from another URL | `409 REPO_CONFLICT`; nothing is added |
+| `repo` or `upstream` is being added | That add is joined, and the clone follows once its first mirror is ready |
+| Anything else | `repo` is added from `upstream` as `add_repo` adds it (`{ upstream, name: repo }`: under the prefixes only, else `403 REGISTER_NOT_ALLOWED`, or `403 REGISTER_DISABLED` with adding off; within `REPO_SERVICE_REGISTER_MAX`), and the clone follows once its first mirror is ready |
+
+A first mirror that takes longer than two minutes answers `409 REPO_PREPARING`
+(`"<repo>" is being mirrored; retry shortly`), and the same call again waits
+for that add; a failed one answers as `add_repo` does. An `https` URL names a
+repo as the gateway names repositories (`.git`, a trailing `/` and a user name
+aside; [Submodules and first use](#submodules-and-first-use) lists the forms
+that name one repository), any other URL as `add_repo` compares it. The tool
+waits up to three minutes with `url`.
 
 Attacher (`attacher.mjs`):
 
@@ -636,16 +675,26 @@ parent's HEAD; when it cannot (no such directory, a link, or a name with
 `..` or `\`), only the record goes. A child whose repo is still a gateway
 repo stays as it is, also when its parent's repo leaves.
 
-A repo added in gateway mode, by `POST /v1/repos` or on first use, gets the
-credential reference `REPO_SERVICE_REGISTER_CREDENTIAL_KEY` and the gateway,
-kept in the state file and restored after a restart, also with the gateway
-or adding turned off later. It gets no `prTargets`, so its pull requests may
-target any branch it has; a record written with them before keeps them. A
+A repo added in gateway mode, by `POST /v1/repos`, a first clone or a first
+use, gets the credential reference `REPO_SERVICE_REGISTER_CREDENTIAL_KEY` and
+the gateway, kept in the state file and restored after a restart, also with
+the gateway or adding turned off later. Without
+`REPO_SERVICE_REGISTER_PR_TARGETS` it gets no `prTargets`, so its pull
+requests may target any branch it has. With
+`REPO_SERVICE_REGISTER_PR_TARGETS=default-branch` (the only value) its
+`prTargets` are its default branch, as its first mirror names it; a repository
+with no default branch yet, such as an empty one, is not added
+(`409 REPO_NO_DEFAULT_BRANCH`). A record kept without `prTargets` takes its
+mirror's default branch when the service starts; while that cannot be read,
+its clones' pull requests are refused with `409 REPO_NO_DEFAULT_BRANCH`. A
+record written with `prTargets` keeps them. A
 [gateway settings change](#changing-a-repos-gateway-settings) can set or
 change its `prTargets` or take it off the gateway; its record keeps that as
 well (`gateway: false` off the gateway), and off the gateway it is restored
 as a real remote, its upstream, that gets upstream tokens, never as a
-sandbox.
+sandbox. A change that removes an added repo's `prTargets` lasts until the
+next start while `REPO_SERVICE_REGISTER_PR_TARGETS` is set: its record is
+then one kept without them.
 `REPO_SERVICE_REGISTER_MAX` bounds adds as before, and gateway-mode adds are
 refused once the repo volume is `REPO_SERVICE_REGISTER_VOLUME_PERCENT` full
 (80 by default).
@@ -749,7 +798,8 @@ keep the pod's own credentials away from that uid too:
 
 ## What `adopt` does
 
-`adopt` is set per repo, in `REPO_SERVICE_REPOS`, by the deployment. A file in
+`adopt` is set per repo, in `REPO_SERVICE_REPOS`, by the deployment, and for
+the repos added at run time by `REPO_SERVICE_REGISTER_ADOPT`. A file in
 the repo cannot turn it on. The service returns it with every lease, the
 provider hands it to PilotSwarm, and PilotSwarm then adopts the repo's
 `.github/agents`, `.github/skills` and instruction files (`AGENTS.md` and the
@@ -824,6 +874,10 @@ In a clone of a [push gateway](#the-push-gateway-opt-in) repo, step 4
 reaches the repository itself, to any branch but the protected ones, and
 `repo-branch.mjs` fetches a branch someone else pushed and opens pull
 requests ([A session's helper](#a-sessions-helper-repo-branch)).
+
+A repo the service does not serve yet: in step 1,
+`create_session_clone({ repo, url })` adds it first where adding is on
+([Adding repos at run time](#adding-repos-at-run-time)).
 
 Add the shared folder next to the clone, as an extra folder (section 4.10).
 With `PS_DEFAULT_EXTRAS=shared` (the release stamp) every session has it
@@ -1068,8 +1122,13 @@ the push gateway on also needs its
   idle pass and the settling of gateway intents, one pass at a time, and each
   mirror's refresh schedule (a slow mirror holds one slot, never twice at once,
   due one interval after its refresh ended, at most `refreshConcurrency` at once).
-- `test/unit/repo-workspaces-phase3.test.mjs`: the sandbox remote, clones made
-  as another uid than the mirror's owner, the attacher, the plain-root provider.
+- `test/unit/repo-workspaces-phase3.test.mjs`: the sandbox remote, adding
+  repos at run time (`add_repo`, and a first clone with a `url`: the add and
+  its wait, `REPO_PREPARING`, `REPO_CONFLICT`, `REGISTER_NOT_ALLOWED`, a URL
+  served under another name), what added repos adopt and their pull request
+  targets (kept, restored, and taken by a record kept without them), clones
+  made as another uid than the mirror's owner, the attacher, the plain-root
+  provider.
 - `test/unit/repo-workspaces-managed.test.mjs`: managed NFS layout checks,
   exclusive writer admission and private sandbox storage (local fixtures only).
 - `test/unit/repo-workspaces-credential-rebind.test.mjs`: moving a repository to
