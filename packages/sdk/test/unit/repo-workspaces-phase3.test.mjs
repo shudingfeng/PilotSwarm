@@ -11,7 +11,7 @@ import net from "node:net";
 import os from "node:os";
 import path from "node:path";
 import { pathToFileURL } from "node:url";
-import { createRepoService } from "../../examples/repo-workspaces/repo-service.mjs";
+import { createRepoService, createRepoServiceFromEnv } from "../../examples/repo-workspaces/repo-service.mjs";
 import { SANDBOX_PRE_RECEIVE_MESSAGES } from "../../examples/repo-workspaces/sandbox-remote.mjs";
 import { callAttacher, createAttacher, DEFAULT_MOUNT_OPTIONS, isMountedAt, mountAtStart, parseAttacherRoots } from "../../examples/repo-workspaces/attacher.mjs";
 import { createPlainRootProvider } from "../../examples/repo-workspaces/provider.mjs";
@@ -304,6 +304,254 @@ describe("adding a repo at run time (POST /v1/repos)", () => {
         const made = await call("POST", "/v1/clones", { rootSessionId: "tree-3", repo: "app" });
         assert.equal(made.status, 200, JSON.stringify(made.body));
         assert.equal(await git(["-C", made.body.path, "remote", "get-url", "origin"]), `${base}/git/app.git`);
+    });
+});
+
+/** Clone URLs under this prefix name bare repos in a local folder (git's url.<base>.insteadOf, for the service's git only). */
+const TEAM = "https://git.example.com/team/";
+
+async function eventually(check, timeoutMs = 30_000) {
+    const deadline = Date.now() + timeoutMs;
+    while (!(await check())) {
+        if (Date.now() > deadline) throw new Error("timed out waiting");
+        await new Promise((resolve) => setTimeout(resolve, 20));
+    }
+}
+
+/**
+ * A repo service with registerPrefixes TEAM, (re)started with other options
+ * by start(); upstream(name) makes the bare repo url(name) names. While
+ * hold(name) is not released, that repo's first mirror waits; while
+ * `failHeadOf` names a repo, reading its mirror's default branch fails.
+ */
+async function teamService() {
+    const fixture = await createGitFixture();
+    const [root, stateDir, upstreams] = ["root", "state", "up"]
+        .map((name) => fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), `ps-team-${name}-`))));
+    const stateFile = path.join(stateDir, "state.json");
+    const rewrite = { GIT_CONFIG_COUNT: "1", GIT_CONFIG_KEY_0: `url.${pathToFileURL(upstreams).href}/.insteadOf`, GIT_CONFIG_VALUE_0: TEAM };
+    const team = {
+        fixture, root, events: [], service: null, base: null, held: null, failHeadOf: null,
+        url: (name) => `${TEAM}${name}.git`,
+        saved: () => JSON.parse(fs.readFileSync(stateFile, "utf8")).registeredRepos,
+        mirrored: (name) => fs.existsSync(path.join(root, "repos", `${name}.git`)),
+    };
+    const names = (args, name) => Boolean(name) && args.some((arg) => String(arg).endsWith(`${name}.git`));
+    const runGit = async (args) => {
+        if (names(args, team.held?.name) && args.includes("fetch")) await team.held.promise;
+        if (names(args, team.failHeadOf) && args.includes("symbolic-ref") && args.includes("-q")) throw new Error("HEAD cannot be read now");
+        return git(args, { env: rewrite });
+    };
+    team.upstream = async (name, { head } = {}) => {
+        const target = path.join(upstreams, `${name}.git`);
+        await git(["clone", "-q", "--bare", fixture.remote, target]);
+        if (head) {
+            await git(["-C", target, "branch", "-m", "main", head]);
+            await git(["-C", target, "symbolic-ref", "HEAD", `refs/heads/${head}`]);
+        }
+    };
+    team.emptyUpstream = (name) => git(["init", "-q", "--bare", path.join(upstreams, `${name}.git`)]);
+    team.hold = (name) => {
+        let release;
+        const promise = new Promise((resolve) => { release = resolve; });
+        team.held = { name, promise, release: () => { team.held = null; release(); } };
+        return team.held;
+    };
+    team.start = async (options = {}) => {
+        await team.service?.close();
+        const port = await freePort();
+        team.base = `http://127.0.0.1:${port}`;
+        team.service = createRepoService({
+            root, rootName: "a", publicUrl: team.base, stateFile, registerPrefixes: TEAM, registerWaitMs: 60_000,
+            runGit, log: (entry) => team.events.push(entry), ...options,
+        });
+        await team.service.prepare();
+        await team.service.listen(port);
+        await team.service.prepared();
+    };
+    team.call = async (method, pathname, body) => {
+        const response = await fetch(new URL(pathname, team.base), { method, headers: { "content-type": "application/json" }, body: body && JSON.stringify(body) });
+        return { status: response.status, body: await response.json() };
+    };
+    team.close = async () => {
+        team.held?.release();
+        await team.service?.close();
+        await fixture.cleanup();
+        for (const dir of [root, stateDir, upstreams]) fs.rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
+    };
+    return team;
+}
+
+describe("adding a repo on its first clone (POST /v1/clones with upstream)", () => {
+    let team;
+    const clone = (tree, repo, upstream) => team.call("POST", "/v1/clones", { rootSessionId: tree, repo, ...(upstream ? { upstream } : {}) });
+    const listed = async () => (await team.call("GET", "/v1/repos")).body;
+    before(async () => {
+        team = await teamService();
+        for (const name of ["app", "tooled", "slow"]) await team.upstream(name);
+        await team.start();
+    });
+    after(async () => { await team?.close(); });
+
+    it("adds a repo not served yet from a URL under the prefixes, waits for its first mirror, then clones it", async () => {
+        const held = team.hold("app");
+        const making = clone("tree-1", "app", team.url("app"));
+        await eventually(async () => (await listed()).adding.some((entry) => entry.repo === "app"));
+        let timer;
+        const early = await Promise.race([making, new Promise((resolve) => { timer = setTimeout(() => resolve("waiting"), 200); })])
+            .finally(() => clearTimeout(timer));
+        assert.equal(early, "waiting", "the clone waits for the first mirror");
+        held.release();
+        const made = await making;
+        assert.equal(made.status, 200, JSON.stringify(made.body));
+        assert.deepEqual([made.body.repo, made.body.workspace, made.body.created], ["app", { root: "a", folder: "sessions/tree-1/app" }, true]);
+        assert.equal(await git(["-C", made.body.path, "rev-parse", "HEAD"]), await git(["-C", team.fixture.remote, "rev-parse", "refs/heads/main"]));
+        assert.deepEqual((await listed()).repos.map((repo) => [repo.repo, repo.upstream, repo.added]), [["app", team.url("app"), true]]);
+    });
+
+    it("refuses a URL outside the prefixes with REGISTER_NOT_ALLOWED, and adds nothing", async () => {
+        const outside = await clone("tree-2", "elsewhere", "https://git.example.com/other/elsewhere.git");
+        assert.deepEqual([outside.status, outside.body.error.code], [403, "REGISTER_NOT_ALLOWED"]);
+        const now = await listed();
+        assert.deepEqual([now.repos.map((repo) => repo.repo), now.adding], [["app"], []]);
+        assert.equal(team.mirrored("elsewhere"), false);
+    });
+
+    it("refuses a served name with another URL with REPO_CONFLICT, and adds nothing", async () => {
+        const conflict = await clone("tree-2", "app", team.url("tooled"));
+        assert.deepEqual([conflict.status, conflict.body.error.code], [409, "REPO_CONFLICT"]);
+        assert.match(conflict.body.error.message, /"app" is served from https:\/\/git\.example\.com\/team\/app\.git/);
+        const now = await listed();
+        assert.deepEqual([now.repos.map((repo) => repo.repo), now.adding], [["app"], []]);
+        assert.equal(team.mirrored("tooled"), false);
+    });
+
+    it("clones the repo that serves the URL under another name, and answers with that name", async () => {
+        const made = await clone("tree-3", "app-copy", "https://git.example.com/team/app");
+        assert.equal(made.status, 200, JSON.stringify(made.body));
+        assert.deepEqual([made.body.repo, made.body.workspace.folder], ["app", "sessions/tree-3/app"]);
+        assert.deepEqual((await listed()).repos.map((repo) => repo.repo), ["app"], "nothing is added under the other name");
+    });
+
+    it("create_session_clone sends the url only when given: without it an unknown repo is refused as before and nothing is added", async () => {
+        const tools = Object.fromEntries(createRepoTools({ serviceUrl: team.base }).map((tool) => [tool.name, tool]));
+        const session = { durableSessionId: "tree-4" };
+        await assert.rejects(tools.create_session_clone.handler({ repo: "tooled" }, session), /REPO_UNKNOWN/);
+        assert.deepEqual((await listed()).repos.map((repo) => repo.repo), ["app"], "nothing is added without a url");
+        const plain = await clone("tree-4", "app");
+        assert.deepEqual(Object.keys(plain.body).sort(), ["created", "path", "removedAfterIdleHours", "workspace"], "the answer without upstream is as before");
+        const made = JSON.parse(await tools.create_session_clone.handler({ repo: "tooled", url: team.url("tooled") }, session));
+        assert.deepEqual([made.repo, made.workspace.folder, made.created], ["tooled", "sessions/tree-4/tooled", true]);
+    });
+
+    it("answers REPO_PREPARING when the first mirror outlasts the wait; asking again joins that add, and the clone follows once it is ready", async () => {
+        await team.start({ registerWaitMs: 200 });
+        const held = team.hold("slow");
+        const early = await clone("tree-5", "slow", team.url("slow"));
+        assert.deepEqual([early.status, early.body.error.code, early.body.error.message], [409, "REPO_PREPARING", "\"slow\" is being mirrored; retry shortly"]);
+        assert.equal((await clone("tree-5", "slow", team.url("slow"))).body.error.code, "REPO_PREPARING");
+        assert.deepEqual((await listed()).adding.map((entry) => entry.repo), ["slow"], "one add, not two");
+        const other = await clone("tree-5", "slow", team.url("other"));
+        assert.deepEqual([other.status, other.body.error.code], [409, "REPO_CONFLICT"], "another URL for the name being added");
+        held.release();
+        await eventually(() => team.events.some((entry) => entry.event === "repo.added" && entry.repo === "slow"));
+        const made = await clone("tree-5", "slow", team.url("slow"));
+        assert.deepEqual([made.status, made.body.repo, made.body.created], [200, "slow", true]);
+    });
+});
+
+describe("what repos added at run time adopt (REPO_SERVICE_REGISTER_ADOPT)", () => {
+    let team;
+    const adoptOf = (name) => team.service.getRepositoryConfig(name).adopt;
+    before(async () => {
+        team = await teamService();
+        for (const name of ["plain", "adopting", "cloned"]) await team.upstream(name);
+        await team.start();
+    });
+    after(async () => { await team?.close(); });
+
+    it("adopts what the setting lists, keeps it with the repo's record across restarts; a record kept without it takes the setting", async () => {
+        assert.equal((await team.call("POST", "/v1/repos", { upstream: team.url("plain") })).body.status, "added");
+        assert.deepEqual([adoptOf("plain"), team.saved().plain.adopt], [{ agents: false, skills: false, instructions: false }, undefined],
+            "without the setting, nothing, and the record is as before");
+
+        await team.start({ registerAdopt: "Agents, instructions" });
+        const listed = { agents: true, skills: false, instructions: true };
+        assert.deepEqual([adoptOf("plain"), team.saved().plain.adopt], [listed, listed], "a record kept without it takes the setting, and keeps it");
+        assert.equal((await team.call("POST", "/v1/repos", { upstream: team.url("adopting") })).body.status, "added");
+        const made = (await team.call("POST", "/v1/clones", { rootSessionId: "tree-1", repo: "cloned", upstream: team.url("cloned") })).body;
+        assert.equal(made.repo, "cloned", JSON.stringify(made));
+        assert.deepEqual([adoptOf("adopting"), team.saved().adopting.adopt, adoptOf("cloned"), team.saved().cloned.adopt], [listed, listed, listed, listed]);
+        const lease = await team.call("POST", "/v1/leases", {
+            checkout: made.workspace.folder, sessionId: "s1", rootSessionId: "tree-1", workerNodeId: "worker-a", turnIndex: 1,
+        });
+        assert.deepEqual(lease.body.adopt, listed, "sessions in its clones adopt it");
+
+        await team.start({ registerAdopt: "skills" });
+        assert.deepEqual(["plain", "adopting", "cloned"].map(adoptOf), [listed, listed, listed], "what a repo kept wins over the setting now");
+    });
+
+    it("refuses malformed settings at start, named as the deployment sets them", () => {
+        const env = { REPO_SERVICE_ROOT: team.root, REPO_SERVICE_STATE_FILE: path.join(team.root, "env-state.json") };
+        assert.throws(() => createRepoServiceFromEnv({ ...env, REPO_SERVICE_REGISTER_ADOPT: "agents,mcp" }),
+            /REPO_SERVICE_REGISTER_ADOPT may list only agents, skills and instructions, not "mcp"/);
+        assert.throws(() => createRepoServiceFromEnv({ ...env, REPO_SERVICE_REGISTER_PR_TARGETS: "main" }), /REPO_SERVICE_REGISTER_PR_TARGETS must be default-branch/);
+        assert.throws(() => createRepoService({ root: team.root, repos: {}, registerAdopt: ["agent"] }), /registerAdopt may list only/);
+        assert.throws(() => createRepoService({ root: team.root, repos: {}, registerPrTargets: "any" }), /registerPrTargets must be default-branch/);
+        // Well-formed values reach the service: a record kept without adopt takes them.
+        fs.writeFileSync(env.REPO_SERVICE_STATE_FILE, JSON.stringify({ registeredRepos: { kept: { upstream: team.url("kept"), registeredAt: 1 } } }));
+        const service = createRepoServiceFromEnv({
+            ...env, REPO_SERVICE_PUBLIC_URL: "http://127.0.0.1:1", REPO_SERVICE_REGISTER_ADOPT: " Skills ,", REPO_SERVICE_REGISTER_PR_TARGETS: "Default-Branch",
+        }, { log: () => {} });
+        assert.deepEqual(service.getRepositoryConfig("kept").adopt, { agents: false, skills: true, instructions: false });
+    });
+});
+
+describe("pull request targets of repos added in gateway mode (REPO_SERVICE_REGISTER_PR_TARGETS)", () => {
+    let team;
+    const gatewayMode = (extra = {}) => ({
+        gateway: true, registerVolumePercent: 100, createPullRequest: async () => assert.fail("no pull request is opened"), ...extra,
+    });
+    const targetsOf = (name) => team.service.getRepositoryConfig(name).prTargets;
+    const add = (name) => team.call("POST", "/v1/repos", { upstream: team.url(name) });
+    before(async () => {
+        team = await teamService();
+        for (const name of ["old", "older"]) await team.upstream(name);
+        await team.upstream("trunky", { head: "trunk" });
+        await team.emptyUpstream("empty");
+        await team.start(gatewayMode());
+    });
+    after(async () => { await team?.close(); });
+
+    it("a repo added with default-branch targets its mirror's default branch and keeps it; one kept without targets takes them at start", async () => {
+        for (const name of ["old", "older"]) assert.equal((await add(name)).body.status, "added");
+        assert.deepEqual([targetsOf("old"), team.saved().old.prTargets], [undefined, undefined], "without the setting, any branch, and the record is as before");
+
+        team.failHeadOf = "old";
+        await team.start(gatewayMode({ registerPrTargets: "default-branch" }));
+        assert.deepEqual([targetsOf("older"), team.saved().older.prTargets], [["main"], ["main"]], "taken at start, and kept");
+        assert.equal(targetsOf("old"), undefined, "its default branch could not be read at start");
+        const added = await add("trunky");
+        assert.equal(added.body.status, "added", JSON.stringify(added.body));
+        assert.deepEqual([targetsOf("trunky"), team.saved().trunky.prTargets], [["trunk"], ["trunk"]]);
+        const empty = await add("empty");
+        assert.deepEqual([empty.status, empty.body.error.code], [409, "REPO_NO_DEFAULT_BRANCH"]);
+        assert.equal(team.mirrored("empty"), false);
+    });
+
+    it("opens no pull request for a repo whose targets are not read yet; it takes them as soon as they can be, and keeps them", async () => {
+        const made = (await team.call("POST", "/v1/clones", { rootSessionId: "tree-1", repo: "old" })).body;
+        const cloneCredential = fs.readFileSync(path.join(made.path, ".git", "repo-service", "credential"), "utf8");
+        const ask = () => team.call("POST", "/v1/pull-requests", { cloneCredential, sourceRef: "refs/heads/agent/x", title: "x" });
+        const refused = await ask();
+        assert.deepEqual([refused.status, refused.body.error.code], [409, "REPO_NO_DEFAULT_BRANCH"]);
+        team.failHeadOf = null;
+        const read = await ask();
+        assert.deepEqual([read.status, read.body.error.code], [403, "PR_SOURCE_NOT_PUSHED"], "the targets are read; the request goes on to its own checks");
+        assert.deepEqual([targetsOf("old"), team.saved().old.prTargets], [["main"], ["main"]]);
+
+        await team.start(gatewayMode());
+        assert.deepEqual(["old", "older", "trunky"].map(targetsOf), [["main"], ["main"], ["trunk"]], "kept targets stay without the setting");
     });
 });
 

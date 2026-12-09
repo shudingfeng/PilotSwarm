@@ -4,7 +4,8 @@
  *
  *   list_repos()                     the repos served, and whether (and from where) more can be added
  *   add_repo({ url, name? })         serve one more repo, when the deployment allows its URL
- *   create_session_clone({ repo })   a clone for this session tree; returns the workspace record
+ *   create_session_clone({ repo, url? })   a clone for this session tree; returns the workspace record;
+ *                                    with url, a repo not served yet is added first (as add_repo)
  *   list_session_clones()            this tree's clones, and the ones that were removed
  *   remove_session_clone({ repo })   delete one (refused while a session is using it)
  *
@@ -27,7 +28,7 @@ async function callService(baseUrl, method, pathname, body, { timeoutMs = 60_000
     return data;
 }
 
-/** add_repo waits longer than the service, which answers "mirroring" after two minutes. */
+/** add_repo, and create_session_clone with a url, wait longer than the service, which answers after two minutes. */
 const ADD_REPO_TIMEOUT_MS = 3 * 60 * 1000;
 
 /**
@@ -62,7 +63,7 @@ export function createRepoTools({ serviceUrl, getCatalog }) {
                 + "remote, never to the URL, unless the deployment runs the push gateway (the repo then shows "
                 + "gateway: true and pushes reach the URL through the repo service, to any branch but its default "
                 + "branch, main, master and release/*); "
-                + "its agents, skills and instructions are not loaded.",
+                + "its agents, skills and instructions are not loaded unless the deployment adopts them for added repos.",
             parameters: {
                 type: "object",
                 properties: {
@@ -82,18 +83,26 @@ export function createRepoTools({ serviceUrl, getCatalog }) {
                 "Make a clone of a repo for this session tree (or return the existing one) and give back its workspace "
                 + "record { root, folder }. Then call set_session_workspace with it to work there, or pass it to "
                 + "spawn_agent as workspace to give a sub-agent its own checkout. A clone that no session uses for "
-                + "removedAfterIdleHours is removed, and unpushed work with it: push your branch before you stop.",
+                + "removedAfterIdleHours is removed, and unpushed work with it: push your branch before you stop. "
+                + "With url, a repo not served yet is first added from that URL under the name repo, as add_repo adds "
+                + "it (only under the prefixes list_repos shows; on REPO_PREPARING, call again with the same arguments "
+                + "to keep waiting), a repo already served from that URL is cloned under its own name, and a name "
+                + "another URL uses is refused (REPO_CONFLICT); the answer's repo names the repo cloned.",
             parameters: {
                 type: "object",
-                properties: { repo: { type: "string", description: "The repo name, as the deployment lists it" } },
+                properties: {
+                    repo: { type: "string", description: "The repo name, as the deployment lists it, or the name to add it under with url" },
+                    url: { type: "string", description: "Optional: the repo's https clone URL, e.g. https://github.com/<owner>/<repo>.git, to add it when it is not served yet" },
+                },
                 required: ["repo"],
             },
             handler: async (args, invocation) => json(await callService(serviceUrl, "POST", "/v1/clones", {
                 rootSessionId: await treeOf(invocation),
                 repo: args.repo,
+                ...(args.url ? { upstream: args.url } : {}),
                 // The caller sees the answer; the service tells only the other sessions about an earlier removal.
                 ...(invocation?.durableSessionId ? { sessionId: invocation.durableSessionId } : {}),
-            })),
+            }, args.url ? { timeoutMs: ADD_REPO_TIMEOUT_MS } : undefined)),
         },
         {
             name: "list_session_clones",
