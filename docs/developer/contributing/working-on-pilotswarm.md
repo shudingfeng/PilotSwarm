@@ -98,7 +98,7 @@ version opened on it, or this fork's version before it for a change of the fork'
 `test/unit/fork-migrations.test.mjs` checks the ranges and the bases, and `test/unit/orchestration-gate-parity.test.mjs`
 checks that every version gate answers for it as for its base and for that upstream version. A sync that brings a new
 upstream version freezes this fork's latest under its own number and opens the next fork number on that upstream
-version.
+version: the sync of upstream's 1.0.88 froze `1.0.1001` and opened `1.0.1002` on `1.0.88`.
 
 If the change affects replay behavior, `continueAsNew`, KV state, or command/event handling, treat it as a version bump even if the diff looks small.
 

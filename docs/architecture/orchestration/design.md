@@ -11,8 +11,16 @@ It does **not** own tool implementations or Copilot SDK session state. Those
 live in worker activities and the session manager.
 
 Primary source: [`packages/sdk/src/orchestration/`](../../../packages/sdk/src/orchestration).
-The current latest version is `1.0.1001`, a number of this fork's own range:
-its `1.0.1000` plus conditional question answers (see
+The current latest version is `1.0.1002`, a number of this fork's own range:
+upstream's `1.0.88` plus this fork's owner routing (`1.0.1000`) and conditional
+question answers (`1.0.1001`); `FORK_ORCHESTRATION_BASES` names 1.0.88 as its
+base. 1.0.88 is 1.0.87 plus, among upstream's 0.8.26 changes, a session that
+keeps its error state when its retries run out (a durable `session.error` event
+and a failed `[CHILD_UPDATE]` to its parent), a delete that reports a failed
+delete, one limit of 100 children and an opening prompt recorded once across
+its attempts; 1.0.87 is 1.0.86 plus a child's lifecycle in its turn-end notice
+(`CHANGELOG.md`). 1.0.1001, also this fork's, is its `1.0.1000` plus
+conditional question answers (see
 [Conditional question answers](#conditional-question-answers-101001)).
 1.0.1000, also this fork's, is upstream's 1.0.86 plus owner routing (see
 [Owner routing and capacity requests](#owner-routing-and-capacity-requests-101000)).
@@ -26,10 +34,10 @@ workflow request turns). The intake ships switched off: no worker sets the
 `workflowIntake` capability, so no send creates a durable exchange, and a
 Workflow's messages reach a session through the session queue as before. Frozen prior versions live as siblings (single files
 `packages/sdk/src/orchestration_1_0_47.ts` … `_1_0_51.ts`, then directories
-`orchestration_1_0_52/` … `orchestration_1_0_86/`, then this fork's
-`orchestration_1_0_1000/`) and run unchanged for any
+`orchestration_1_0_52/` … `orchestration_1_0_88/`, then this fork's
+`orchestration_1_0_1000/` and `orchestration_1_0_1001/`) and run unchanged for any
 in-flight execution that started against them. The sections below describe
-1.0.82's queue and turn behaviour, which 1.0.83 to 1.0.1001 keep; the intake's
+1.0.82's queue and turn behaviour, which 1.0.83 to 1.0.1002 keep; the intake's
 additions are in the intake design, and tool composition's and the titles' in
 `docs/proposals/workflows/tool-composition.md` and
 `docs/proposals/workflows/controller-1-1-and-admission.md`.
@@ -58,6 +66,11 @@ with a durable, request-stable receipt (see
 [Conditional question answers](#conditional-question-answers-101001)). Legacy
 answers keep their behavior, and a session that asks no question schedules
 what 1.0.1000 schedules, but for the answer protocol each status advertises.
+
+In 1.0.1002, upstream's 1.0.87 and 1.0.88 changes join this fork's: without an
+owner tag, the fast policy or a question, it yields what upstream's 1.0.88
+yields, but for the answer protocol each status advertises, on the lives that
+`test/unit/orchestration-freeze-1-0-88.test.mjs` drives.
 
 ### Conditional question answers (1.0.1001)
 
@@ -117,6 +130,17 @@ the shared latest constant. Hash tests pin its 12 files
 (`test/unit/orchestration-freeze-1-0-1000.test.mjs`), which also check that
 1.0.1001 drops none of its lines; no prior frozen tree is edited.
 `FORK_ORCHESTRATION_BASES` names 1.0.1000 as 1.0.1001's base.
+
+Merging upstream's 1.0.87 and 1.0.88 (upstream's main at `f4e27c69`) changed
+what the live tree yields again, so 1.0.1001 is frozen in
+`orchestration_1_0_1001/` as this fork's main ran it (`78cc687a`) but for its
+version line: its header, its own `proxy-contract.ts` and its imports are
+unchanged. Upstream's 1.0.88 is frozen in `orchestration_1_0_88/` the way
+upstream froze 1.0.87. Hash tests pin both trees
+(`test/unit/orchestration-freeze-1-0-1001.test.mjs` and
+`orchestration-freeze-1-0-88.test.mjs`), and each frozen copy must replay the
+lives of `test/helpers/orchestration-replay-lives.mjs` effect for effect as the
+build it was frozen from recorded them. The live tree is 1.0.1002.
 
 ---
 
@@ -827,21 +851,23 @@ declare, so an old worker never fetches those activities. The commands are in
 Run one image per database and leave no old workers in another namespace.
 
 1.0.84 (tool composition) and 1.0.85 (durable titles), released together in
-v0.8.12, 1.0.86 (a spawned child's workspace selection, v0.8.13) and this
-fork's 1.0.1000 (owner routing, on 1.0.86) and 1.0.1001 (conditional question
-answers, on 1.0.1000) keep the same version pattern and the same stop, deploy,
-start upgrade. 1.0.83 is frozen in `orchestration_1_0_83/`,
-as v0.8.11 released it but for its version literal; 1.0.84, 1.0.85, 1.0.86 and
-1.0.1000 are frozen in `orchestration_1_0_84/`, `orchestration_1_0_85/`,
-`orchestration_1_0_86/` and `orchestration_1_0_1000/`, each as it ran but for
-its version and contract literals (1.0.85 as v0.8.12 released it, 1.0.86 as
-v0.8.13 did, 1.0.1000 as this fork's main had it at its upstream 0.8.21 merge).
-Each stays registered beside 1.0.82: in-flight histories of any of them replay
-on their frozen copy, and each such session moves to 1.0.1001 at its next
-continue-as-new, with everything its version carries, its intake state
-included. A pending question that a 1.0.1000 or older session carries keeps no
-occurrence token, so a conditional answer to it is `stale` until the session
-asks again.
+v0.8.12, 1.0.86 (a spawned child's workspace selection, v0.8.13), upstream's
+1.0.87 (v0.8.25) and 1.0.88 (v0.8.26), and this fork's 1.0.1000 (owner routing,
+on 1.0.86), 1.0.1001 (conditional question answers, on 1.0.1000) and 1.0.1002
+(its 1.0.1001 on upstream's 1.0.88) keep the same version pattern and the same
+stop, deploy, start upgrade. 1.0.83 is frozen in `orchestration_1_0_83/`,
+as v0.8.11 released it but for its version literal; 1.0.84, 1.0.85, 1.0.86,
+1.0.87, 1.0.88, 1.0.1000 and 1.0.1001 are frozen in `orchestration_1_0_84/` to
+`orchestration_1_0_88/`, `orchestration_1_0_1000/` and `orchestration_1_0_1001/`,
+each as it ran but for its version literal and, in 1.0.84, 1.0.85 and 1.0.1000,
+its contract literal (1.0.85 as v0.8.12 released it, 1.0.86 as v0.8.13 did,
+1.0.1000 as this fork's main had it at its upstream 0.8.21 merge, 1.0.1001 as
+it had it at `78cc687a`). Each stays registered beside 1.0.82: in-flight
+histories of any of them replay on their frozen copy, and each such session
+moves to 1.0.1002 at its next continue-as-new, with everything its version
+carries, its intake state included. A pending question that a 1.0.1000 or
+older session (or a 1.0.87 or 1.0.88 one) carries keeps no occurrence token, so
+a conditional answer to it is `stale` until the session asks again.
 
 For 1.0.1000, deploy the workers before turning on owner routing on the portal.
 An owner-tagged activity runs only on a worker that declares the owner's tag,
@@ -1358,8 +1384,11 @@ src/orchestration_1_0_83/     │
 src/orchestration_1_0_84/     │
 src/orchestration_1_0_85/     │
 src/orchestration_1_0_86/     │
-src/orchestration_1_0_1000/   ┘
-src/orchestration/            ← current latest (1.0.1001, this fork's: its 1.0.1000 plus conditional question answers; 1.0.1000 is upstream's 1.0.86 plus owner routing; 1.0.86 is 1.0.85 plus a spawned child's workspace selection, 1.0.85 is 1.0.84 plus durable titles, 1.0.84 is 1.0.83 plus tool composition, 1.0.83 is 1.0.82 plus the durable workflow intake)
+src/orchestration_1_0_87/     │
+src/orchestration_1_0_88/     │
+src/orchestration_1_0_1000/   │
+src/orchestration_1_0_1001/   ┘
+src/orchestration/            ← current latest (1.0.1002, this fork's: upstream's 1.0.88 plus its 1.0.1000's owner routing and its 1.0.1001's conditional question answers; 1.0.88 is 1.0.87 plus the error state kept at retry exhaustion and upstream's other 0.8.26 changes, 1.0.87 is 1.0.86 plus a child's lifecycle in its turn-end notice; 1.0.1001 is 1.0.1000 plus conditional question answers; 1.0.1000 is upstream's 1.0.86 plus owner routing; 1.0.86 is 1.0.85 plus a spawned child's workspace selection, 1.0.85 is 1.0.84 plus durable titles, 1.0.84 is 1.0.83 plus tool composition, 1.0.83 is 1.0.82 plus the durable workflow intake)
 ```
 
 All registered versions are listed in
