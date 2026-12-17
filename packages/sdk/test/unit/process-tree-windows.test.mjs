@@ -152,12 +152,17 @@ test("unknown or incomplete Windows process snapshots fail closed", () => {
 
 test("if a root exits during taskkill, only its snapshotted descendants are killed", () => {
     const killed = [];
-    withWindows(command => {
+    // Each listed process is read again (WHERE ProcessId = <pid>) right before its signal; the root is gone by then.
+    const alive = snapshot().filter(row => row.ProcessId !== ROOT);
+    withWindows((command, args) => {
         if (command.endsWith("taskkill.exe")) throw new Error("root already gone");
-        return printed(snapshot());
-    }, () => {
+        const one = /WHERE ProcessId = (\d+)/.exec(args.at(-1));
+        return printed(one ? alive.filter(row => row.ProcessId === Number(one[1])) : snapshot());
+    }, calls => {
         assert.equal(killProcessTree(ROOT), true);
         assert.deepEqual(killed, [CHILD, GRANDCHILD]);
+        const reads = calls.map(call => /WHERE ProcessId = (\d+)/.exec(call.args.at(-1) ?? "")?.[1]).filter(Boolean).map(Number);
+        assert.deepEqual(reads, [ROOT, CHILD, GRANDCHILD]);
     }, (pid, signal) => {
         if (signal === 0) return true;
         if (pid === ROOT) throw new Error("root already gone");

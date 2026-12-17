@@ -78,7 +78,9 @@ test("issue #349: agent step session with no default-folders record is refused 4
     assert.equal(caught?.code, "WORKFLOW_HUMAN_INPUT_DENIED", caught?.message);
     assert.equal(caught?.status, 403);
     assert.match(String(caught?.message), /Session step-1 runs a step of workflow wf-parent-1/);
-    assert.deepEqual(workspaceReads, []);
+    // This fork's owner-routed-tree check (owner-routing.ts) runs first and reads only the owner tag saved with the
+    // creation config: no folder is read.
+    assert.deepEqual(workspaceReads, [["getSessionCreationConfig", "step-1"]]);
 });
 
 test("issue #349: level-3 session with no default-folders record is refused 409 WORKFLOW_NESTING_LIMIT without workspace reads", async () => {
@@ -113,5 +115,6 @@ test("issue #349: level-3 session with no default-folders record is refused 409 
     assert.equal(caught?.code, "WORKFLOW_NESTING_LIMIT", caught?.message);
     assert.equal(caught?.status, 409);
     assert.match(String(caught?.message), /^This session is at level 3, and the Workflow it starts would be at level 3\./);
-    assert.deepEqual(workspaceReads, []);
+    // Only this fork's owner-routed-tree check's read of the owner tag, as above.
+    assert.deepEqual(workspaceReads, [["getSessionCreationConfig", "deep-3"]]);
 });
