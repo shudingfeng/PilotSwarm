@@ -138,7 +138,7 @@ const VALID = carried({ queue: [unclaimed(1), held(2, TEXT_A)], invocation: boun
 // ─── Inactive ────────────────────────────────────────────────
 
 test("1.0.83 has its frozen replay tree; only the registry and the orchestration.ts shim import the live tree", () => {
-    // The latest version is pinned by its own freeze test (orchestration-freeze-1-0-1000.test.mjs: 1.0.1001).
+    // The latest version is pinned by its own freeze test (orchestration-freeze-1-0-1001.test.mjs: 1.0.1002).
     assert.notEqual(DURABLE_SESSION_LATEST_VERSION, "1.0.83");
     const latest = DURABLE_SESSION_ORCHESTRATION_REGISTRY.at(-1);
     assert.deepEqual([latest.version, latest.handler.name],

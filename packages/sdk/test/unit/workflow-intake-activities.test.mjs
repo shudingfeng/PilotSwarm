@@ -140,7 +140,7 @@ test("only a test or the full-engine worker module registers the intake activiti
             "workflow/effect_1_0_0/index.ts", "workflow/effect_1_1_0/index.ts", "workflow/effect_1_2_0/index.ts"].includes(path)) {
             assert.ok(!code.includes("WORKFLOW_REQUEST_CAPABILITY") && !code.includes("pilotswarm.workflow-request.v1"), `${path} names the workflow-request capability`);
         }
-        if (path !== "activity-routing.ts" && !/^orchestration(?:_1_0_8[3-6]|_1_0_1000)?\//.test(path) && path !== "session-proxy.ts") {
+        if (path !== "activity-routing.ts" && !/^orchestration(?:_1_0_8[3-8]|_1_0_100[01])?\//.test(path) && path !== "session-proxy.ts") {
             assert.ok(!code.includes("routeWorkflowRequestActivity"), `${path} routes with the workflow-request capability`);
         }
         // Only the worker loads the milestone worker module.

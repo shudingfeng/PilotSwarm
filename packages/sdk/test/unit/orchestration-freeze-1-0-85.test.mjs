@@ -54,12 +54,12 @@ function importsOf(text) {
         .map(match => match[1] ?? match[2] ?? match[3]);
 }
 
-test("the registry keeps 1.0.85 frozen, and 1.0.86, this fork's 1.0.1000 and its latest follow it", () => {
+test("the registry keeps 1.0.85 frozen, and 1.0.86, 1.0.87, 1.0.88, this fork's 1.0.1000 and 1.0.1001 and its latest follow it", () => {
     const frozen = DURABLE_SESSION_ORCHESTRATION_REGISTRY.filter(entry => entry.version === "1.0.85");
     assert.equal(frozen.length, 1);
     assert.equal(frozen[0].handler.name, "durableSessionOrchestration_1_0_85");
     const versions = DURABLE_SESSION_ORCHESTRATION_REGISTRY.map(entry => entry.version);
-    assert.deepEqual(versions.slice(versions.indexOf("1.0.85")), ["1.0.85", "1.0.86", "1.0.1000", DURABLE_SESSION_LATEST_VERSION]);
+    assert.deepEqual(versions.slice(versions.indexOf("1.0.85")), ["1.0.85", "1.0.86", "1.0.87", "1.0.88", "1.0.1000", "1.0.1001", DURABLE_SESSION_LATEST_VERSION]);
     const latest = DURABLE_SESSION_ORCHESTRATION_REGISTRY.at(-1);
     assert.notEqual(latest.handler, frozen[0].handler);
     const registry = read("orchestration-registry.ts");

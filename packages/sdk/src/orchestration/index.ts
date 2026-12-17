@@ -8,6 +8,11 @@
  * keep their behavior. Turns keep the tool-composition activity contract (LIVE_SESSION_PROXY_CONTRACT), with the
  * workflow intake, turn controls and workspace protocol.
  *
+ * Upstream's 1.0.88: preserve error state, record one durable session.error event, and notify the parent on retry
+ * exhaustion; report session delete failures instead of returning "Session deleted". The prior activity order and
+ * status projection replay in orchestration_1_0_87/. Upstream's 1.0.87: arm the continuation before reporting the
+ * child's lifecycle and answer to its parent; the prior activity order and message payloads replay in
+ * orchestration_1_0_86/.
  * 1.0.1000 is upstream's 1.0.86 plus owner routing (docs/proposals/windows-worker-pool.md, U18): owner tags, capacity
  * requests, the fast busy policy and the capped waits, each inert unless a session's input asks for it.
  * 1.0.86 is 1.0.85 plus a spawned child's workspace selection (inherit, a record, null or "none", applied by

@@ -10,6 +10,7 @@ import { durableSessionOrchestration_1_0_83 } from "./orchestration_1_0_83/index
 import { durableSessionOrchestration_1_0_84 } from "./orchestration_1_0_84/index.js";
 import { durableSessionOrchestration_1_0_85 } from "./orchestration_1_0_85/index.js";
 import { durableSessionOrchestration_1_0_86 } from "./orchestration_1_0_86/index.js";
+import { durableSessionOrchestration_1_0_87 } from "./orchestration_1_0_87/index.js";
 // This fork's own versions (FORK_ORCHESTRATION_BASES): 1.0.1000, upstream's 1.0.86 plus owner routing, frozen; and the
 // latest, 1.0.1001, 1.0.1000 plus conditional question answers.
 import { durableSessionOrchestration_1_0_1000 } from "./orchestration_1_0_1000/index.js";
@@ -26,6 +27,7 @@ export const DURABLE_SESSION_ORCHESTRATION_REGISTRY: ReadonlyArray<{
     { version: "1.0.84", handler: durableSessionOrchestration_1_0_84 },
     { version: "1.0.85", handler: durableSessionOrchestration_1_0_85 },
     { version: "1.0.86", handler: durableSessionOrchestration_1_0_86 },
+    { version: "1.0.87", handler: durableSessionOrchestration_1_0_87 },
     { version: "1.0.1000", handler: durableSessionOrchestration_1_0_1000 },
     { version: DURABLE_SESSION_LATEST_VERSION, handler: durableSessionOrchestration_1_0_1001 },
 ];

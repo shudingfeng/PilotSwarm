@@ -820,12 +820,15 @@ export class ProviderStore {
 
     /**
      * Delete a provider whose token is in the secret store, and the token
-     * with it. The row goes in a transaction that commits only once the
-     * store has deleted the secret, so a failure keeps both.
+     * with it, moving its sessions as deleteProviderMovingSessions does. The
+     * row goes in a transaction that commits only once the store has deleted
+     * the secret, so a failure keeps both. The delete is the transaction's
+     * first statement, so it holds no lock before it (migration 0111).
      */
     private async deleteProviderWithSecret(
         name: string, actor: number | null, isAdmin: boolean, ref: ExternalSecretRef,
-    ): Promise<number> {
+        runnable: Record<string, string[]> | null,
+    ): Promise<{ moved: number; waiting: number }> {
         const store = this.personalSecretStore;
         if (!store) {
             throw new ProviderError(
@@ -836,11 +839,13 @@ export class ProviderStore {
         const client = await this.pool.connect();
         try {
             await client.query("BEGIN");
-            let waiting: number;
+            let deleted: { moved: number; waiting: number };
             try {
                 const { rows } = await client.query(
-                    `SELECT ${this.fn("cms_provider_delete")}($1,$2,$3) AS waiting`, [name, actor, isAdmin]);
-                waiting = Number(rows[0]?.waiting ?? 0);
+                    `SELECT ${this.fn("cms_provider_delete_moving_sessions")}($1,$2,$3,$4::jsonb) AS result`,
+                    [name, actor, isAdmin, runnable ? JSON.stringify(runnable) : null]);
+                const result = rows[0]?.result ?? {};
+                deleted = { moved: Number(result.moved ?? 0), waiting: Number(result.waiting ?? 0) };
             } catch (err) {
                 rethrow(err);
             }
@@ -851,7 +856,7 @@ export class ProviderStore {
                     `The secret store did not delete the key of provider "${name}", so the provider was kept. Try again.`, err);
             }
             await client.query("COMMIT");
-            return waiting;
+            return deleted;
         } catch (err) {
             await client.query("ROLLBACK").catch(() => {});
             throw err;
@@ -1126,6 +1131,21 @@ export class ProviderStore {
      * owner's namespace — the same resolution the gate made, so accounting
      * and the actual API call can never name different credentials.
      */
+    private _mapCredentialRow(r: any): ProviderCredential {
+        return {
+            name: r.name,
+            instanceId: r.provider_instance_id == null ? undefined : String(r.provider_instance_id),
+            updatedAt: iso(r.updated_at) ?? undefined,
+            typeId: r.type_id,
+            class: r.class as ProviderClass,
+            ownerUserId: r.owner_user_id === null ? null : Number(r.owner_user_id),
+            baseUrl: r.base_url ?? null,
+            // A token kept in the secret store comes back as its reference alone.
+            secretRef: withoutSecretValues((r.secret_ref ?? {}) as Record<string, unknown>),
+            systemUseEnabled: r.system_use_enabled === true,
+        };
+    }
+
     /**
      * Every provider with its credential, for the worker's own runtime
      * catalog. Not a viewer-scoped read and never shown to anyone: a worker
@@ -1139,17 +1159,17 @@ export class ProviderStore {
                         to_jsonb(pi)->>'updated_at' AS updated_at,
                         name, type_id, class, owner_user_id, base_url, secret_ref, system_use_enabled
                    FROM "${this.schema}".provider_instances pi ORDER BY created_at, name`);
-        return rows.map((r) => ({
-            name: r.name,
-            instanceId: r.provider_instance_id == null ? undefined : String(r.provider_instance_id),
-            updatedAt: iso(r.updated_at) ?? undefined,
-            typeId: r.type_id,
-            class: r.class as ProviderClass,
-            ownerUserId: r.owner_user_id === null ? null : Number(r.owner_user_id),
-            baseUrl: r.base_url ?? null,
-            secretRef: withoutSecretValues((r.secret_ref ?? {}) as Record<string, unknown>),
-            systemUseEnabled: r.system_use_enabled === true,
-        }));
+        return rows.map((r) => this._mapCredentialRow(r));
+    }
+
+    /**
+     * Shared provider credentials only (filtered to class = 'shared' in SQL),
+     * for Decision capability and Workflow Start binding reads without touching
+     * personal provider rows or their secrets.
+     */
+    async sharedCredentials(): Promise<ProviderCredential[]> {
+        const rows = await this.call(`SELECT * FROM ${this.fn("cms_provider_shared_credentials")}()`);
+        return rows.map((r) => this._mapCredentialRow(r));
     }
 
     /** Internal worker read of one current shared provider incarnation and credential version. */
@@ -1461,18 +1481,39 @@ export class ProviderStore {
     }
 
     /**
-     * Returns how many sessions now name a provider that no longer exists.
+     * Delete a provider. Its sessions move to their default model, as in
+     * `deleteProviderMovingSessions`. Returns how many live sessions had no
+     * usable default and now name a provider that no longer exists.
      * A provider whose token is in the secret store takes the token with it.
      */
     async deleteProvider(name: string, actor: number | null, isAdmin: boolean): Promise<number> {
+        return (await this.deleteProviderMovingSessions(name, actor, isAdmin)).waiting;
+    }
+
+    /**
+     * Delete a provider and move every session that names it to its first
+     * usable default, in one transaction. `runnable` lists the chat models of
+     * each provider type ({type id: [model names]}, see `runnableModelsByType`);
+     * a default whose model is not listed is skipped. Without it, that check is
+     * skipped. `moved` counts the sessions that moved; `waiting` counts the
+     * live sessions that had no usable default and now name a provider that no
+     * longer exists. A provider whose token is in the secret store takes the
+     * token with it (deleteProviderWithSecret).
+     */
+    async deleteProviderMovingSessions(
+        name: string, actor: number | null, isAdmin: boolean,
+        runnable: Record<string, string[]> | null = null,
+    ): Promise<{ moved: number; waiting: number }> {
         // Read only where a secret could be: with a store, or in external mode.
         if (this.personalSecretStore || personalSecretsMode() === "external") {
             const ref = externalSecretRef((await this.getCredential(name, actor))?.secretRef);
-            if (ref) return this.deleteProviderWithSecret(name, actor, isAdmin, ref);
+            if (ref) return this.deleteProviderWithSecret(name, actor, isAdmin, ref, runnable);
         }
         const rows = await this.call(
-            `SELECT ${this.fn("cms_provider_delete")}($1,$2,$3) AS waiting`, [name, actor, isAdmin]);
-        return Number(rows[0]?.waiting ?? 0);
+            `SELECT ${this.fn("cms_provider_delete_moving_sessions")}($1,$2,$3,$4::jsonb) AS result`,
+            [name, actor, isAdmin, runnable ? JSON.stringify(runnable) : null]);
+        const result = rows[0]?.result ?? {};
+        return { moved: Number(result.moved ?? 0), waiting: Number(result.waiting ?? 0) };
     }
 
     async clearRoutingDependencies(
