@@ -19,8 +19,12 @@
  * (orchestration/proxy-contract.ts). If the constant changes for a later version, the frozen
  * 1.0.1000 histories must keep routing exactly as they were recorded.
  *
- * owner-routing.test.mjs drives frozen 1.0.1000 and the live 1.0.1001 through the same lives:
+ * owner-routing.test.mjs drives frozen 1.0.1000 and frozen 1.0.1001 through the same lives:
  * without a question they yield the same, but for the protocol each status advertises.
+ *
+ * 1.0.1001 is frozen in orchestration_1_0_1001/ in its turn (orchestration-freeze-1-0-1001.test.mjs),
+ * as this fork's main had it live at 78cc687a, but for its version line; the tests below that
+ * compare it with 1.0.1000 read it in that live form. The latest is this fork's 1.0.1002.
  *
  * Run: node --test test/unit/orchestration-freeze-1-0-1000.test.mjs (after npm run build).
  */
@@ -36,8 +40,17 @@ import * as liveTree from "../../dist/orchestration/index.js";
 
 const SRC = new URL("../../src/", import.meta.url);
 const FROZEN = "orchestration_1_0_1000";
+const V1001 = "orchestration_1_0_1001";
 const read = name => readFileSync(new URL(name, SRC), "utf8").replace(/\r\n/g, "\n");
 const tsFiles = dir => readdirSync(new URL(`${dir}/`, SRC)).filter(name => name.endsWith(".ts")).sort();
+
+/** A file of 1.0.1001 as this fork's main had it live (78cc687a): its freeze changed only its version line. */
+function live1001(name) {
+    const text = read(`${V1001}/${name}`);
+    return name === "runtime.ts"
+        ? text.replace('export const CURRENT_ORCHESTRATION_VERSION = "1.0.1001";', "export const CURRENT_ORCHESTRATION_VERSION = DURABLE_SESSION_LATEST_VERSION;")
+        : text;
+}
 
 function allSourceFiles(dir = "") {
     const out = [];
@@ -78,24 +91,20 @@ function unfrozen(name) {
     return text.replaceAll('"tool-composition-v1"', "LIVE_SESSION_PROXY_CONTRACT");
 }
 
-test("the registry keeps this fork's 1.0.1000 frozen and registers its 1.0.1001, on 1.0.1000, from the live tree", () => {
-    assert.equal(DURABLE_SESSION_LATEST_VERSION, "1.0.1001");
-    assert.deepEqual({ ...FORK_ORCHESTRATION_BASES }, { "1.0.1000": "1.0.86", "1.0.1001": "1.0.1000" });
+test("the registry keeps this fork's 1.0.1000, on upstream's 1.0.86, frozen after upstream's 1.0.88; this fork's 1.0.1001, on 1.0.1000, and its latest follow it", () => {
+    assert.equal(FORK_ORCHESTRATION_BASES["1.0.1000"], "1.0.86");
+    assert.equal(FORK_ORCHESTRATION_BASES["1.0.1001"], "1.0.1000");
     const frozen = DURABLE_SESSION_ORCHESTRATION_REGISTRY.filter(entry => entry.version === "1.0.1000");
     assert.equal(frozen.length, 1);
     assert.equal(frozen[0].handler, frozenTree.durableSessionOrchestration_1_0_1000);
+    const versions = DURABLE_SESSION_ORCHESTRATION_REGISTRY.map(entry => entry.version);
+    assert.deepEqual(versions.slice(versions.indexOf("1.0.88")), ["1.0.88", "1.0.1000", "1.0.1001", DURABLE_SESSION_LATEST_VERSION]);
     const latest = DURABLE_SESSION_ORCHESTRATION_REGISTRY.at(-1);
-    assert.deepEqual([latest.version, latest.handler.name], ["1.0.1001", "durableSessionOrchestration_1_0_1001"]);
-    assert.equal(latest.handler, liveTree.durableSessionOrchestration_1_0_1001);
     assert.notEqual(latest.handler, frozen[0].handler);
-    assert.equal(DURABLE_SESSION_ORCHESTRATION_REGISTRY.at(-2), frozen[0], "1.0.1000 is the version before the latest");
     assert.equal("durableSessionOrchestration_1_0_1000" in liveTree, false);
     const registry = read("orchestration-registry.ts");
     assert.match(registry, /import \{ durableSessionOrchestration_1_0_1000 \} from "\.\/orchestration_1_0_1000\/index\.js";/);
-    assert.match(registry, /import \{ durableSessionOrchestration_1_0_1001 \} from "\.\/orchestration\/index\.js";/);
     assert.match(registry, /\{ version: "1\.0\.1000", handler: durableSessionOrchestration_1_0_1000 \}/);
-    assert.match(registry, /\{ version: DURABLE_SESSION_LATEST_VERSION, handler: durableSessionOrchestration_1_0_1001 \}/);
-    assert.ok(read("orchestration-version.ts").includes('export const DURABLE_SESSION_LATEST_VERSION = "1.0.1001";'));
 });
 
 test("frozen 1.0.1000 names its version as a literal and continues as new to the live latest", () => {
@@ -150,9 +159,9 @@ const frozenHashes = {
     "workflow-turn-failure.ts": "8f1f412f4caba5c7f3b5a4f688160d8425cd1548bcbb5b046066705824b7474a",
 };
 
-test("frozen 1.0.1000 has exactly its files; the live tree adds only its contract module", () => {
+test("frozen 1.0.1000 has exactly its files; 1.0.1001 adds only its contract module", () => {
     assert.deepEqual(tsFiles(FROZEN), Object.keys(frozenHashes).sort());
-    assert.deepEqual(tsFiles("orchestration"), [...tsFiles(FROZEN), "proxy-contract.ts"].sort());
+    assert.deepEqual(tsFiles(V1001), [...tsFiles(FROZEN), "proxy-contract.ts"].sort());
 });
 
 for (const [name, hash] of Object.entries(frozenHashes)) {
@@ -161,33 +170,33 @@ for (const [name, hash] of Object.entries(frozenHashes)) {
     });
 }
 
-test("the live 1.0.1001 is frozen 1.0.1000 plus conditional question answers: no other file changes and no line is dropped", () => {
-    // The live contract module is the constant the frozen copy spells out.
-    assert.equal(read("orchestration/proxy-contract.ts"), 'export const LIVE_SESSION_PROXY_CONTRACT = "tool-composition-v1";\n');
+test("1.0.1001 is frozen 1.0.1000 plus conditional question answers: no other file changes and no line is dropped", () => {
+    // 1.0.1001's contract module is the constant the frozen 1.0.1000 spells out.
+    assert.equal(live1001("proxy-contract.ts"), 'export const LIVE_SESSION_PROXY_CONTRACT = "tool-composition-v1";\n');
     for (const name of ["agents.ts", "intake-machine.ts", "intake-state.ts", "intake-wiring.ts", "state.ts", "utils.ts", "workflow-turn-failure.ts"]) {
-        assert.equal(read(`orchestration/${name}`), unfrozen(name), name);
+        assert.equal(live1001(name), unfrozen(name), name);
     }
     for (const name of ["runtime.ts", "lifecycle.ts", "turn.ts"]) {
-        // The frozen copy has no contract import; put it back where the live file has it.
-        const live = read(`orchestration/${name}`);
+        // The frozen copy has no contract import; put it back where 1.0.1001 has it.
+        const live = live1001(name);
         assert.ok(live.includes(`${CONTRACT_IMPORT}\n`), name);
         assert.deepEqual(linesOnly(unfrozen(name), live), [], `${name} drops none of 1.0.1000's lines`);
         assert.deepEqual(linesOnly(live.replace(`${CONTRACT_IMPORT}\n`, ""), unfrozen(name)).length > 0, name !== "runtime.ts", name);
     }
-    assert.equal(read("orchestration/runtime.ts").replace(`${CONTRACT_IMPORT}\n`, ""), unfrozen("runtime.ts"));
-    assert.deepEqual(linesOnly(read(`${FROZEN}/queue.ts`), read("orchestration/queue.ts")), [], "queue.ts drops none of 1.0.1000's lines");
+    assert.equal(live1001("runtime.ts").replace(`${CONTRACT_IMPORT}\n`, ""), unfrozen("runtime.ts"));
+    assert.deepEqual(linesOnly(read(`${FROZEN}/queue.ts`), live1001("queue.ts")), [], "queue.ts drops none of 1.0.1000's lines");
     // index.ts: only its header and the handler's name.
-    const dropped = linesOnly(read(`${FROZEN}/index.ts`), read("orchestration/index.ts"));
+    const dropped = linesOnly(read(`${FROZEN}/index.ts`), live1001("index.ts"));
     assert.ok(dropped.length > 0 && dropped.every(line => /^ \* |^ \*$|^export function\* durableSessionOrchestration_1_0_1000\($/.test(line)), dropped.join("\n"));
     // What 1.0.1001 adds, and that 1.0.1000 has none of it.
     for (const name of tsFiles(FROZEN)) {
         assert.doesNotMatch(read(`${FROZEN}/${name}`), /answer_question|question-answer|occurrenceId|questionAnswerProtocol|conditionalRequest/, name);
     }
-    assert.match(read("orchestration/turn.ts"), /const occurrenceId: string = yield ctx\.newGuid\(\);/);
-    assert.match(read("orchestration/lifecycle.ts"), /questionAnswerProtocol: QUESTION_ANSWER_PROTOCOL,/);
-    assert.match(read("orchestration/lifecycle.ts"), /if \(cmdMsg\.cmd === "answer_question"\) \{/);
-    assert.match(read("orchestration/queue.ts"), /export function\* enqueueQuestionAnswer\(/);
-    assert.match(read("orchestration/queue.ts"), /if \(answerItem\.conditionalRequest !== undefined\) \{/);
+    assert.match(live1001("turn.ts"), /const occurrenceId: string = yield ctx\.newGuid\(\);/);
+    assert.match(live1001("lifecycle.ts"), /questionAnswerProtocol: QUESTION_ANSWER_PROTOCOL,/);
+    assert.match(live1001("lifecycle.ts"), /if \(cmdMsg\.cmd === "answer_question"\) \{/);
+    assert.match(live1001("queue.ts"), /export function\* enqueueQuestionAnswer\(/);
+    assert.match(live1001("queue.ts"), /if \(answerItem\.conditionalRequest !== undefined\) \{/);
 });
 
 /** The modules the frozen copy imports: shared ones and its own files, never the live orchestration or another version. */

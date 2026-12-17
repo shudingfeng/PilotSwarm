@@ -1,11 +1,12 @@
 /**
  * Owner routing and orchestration 1.0.1000 (upstream's 1.0.86 plus owner routing).
  *
- * The orchestration tests drive the real 1.0.82, the frozen 1.0.83, 1.0.85, 1.0.86 and
- * 1.0.1000 and the latest 1.0.1001 (1.0.1000 plus conditional question answers)
+ * The orchestration tests drive the real 1.0.82, the frozen 1.0.83, 1.0.85, 1.0.86,
+ * 1.0.1000 and 1.0.1001 (1.0.1000 plus conditional question answers)
  * generators with a scripted context and the real session proxy, so every
  * activity is the descriptor duroxide would schedule: its name, input, tag
- * and session key.
+ * and session key. The latest, 1.0.1002 (1.0.1001 on upstream's 1.0.88), is driven
+ * through the same kinds of lives by orchestration-freeze-1-0-1001.test.mjs.
  * The owner-only tests run duroxide runtimes on an in-memory SQLite store.
  *
  * Run: node --test test/unit/owner-routing.test.mjs
@@ -38,7 +39,7 @@ import { durableSessionOrchestration_1_0_83 } from "../../dist/orchestration_1_0
 import { durableSessionOrchestration_1_0_85 } from "../../dist/orchestration_1_0_85/index.js";
 import { durableSessionOrchestration_1_0_86 } from "../../dist/orchestration_1_0_86/index.js";
 import { durableSessionOrchestration_1_0_1000 } from "../../dist/orchestration_1_0_1000/index.js";
-import { durableSessionOrchestration_1_0_1001 } from "../../dist/orchestration/index.js";
+import { durableSessionOrchestration_1_0_1001 } from "../../dist/orchestration_1_0_1001/index.js";
 import { WORKSPACE_CHECK_CAP_MS, WORKSPACE_RELEASE_CAP_MS, workspaceRetryDelayMs, WORKSPACE_BUSY_RETRY_SCHEDULE_SECONDS } from "../../dist/orchestration_1_0_1000/state.js";
 import { PilotSwarmClient, PilotSwarmWorker } from "../../dist/index.js";
 

@@ -136,9 +136,9 @@ test("orchestration: upstream's versions in order, then this fork's from patch 1
     assert.equal(upstreamRoot(DURABLE_SESSION_LATEST_VERSION, upstream, fork), upstream.at(-1));
 });
 
-test("orchestration: conditional question answers are this fork's 1.0.1001, on its 1.0.1000 (owner routing, on upstream's 1.0.86)", () => {
-    assert.equal(DURABLE_SESSION_LATEST_VERSION, "1.0.1001");
-    assert.deepEqual({ ...FORK_ORCHESTRATION_BASES }, { "1.0.1000": "1.0.86", "1.0.1001": "1.0.1000" });
+test("orchestration: this fork's 1.0.1002 carries its 1.0.1000 (owner routing, on upstream's 1.0.86) and 1.0.1001 (conditional question answers, on 1.0.1000) onto upstream's 1.0.88", () => {
+    assert.equal(DURABLE_SESSION_LATEST_VERSION, "1.0.1002");
+    assert.deepEqual({ ...FORK_ORCHESTRATION_BASES }, { "1.0.1000": "1.0.86", "1.0.1001": "1.0.1000", "1.0.1002": "1.0.88" });
 });
 
 test("orchestration: a base that isn't registered or earlier, or bases that never reach upstream, are refused", () => {

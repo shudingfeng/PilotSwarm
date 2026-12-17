@@ -11,10 +11,12 @@ import { durableSessionOrchestration_1_0_84 } from "./orchestration_1_0_84/index
 import { durableSessionOrchestration_1_0_85 } from "./orchestration_1_0_85/index.js";
 import { durableSessionOrchestration_1_0_86 } from "./orchestration_1_0_86/index.js";
 import { durableSessionOrchestration_1_0_87 } from "./orchestration_1_0_87/index.js";
-// This fork's own versions (FORK_ORCHESTRATION_BASES): 1.0.1000, upstream's 1.0.86 plus owner routing, frozen; and the
-// latest, 1.0.1001, 1.0.1000 plus conditional question answers.
+import { durableSessionOrchestration_1_0_88 } from "./orchestration_1_0_88/index.js";
+// This fork's own versions (FORK_ORCHESTRATION_BASES): 1.0.1000, upstream's 1.0.86 plus owner routing, frozen; 1.0.1001,
+// 1.0.1000 plus conditional question answers, frozen; and the latest, 1.0.1002, upstream's 1.0.88 plus both.
 import { durableSessionOrchestration_1_0_1000 } from "./orchestration_1_0_1000/index.js";
-import { durableSessionOrchestration_1_0_1001 } from "./orchestration/index.js";
+import { durableSessionOrchestration_1_0_1001 } from "./orchestration_1_0_1001/index.js";
+import { durableSessionOrchestration_1_0_1002 } from "./orchestration/index.js";
 
 export { DURABLE_SESSION_ORCHESTRATION_NAME, DURABLE_SESSION_LATEST_VERSION } from "./orchestration-version.js";
 
@@ -28,8 +30,10 @@ export const DURABLE_SESSION_ORCHESTRATION_REGISTRY: ReadonlyArray<{
     { version: "1.0.85", handler: durableSessionOrchestration_1_0_85 },
     { version: "1.0.86", handler: durableSessionOrchestration_1_0_86 },
     { version: "1.0.87", handler: durableSessionOrchestration_1_0_87 },
+    { version: "1.0.88", handler: durableSessionOrchestration_1_0_88 },
     { version: "1.0.1000", handler: durableSessionOrchestration_1_0_1000 },
-    { version: DURABLE_SESSION_LATEST_VERSION, handler: durableSessionOrchestration_1_0_1001 },
+    { version: "1.0.1001", handler: durableSessionOrchestration_1_0_1001 },
+    { version: DURABLE_SESSION_LATEST_VERSION, handler: durableSessionOrchestration_1_0_1002 },
 ];
 
 export type RetiredSentinelObserver = (info: {

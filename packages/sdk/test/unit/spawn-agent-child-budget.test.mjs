@@ -1,6 +1,6 @@
 /**
  * Issue #515 regression tests (unit): one 100-child non-ended budget and one
- * refusal message across spawnAgentAdmission (in-turn), orchestration 1.0.88
+ * refusal message across spawnAgentAdmission (in-turn), orchestration 1.0.88 (in this fork, the live 1.0.1002)
  * handleSubAgentAction, and Workflow Start; frozen 1.0.87 stays untouched at 50.
  *
  * Run: node --test packages/sdk/test/unit/spawn-agent-child-budget.test.mjs
@@ -28,7 +28,7 @@ function driveOrchestrationSpawn(subAgents) {
         input,
         options,
         state: createInitialState(input, options),
-        versions: { currentVersion: "1.0.88", latestVersion: "1.0.88" },
+        versions: { currentVersion: "1.0.1002", latestVersion: "1.0.1002" },
         ctx: { traceInfo() {}, setCustomStatus() {} },
         manager: {},
         session: {

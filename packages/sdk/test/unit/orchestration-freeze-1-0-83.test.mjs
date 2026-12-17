@@ -6,9 +6,9 @@
  * orchestration schedules, so 1.0.83 is frozen in orchestration_1_0_83/ (the
  * released live code with only its version literal), in-flight 1.0.83
  * sessions keep replaying on it, and each moves to the latest version at its
- * next continue-as-new. 1.0.84, 1.0.85, 1.0.86 and this fork's 1.0.1000 were frozen
- * in turn (orchestration-freeze-1-0-84, -1-0-85, -1-0-86 and -1-0-1000.test.mjs); this
- * fork's 1.0.1000 added owner routing, which its latest, 1.0.1001, keeps: a
+ * next continue-as-new. 1.0.84 to 1.0.88 and this fork's 1.0.1000 and 1.0.1001 were
+ * frozen in turn (orchestration-freeze-1-0-84 to -1-0-88, -1-0-1000 and -1-0-1001.test.mjs);
+ * this fork's 1.0.1000 added owner routing, which 1.0.1001 and its latest, 1.0.1002, keep: a
  * capacity request before each turn and before a set-workspace check, a capped
  * destroy, a capped workspace check, the fast busy policy for sessions that ask
  * for it, and an owner-tagged session's activities routed with its owner tag.

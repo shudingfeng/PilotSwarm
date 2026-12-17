@@ -1,13 +1,14 @@
 /**
  * The full-engine worker module (workflow/milestone-worker.ts): what every worker serves since 1.0.83 became the latest
- * version (owner decision 2026-11-08T15:30Z). 1.0.1001, the latest now, is 1.0.86 (1.0.83 plus tool composition, durable
- * titles and a spawned child's workspace selection) plus owner routing (1.0.1000) and conditional question answers, and
+ * version (owner decision 2026-11-08T15:30Z). 1.0.1002, the latest now, is upstream's 1.0.88 (1.0.83 plus tool
+ * composition, durable titles, a spawned child's workspace selection, a child's lifecycle in its turn-end notice and the
+ * error state kept at retry exhaustion) plus owner routing (1.0.1000) and conditional question answers (1.0.1001), and
  * keeps the intake.
  *
  * - Its activity tags are the workflow-request and tool-composition capabilities; every worker adds them to its tag
  *   filter (worker.ts).
- * - It registers 1.0.83's two intake activities, and no orchestration: the registry registers 1.0.1001 as the latest and
- *   keeps 1.0.83, 1.0.84, 1.0.85, 1.0.86 and 1.0.1000, frozen.
+ * - It registers 1.0.83's two intake activities, and no orchestration: the registry registers 1.0.1002 as the latest and
+ *   keeps 1.0.83 to 1.0.88, 1.0.1000 and 1.0.1001, frozen.
  * - A client starts sessions at the latest version unless a test tells it to start them at another registered version
  *   (an upgrade test), and refuses a version that is not registered.
  * - A stored reasoning effort is used only when it names one.
