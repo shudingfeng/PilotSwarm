@@ -26,6 +26,10 @@
  * as this fork's main had it live at 78cc687a, but for its version line; the tests below that
  * compare it with 1.0.1000 read it in that live form. The latest is this fork's 1.0.1002.
  *
+ * The last tests compare 1.0.1000 with upstream's frozen 1.0.86, its base: what 1.0.1000 added, and
+ * the recorded inputs of a spawn. They were in orchestration-freeze-1-0-86.test.mjs until the merge
+ * of upstream's 0.8.26, which brought upstream's own file of that name.
+ *
  * Run: node --test test/unit/orchestration-freeze-1-0-1000.test.mjs (after npm run build).
  */
 import test from "node:test";
@@ -35,11 +39,14 @@ import { createHash } from "node:crypto";
 import ts from "typescript";
 import { DURABLE_SESSION_LATEST_VERSION, DURABLE_SESSION_ORCHESTRATION_REGISTRY } from "../../dist/orchestration-registry.js";
 import { FORK_ORCHESTRATION_BASES } from "../../dist/orchestration-version.js";
+import { handleSubAgentAction as spawn86 } from "../../dist/orchestration_1_0_86/agents.js";
+import { handleSubAgentAction as spawn1000 } from "../../dist/orchestration_1_0_1000/agents.js";
 import * as frozenTree from "../../dist/orchestration_1_0_1000/index.js";
 import * as liveTree from "../../dist/orchestration/index.js";
 
 const SRC = new URL("../../src/", import.meta.url);
 const FROZEN = "orchestration_1_0_1000";
+const V86 = "orchestration_1_0_86";
 const V1001 = "orchestration_1_0_1001";
 const read = name => readFileSync(new URL(name, SRC), "utf8").replace(/\r\n/g, "\n");
 const tsFiles = dir => readdirSync(new URL(`${dir}/`, SRC)).filter(name => name.endsWith(".ts")).sort();
@@ -229,3 +236,79 @@ test("only the registry imports the frozen 1.0.1000 copy", () => {
         }
     }
 });
+
+// ─── 1.0.1000 on upstream's 1.0.86 ───────────────────────────────────────────
+
+test("frozen 1.0.86 keeps upstream's routing and busy policy; this fork's owner routing came with 1.0.1000", () => {
+    for (const name of tsFiles(V86)) {
+        assert.doesNotMatch(read(`${V86}/${name}`), /ownerTag|requestOwnerCapacity|workspaceBusyFastRelease|sessionRouting/, name);
+    }
+    const agents = read(`${V86}/agents.ts`);
+    assert.equal(agents.match(/yield runtime\.session\.destroy\(\);/g)?.length, 3, "complete, cancel and the failed shutdown destroy without a cap");
+    assert.match(read(`${V86}/turn.ts`), /if \(failures\.count >= 2 && state\.blobEnabled\) \{/);
+    // 1.0.1000 is where owner routing came in.
+    assert.match(read(`${FROZEN}/turn.ts`), /requestOwnerCapacity/);
+    assert.match(read(`${FROZEN}/state.ts`), /export function sessionRouting\(/);
+    assert.match(read(`${FROZEN}/agents.ts`), /const childRouting = agentIsSystem \? undefined : createdSessionRouting\(runtime\.options\);/);
+});
+
+// ─── Replay: what a spawn passes to its activities ───────────────────────────
+//
+// A spawn handled by the orchestration schedules captureSpawnTools and then
+// spawnChildSession, whose arguments Duroxide compares on replay. The digests below
+// were recorded with frozen 1.0.86, whose agents.ts is byte-identical to upstream's
+// live agents.ts at tag v0.8.13, in the cases of orchestration-freeze-1-0-85.test.mjs.
+// Upstream's frozen 1.0.86, which replaced this fork's copy in the merge of 0.8.26,
+// has the same agents.ts. For an untagged session 1.0.1000 schedules the same bytes;
+// for an owner-tagged one, the child's routing is added after the title lock.
+// 1.0.1001 keeps 1.0.1000's agents.ts (above).
+
+/** Drive one spawn and return the arguments of the two activities it schedules. */
+function spawnInputs(handler, config, action, options = { nestingLevel: 1 }) {
+    const calls = {};
+    const runtime = {
+        ctx: { traceInfo() {} },
+        state: { config: structuredClone(config), subAgents: [], transcriptEpoch: 3, workspaceRevision: 2, iteration: 7 },
+        options,
+        input: { sessionId: "parent-session" },
+        session: { captureSpawnTools: (...args) => { calls.captureSpawnTools = structuredClone(args); return { activity: "captureSpawnTools" }; } },
+        manager: { spawnChildSession: (...args) => { calls.spawnChildSession = structuredClone(args); return { activity: "spawnChildSession" }; } },
+    };
+    const generator = handler(runtime, structuredClone(action));
+    assert.deepEqual(generator.next().value, { activity: "captureSpawnTools" });
+    assert.deepEqual(generator.next({}).value, { activity: "spawnChildSession" });
+    return calls;
+}
+const digest = value => createHash("sha256").update(JSON.stringify(value)).digest("hex");
+
+const recordedSpawns = {
+    "a Workflow agent step's session spawns a sub-agent that inherits the workspace": {
+        config: { model: "parent:model", workflowInsideWorkflow: true, workspace: { root: "repo", folder: "main" }, systemMessage: "PARENT PERSONA" },
+        action: { type: "spawn_agent", task: "Inspect the failing test", lockTitle: false },
+        v0813: "8c375af491fb46f47488407bf1af93ad30d70d629b80ee68224cd92653e9c626",
+    },
+    "a session with a working directory spawns a sub-agent with its own workspace record": {
+        config: { model: "parent:model", workingDirectory: "/work/parent", workspaceDefaults: { workingFolder: null, extra: [] } },
+        action: { type: "spawn_agent", task: "Review the proposal", lockTitle: false, workspace: { root: "repo", folder: "review" } },
+        v0813: "db5d4f234f139b61dce68e60e2f8d157015fd63e9cc2624aac8c193e634dc64e",
+    },
+    "a session with a working directory clears the record for its sub-agent": {
+        config: { model: "parent:model", workingDirectory: "/work/parent", workspace: { root: "repo", folder: "main" } },
+        action: { type: "spawn_agent", task: "Summarize", lockTitle: false, workspace: null },
+        v0813: "4342f927b7410460bd25c80386ce241a1cce51e91258a2510009d8eb3af3bd9a",
+    },
+};
+
+const OWNER = "owner.0b7c6f53-4d3e-4c0f-9f4e-2f6c1f0a9d11";
+
+for (const [name, { config, action, v0813 }] of Object.entries(recordedSpawns)) {
+    test(`replay: ${name}: frozen 1.0.86 schedules the recorded inputs, and so does 1.0.1000 for an untagged session`, () => {
+        assert.equal(digest(spawnInputs(spawn86, config, action)), v0813, "frozen 1.0.86 differs from its recording");
+        assert.equal(digest(spawnInputs(spawn1000, config, action)), v0813, "1.0.1000 changes an untagged session's spawn");
+        const tagged = spawnInputs(spawn1000, config, action, { nestingLevel: 1, ownerTag: OWNER, workspaceBusyFastRelease: true });
+        const untagged = spawnInputs(spawn86, config, action);
+        assert.deepEqual(tagged.captureSpawnTools, untagged.captureSpawnTools);
+        assert.deepEqual(tagged.spawnChildSession.slice(0, -1), untagged.spawnChildSession, "the child's routing comes after the title lock");
+        assert.deepEqual(tagged.spawnChildSession.at(-1), { ownerTag: OWNER, workspaceBusyFastRelease: true });
+    });
+}
