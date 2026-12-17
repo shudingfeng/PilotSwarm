@@ -31,6 +31,8 @@ function workerWith({
     noConfigMethod = false,
     failRead = null,
     admission = null,
+    turnHigh = undefined,
+    failSession = null,
 } = {}) {
     const handlers = new Map();
     const ran = [];
@@ -45,7 +47,11 @@ function workerWith({
         getSessionAdmission: () => admission ? async (request) => { asked.push(request); return admission(request); } : null,
     };
     if (!noRequesterMethod) sessionManager.getOwnerCapacityRequester = () => requester;
-    const catalog = { getSession: async (id) => ({ sessionId: id, rootSessionId: id, owner: null, isSystem: false }) };
+    // turnHigh: the highest turn index that a turn start of the session reached (sessions.turn_high).
+    const catalog = { getSession: async (id) => {
+        if (failSession) throw failSession;
+        return { sessionId: id, rootSessionId: id, owner: null, isSystem: false, ...(turnHigh !== undefined ? { turnHigh } : {}) };
+    } };
     if (!noConfigMethod) {
         catalog.getSessionCreationConfig = async (id) => {
             reads.push(id);
@@ -139,4 +145,47 @@ test("a refused turn that carries a Workflow intake invocation reports it not se
         retryable: false,
         intakeDispatch: { invocationId: "inv-1", sent: false },
     });
+});
+
+// ─── Issue 513: the record of a session's opening prompt ───────────────────
+//
+// An opening prompt (a bootstrap prompt with a sender, such as a spawn's task) is recorded by turn start, or by the
+// orchestration's hold path when a gate refuses its attempt. An attempt refused before its turn start says in its result
+// whether the record exists (promptRecorded): its input's bit, or the session row's highest started turn reaching its
+// turn index, which an earlier attempt that threw after its turn start leaves. The retry and the hold path read that, so
+// the prompt is recorded once (docs/formal/session-orchestration/OpeningPrompt.tla).
+
+const KICKOFF = "Review the schema for races.";
+const SPAWN_SENDER = { kind: "agent", sessionId: "mgr-1", display: "agent-manager · task" };
+const opening = (extra = {}) => ({ prompt: KICKOFF, bootstrap: true, sender: SPAWN_SENDER, ...extra });
+
+test("issue 513: an opening prompt's attempt that the backstop refuses says whether its record exists", async () => {
+    // An earlier attempt at this turn index (1) started its turn, so recorded the prompt, and threw.
+    const started = workerWith({ turnHigh: 1 });
+    const refused = await started.turn("tagged", opening());
+    assert.equal(refused.retryable, false);
+    assert.equal(refused.promptRecorded, true);
+    assert.deepEqual(started.ran, []);
+    // No turn start reached this turn index: no record exists, so the result does not say so.
+    for (const turnHigh of [0, null]) {
+        assert.ok(!("promptRecorded" in await workerWith({ turnHigh }).turn("tagged", opening())), String(turnHigh));
+    }
+    // The orchestration's own bit is passed on; a prompt that opens nothing is answered as before.
+    assert.equal((await workerWith({ turnHigh: 0 }).turn("tagged", opening({ promptRecorded: true }))).promptRecorded, true);
+    assert.deepEqual(await workerWith({ turnHigh: 1 }).turn("tagged"), { type: "error", message: ownerTagMissingText(undefined), retryable: false });
+    // A row that can't be read fails the attempt (no guess): the orchestration retries it at the same turn index.
+    await assert.rejects(workerWith({ failSession: Object.assign(new Error("relation does not exist"), { code: "42P01" }) })
+        .turn("tagged", opening()), /relation does not exist/);
+});
+
+test("issue 513: an opening prompt's attempt that the admission hook holds or refuses says whether its record exists", async () => {
+    for (const [decision, type] of [["busy", "wait"], ["deny", "error"]]) {
+        const hook = () => ({ decision, message: "the owner's drive is in use" });
+        const started = workerWith({ turnHigh: 1, admission: hook });
+        const held = await started.turn("untagged", opening());
+        assert.equal(held.type, type, decision);
+        assert.equal(held.promptRecorded, true, decision);
+        assert.deepEqual(started.ran, [], decision);
+        assert.ok(!("promptRecorded" in await workerWith({ turnHigh: 0, admission: hook }).turn("untagged", opening())), decision);
+    }
 });

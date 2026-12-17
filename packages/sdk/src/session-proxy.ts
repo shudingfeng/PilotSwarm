@@ -2931,7 +2931,9 @@ export function registerActivities(
             const refused = await checkOwnerTag() ?? await admitTurn();
             if (refused) {
                 // 1.0.83: refused before anything was sent, so an invocation this attempt carried is reported unsent.
-                finalTurnResult = withIntakeWitness(refused);
+                // Issue 513: refused before its turn start, as a gate's wait or an early error is, so the result says
+                // whether the opening prompt's record exists, for the retry and the hold path.
+                finalTurnResult = await withOpeningRecord(withIntakeWitness(refused));
                 return finalTurnResult;
             }
             finalTurnResult = await sessionManager.withRunTurnLock(input.sessionId, "runTurn", async () => {
