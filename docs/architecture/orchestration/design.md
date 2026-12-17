@@ -1286,6 +1286,21 @@ as a worker's gate refusal does: an intake invocation the attempt carried is
 noted not sent and parked for the gate, so the busy timer's attempt carries it.
 A `deny` parks it as a non-retryable failure.
 
+In 1.0.1002 a `busy` answer also keeps a session's opening prompt (a bootstrap
+prompt with a sender, such as a spawn's task) recorded once, as upstream's
+1.0.88 does at a worker's gate (`docs/formal/session-orchestration/OpeningPrompt.tla`,
+`Hold`). The hold path writes the prompt's record only when none exists. The
+bit that an earlier attempt's result gave (`promptRecorded`) says that one does;
+without it, the untagged `getSessionTurnHigh` activity, which runs while the
+owner's workers are gone, reads the session row's highest started turn index.
+An earlier attempt that threw after its turn start recorded the prompt and left
+that index at this attempt's. A read that fails gives no answer: the attempt
+fails as one that threw before its turn start, and is retried at the same turn
+index. A turn of machinery alone (a system-only or carried-steers turn) opens
+nothing and reads nothing. The backstop's refusals and the admission hook's
+answers, which also come before turn start, carry the same answer in their
+result.
+
 ### Fast busy policy (1.0.1000)
 
 A session started with `workspaceBusyFastRelease` (a client with the option

@@ -292,6 +292,7 @@ These can run on any worker, except a worker started with `ownerOnly`.
 | `getOrchestrationStats` | sessionId | stats | duroxide history size (CAN sizing) |
 | `getWorkerSessionPolicy` | {} | SessionPolicy | Creation-policy gate input |
 | `requestOwnerCapacity` | sessionId, ownerTag | `{ decision, code?, message?, retryAfterMs? }` | Orchestration 1.0.1000: asks the worker's capacity requester before a tagged session's turn; tagged `pilotswarm.owner-capacity.v1`, so only a worker with a requester runs it; answers within about 15 s |
+| `getSessionTurnHigh` | sessionId | `{ turnHigh }` | Orchestration 1.0.1002: the session row's highest started turn index, which a capacity `busy` hold of an opening prompt reads to record the prompt once; untagged, so it runs while the owner's workers are gone |
 | `computeCronAtNextFire` | schedule | timestamp | Next wall-clock cron_at occurrence |
 | `loadKnowledgeIndex` | {} | index | Knowledge/skill retrieval index |
 
