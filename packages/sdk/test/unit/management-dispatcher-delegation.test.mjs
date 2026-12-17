@@ -56,7 +56,7 @@ test("setMyDispatcherDelegation accepts only true or false", async () => {
     assert.deepEqual(calls, []);
 });
 
-test("the opt-in's migration is 9001, registered after upstream's 0090 to 0105", () => {
+test("the opt-in's migration is 9001, registered after upstream's 0090 to 0111", () => {
     const list = CMS_MIGRATIONS("s");
     assert.deepEqual(list.filter(item => item.version >= "0090").map(item => [item.version, item.name]), [
         ["0090", "workflow_carry"], ["0091", "workflow_approvals"], ["0093", "session_summary_title_guard"],
@@ -64,6 +64,8 @@ test("the opt-in's migration is 9001, registered after upstream's 0090 to 0105",
         ["0097", "provider_inference_operations"], ["0098", "cluster_decision_default"], ["0099", "workflow_decision_runtime"],
         ["0100", "decision_provider_identity"], ["0101", "provider_inference_latency"], ["0102", "decision_default_provider_routing"],
         ["0103", "workflow_child_workflows"], ["0104", "workflow_rerun"], ["0105", "session_catalog_perf_and_event_notify"],
+        ["0106", "copilot_sdk_v2_flag"], ["0107", "turn_control_soft_delete"], ["0108", "decision_performance"],
+        ["0109", "turn_control_attempt_fence"], ["0110", "session_events_after_seq_zero"], ["0111", "provider_delete_moves_sessions"],
         ["9001", "dispatcher_delegation"],
     ]);
     assert.equal(list.at(-1).sql, dispatcherDelegationMigration("s"));

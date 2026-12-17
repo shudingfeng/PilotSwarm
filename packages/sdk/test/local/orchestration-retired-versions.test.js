@@ -6,7 +6,7 @@
  *                 (while deleteSession remains allowed for cleanup)
  *   - Boundary 4: PilotSwarmWorker Duroxide sentinel fails retired instances
  *                 in 1 turn with 0 retries, and worker capabilities advertise
- *                 only active versions (1.0.82..1.0.86 and this fork's 1.0.1000 and 1.0.1001).
+ *                 only active versions (1.0.82..1.0.88 and this fork's 1.0.1000 to 1.0.1002).
  *
  * Runs against both PostgreSQL 16 and HorizonDB.
  * Run: npx vitest run test/local/orchestration-retired-versions.test.js
@@ -390,7 +390,7 @@ describe("retired session orchestration versions (1.0.26..1.0.81)", () => {
                 seeded.push({ version, realisticHistory, ...entry });
             }
 
-            // Start the real worker with active 1.0.82..1.0.86, 1.0.1000 and 1.0.1001 handlers + 1.0.26..1.0.81 sentinels.
+            // Start the real worker with active 1.0.82..1.0.88, 1.0.1000, 1.0.1001 and 1.0.1002 handlers + 1.0.26..1.0.81 sentinels.
             worker = new PilotSwarmWorker({
                 store: env.store,
                 duroxideSchema: env.duroxideSchema,
@@ -412,8 +412,11 @@ describe("retired session orchestration versions (1.0.26..1.0.81)", () => {
                 "1.0.84",
                 "1.0.85",
                 "1.0.86",
+                "1.0.87",
+                "1.0.88",
                 "1.0.1000",
                 "1.0.1001",
+                "1.0.1002",
             ]);
 
             for (const { version, realisticHistory, sessionId, orchId } of seeded) {

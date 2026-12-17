@@ -11,8 +11,16 @@ It does **not** own tool implementations or Copilot SDK session state. Those
 live in worker activities and the session manager.
 
 Primary source: [`packages/sdk/src/orchestration/`](../../../packages/sdk/src/orchestration).
-The current latest version is `1.0.1001`, a number of this fork's own range:
-its `1.0.1000` plus conditional question answers (see
+The current latest version is `1.0.1002`, a number of this fork's own range:
+upstream's `1.0.88` plus this fork's owner routing (`1.0.1000`) and conditional
+question answers (`1.0.1001`); `FORK_ORCHESTRATION_BASES` names 1.0.88 as its
+base. 1.0.88 is 1.0.87 plus, among upstream's 0.8.26 changes, a session that
+keeps its error state when its retries run out (a durable `session.error` event
+and a failed `[CHILD_UPDATE]` to its parent), a delete that reports a failed
+delete, one limit of 100 children and an opening prompt recorded once across
+its attempts; 1.0.87 is 1.0.86 plus a child's lifecycle in its turn-end notice
+(`CHANGELOG.md`). 1.0.1001, also this fork's, is its `1.0.1000` plus
+conditional question answers (see
 [Conditional question answers](#conditional-question-answers-101001)).
 1.0.1000, also this fork's, is upstream's 1.0.86 plus owner routing (see
 [Owner routing and capacity requests](#owner-routing-and-capacity-requests-101000)).
@@ -26,10 +34,10 @@ workflow request turns). The intake ships switched off: no worker sets the
 `workflowIntake` capability, so no send creates a durable exchange, and a
 Workflow's messages reach a session through the session queue as before. Frozen prior versions live as siblings (single files
 `packages/sdk/src/orchestration_1_0_47.ts` … `_1_0_51.ts`, then directories
-`orchestration_1_0_52/` … `orchestration_1_0_86/`, then this fork's
-`orchestration_1_0_1000/`) and run unchanged for any
+`orchestration_1_0_52/` … `orchestration_1_0_88/`, then this fork's
+`orchestration_1_0_1000/` and `orchestration_1_0_1001/`) and run unchanged for any
 in-flight execution that started against them. The sections below describe
-1.0.82's queue and turn behaviour, which 1.0.83 to 1.0.1001 keep; the intake's
+1.0.82's queue and turn behaviour, which 1.0.83 to 1.0.1002 keep; the intake's
 additions are in the intake design, and tool composition's and the titles' in
 `docs/proposals/workflows/tool-composition.md` and
 `docs/proposals/workflows/controller-1-1-and-admission.md`.
@@ -58,6 +66,11 @@ with a durable, request-stable receipt (see
 [Conditional question answers](#conditional-question-answers-101001)). Legacy
 answers keep their behavior, and a session that asks no question schedules
 what 1.0.1000 schedules, but for the answer protocol each status advertises.
+
+In 1.0.1002, upstream's 1.0.87 and 1.0.88 changes join this fork's: without an
+owner tag, the fast policy or a question, it yields what upstream's 1.0.88
+yields, but for the answer protocol each status advertises, on the lives that
+`test/unit/orchestration-freeze-1-0-88.test.mjs` drives.
 
 ### Conditional question answers (1.0.1001)
 
@@ -117,6 +130,17 @@ the shared latest constant. Hash tests pin its 12 files
 (`test/unit/orchestration-freeze-1-0-1000.test.mjs`), which also check that
 1.0.1001 drops none of its lines; no prior frozen tree is edited.
 `FORK_ORCHESTRATION_BASES` names 1.0.1000 as 1.0.1001's base.
+
+Merging upstream's 1.0.87 and 1.0.88 (upstream's main at `f4e27c69`) changed
+what the live tree yields again, so 1.0.1001 is frozen in
+`orchestration_1_0_1001/` as this fork's main ran it (`78cc687a`) but for its
+version line: its header, its own `proxy-contract.ts` and its imports are
+unchanged. Upstream's 1.0.88 is frozen in `orchestration_1_0_88/` the way
+upstream froze 1.0.87. Hash tests pin both trees
+(`test/unit/orchestration-freeze-1-0-1001.test.mjs` and
+`orchestration-freeze-1-0-88.test.mjs`), and each frozen copy must replay the
+lives of `test/helpers/orchestration-replay-lives.mjs` effect for effect as the
+build it was frozen from recorded them. The live tree is 1.0.1002.
 
 ---
 
@@ -560,7 +584,8 @@ or SDK change broke the binding), the worker warns once and counts it as
 `pilotswarm.copilot_runtime.exits{outcome="unclaimed"}`: that client runs
 unwatched, as before #329. `runtime-loss.test.js` kills a runtime found by its
 process tree, not through the monitor, so it catches such a break. An exit
-after startup is logged with its pid, exit code, signal and the warm sessions
+after startup is logged with its pid, exit code, signal, the `oom_score_adj`
+the worker gave it (if `copilotRuntimeOomScoreAdj` is set) and the warm sessions
 on that runtime, and counted on `pilotswarm.copilot_runtime.exits`. An exit
 heard while the SDK is starting the same client is decided when the start
 settles: the SDK's own restart stops the previous runtime first.
@@ -586,6 +611,78 @@ a turn or by a spawn or workflow capture. The idle eviction sweep, the one
 live legacy publish path, never publishes a local dir whose turn sentinel is
 dirty or whose turn was cut: it deletes the dir with a warning trace, and the
 last committed snapshot stays authoritative.
+
+At the exit, the worker kills the tool shells (sync or background) of every
+session on that runtime that were still running at the session's last
+listing (#385). It also kills the daemons left in a shell's own process
+session or group, when that session or group could be bound at a listing.
+Shells run in their own session, so they outlive the runtime, and no runtime
+is left to cancel them. The worker lists each session's shells while the
+runtime runs (on `session.background_tasks_changed`), because only then can a
+shell's session be told apart from the runtime's. A list answered after the
+exit, including a teardown's or a shutdown's, binds and cancels nothing. A
+kill counts as done only when every process it had to check was signalled or
+proven gone; otherwise the shell stays listed and is killed again at the
+session's next teardown. When the handle is still open and the exit cannot
+read the process table in full before it signals anything, it signals nothing
+and leaves every bound shell to the next kill: the teardown, or the handle's
+close when the teardown ran no kill after the exit. During a worker shutdown's
+stop, it leaves the shutdown's kill only the shells that kill tries in full:
+those the shutdown's list found with the handle's scope, when the handle has
+one, and bound either to the handle's process or to no process (the
+shutdown's kill then uses the handle's). It kills the others as far as the
+table can be read. A child left out of the table would otherwise be lost once
+its shell died and it was re-parented.
+The shell also keeps the processes below it that the
+kill could not read or signal; the next kill tries each by its own pid and
+start time, so it is still reached after the shell died and it was
+re-parented. Each process is walked once per shell, and once the deadline has
+passed a kept process is kept without a walk. A process the worker cannot
+read (a `/proc` that hides it) is not found. Each signal reads its target
+again first (`/proc`, or `ps -p` elsewhere), so a pid that changed hands since
+the table was read is spared. The kill of listed shells sweeps a shell's
+session or group whose leader is gone only when it saw that leader, with its
+recorded start, before it signalled anything (in its first table, or by a read
+of that pid; a zombie leader counts). Otherwise the id may lead another
+session or group by now: it skips that sweep, though it still kills the
+shell's own tree, and when live processes remain there the shell stays
+unconfirmed (#453). A kill with a deadline starts no read after it:
+a `ps` read gives up at it, and a `/proc` table read finishes the file it is
+reading and reads no more; rows left unread leave the kill unconfirmed. The
+reads that bind a teardown's shells and a shutdown's listed shells, and the
+checks that each still runs, have the same deadline. A shell is bound only
+from a table whose read started in time, and a task that reports a new pid
+loses its old binding until one is read. A shutdown list whose table is not
+read in full by its deadline uses the shells listed earlier. On Linux, a
+start becomes a time with the boot time (`/proc/stat`) and the clock tick
+rate (`/proc/self/auxv`). Both are read once, before the first table or
+process read in time whose starts are converted, and never after a deadline;
+a kill compares raw starts and never reads them. A start that cannot be
+converted in time leaves its shell unbound, and its task counts as
+running. A
+teardown's kill has the teardown's deadline, shared with its cancel, and a
+kill at the handle's close has its caller's deadline when there is one; the
+kill at the exit has none. A teardown is the session's last kill: it signals
+what a partial table shows, and what it cannot confirm in time is logged as a
+warning and not retried. A listed shell that
+could not be bound is not signalled; the exit logs it as a warning. Shells on
+a handle already closed (destroyed before the exit kill ran) are killed as far
+as the table can be read, and what is left is logged as a warning and not
+retried. At a worker shutdown, the
+shutdown's own kill tries the shells its list before the stop found, with the
+processes their handle kept since; a shell that list could not bind again
+keeps its earlier process identity, not its earlier scope. The shutdown's kill
+logs only what it ended.
+Not covered: a shell started just before the exit, a daemon whose shell had
+already ended, a daemon in a session or group whose leader ended and was
+reaped before the kill (for example, an earlier kill ended it, or the shell led
+it and ended after it was last listed), a session or group id that passes to a
+new leader during one kill and whose new leader exits before the sweep, a
+child that a kept process starts after the first kill, once that process dies,
+a child left out of a partial process table at the session's last kill, and,
+during a worker shutdown, a daemon in the scope of a shell the shutdown's list
+bound differently when the exit cannot read that scope. Ending the whole
+process tree on an exit belongs in the SDK. POSIX only.
 
 With a versioned session store, the retry starts a fresh runtime and its
 preamble resumes from the last committed snapshot on whichever worker takes
@@ -754,21 +851,23 @@ declare, so an old worker never fetches those activities. The commands are in
 Run one image per database and leave no old workers in another namespace.
 
 1.0.84 (tool composition) and 1.0.85 (durable titles), released together in
-v0.8.12, 1.0.86 (a spawned child's workspace selection, v0.8.13) and this
-fork's 1.0.1000 (owner routing, on 1.0.86) and 1.0.1001 (conditional question
-answers, on 1.0.1000) keep the same version pattern and the same stop, deploy,
-start upgrade. 1.0.83 is frozen in `orchestration_1_0_83/`,
-as v0.8.11 released it but for its version literal; 1.0.84, 1.0.85, 1.0.86 and
-1.0.1000 are frozen in `orchestration_1_0_84/`, `orchestration_1_0_85/`,
-`orchestration_1_0_86/` and `orchestration_1_0_1000/`, each as it ran but for
-its version and contract literals (1.0.85 as v0.8.12 released it, 1.0.86 as
-v0.8.13 did, 1.0.1000 as this fork's main had it at its upstream 0.8.21 merge).
-Each stays registered beside 1.0.82: in-flight histories of any of them replay
-on their frozen copy, and each such session moves to 1.0.1001 at its next
-continue-as-new, with everything its version carries, its intake state
-included. A pending question that a 1.0.1000 or older session carries keeps no
-occurrence token, so a conditional answer to it is `stale` until the session
-asks again.
+v0.8.12, 1.0.86 (a spawned child's workspace selection, v0.8.13), upstream's
+1.0.87 (v0.8.25) and 1.0.88 (v0.8.26), and this fork's 1.0.1000 (owner routing,
+on 1.0.86), 1.0.1001 (conditional question answers, on 1.0.1000) and 1.0.1002
+(its 1.0.1001 on upstream's 1.0.88) keep the same version pattern and the same
+stop, deploy, start upgrade. 1.0.83 is frozen in `orchestration_1_0_83/`,
+as v0.8.11 released it but for its version literal; 1.0.84, 1.0.85, 1.0.86,
+1.0.87, 1.0.88, 1.0.1000 and 1.0.1001 are frozen in `orchestration_1_0_84/` to
+`orchestration_1_0_88/`, `orchestration_1_0_1000/` and `orchestration_1_0_1001/`,
+each as it ran but for its version literal and, in 1.0.84, 1.0.85 and 1.0.1000,
+its contract literal (1.0.85 as v0.8.12 released it, 1.0.86 as v0.8.13 did,
+1.0.1000 as this fork's main had it at its upstream 0.8.21 merge, 1.0.1001 as
+it had it at `78cc687a`). Each stays registered beside 1.0.82: in-flight
+histories of any of them replay on their frozen copy, and each such session
+moves to 1.0.1002 at its next continue-as-new, with everything its version
+carries, its intake state included. A pending question that a 1.0.1000 or
+older session (or a 1.0.87 or 1.0.88 one) carries keeps no occurrence token, so
+a conditional answer to it is `stale` until the session asks again.
 
 For 1.0.1000, deploy the workers before turning on owner routing on the portal.
 An owner-tagged activity runs only on a worker that declares the owner's tag,
@@ -805,7 +904,7 @@ Sub-agents are first-class orchestration state. The parent tracks them in
 
 | Action | Effect |
 |---|---|
-| `spawn_agent` | enforce nesting cap (`MAX_NESTING_LEVEL = 2`) and count cap (`MAX_SUB_AGENTS = 50`); resolve agent definition if `agentName` given; build child config (model / tools / system message); `manager.spawnChildSession`; push entry; queueFollowup `[SYSTEM: Sub-agent spawned…]` |
+| `spawn_agent` | enforce nesting cap (`MAX_NESTING_LEVEL = 2`) and count cap (`MAX_SUB_AGENTS = 100`); resolve agent definition if `agentName` given; build child config (model / tools / system message); `manager.spawnChildSession`; push entry; queueFollowup `[SYSTEM: Sub-agent spawned…]` |
 | `message_agent` | `manager.sendToSession(child, msg)` |
 | `check_agents` | poll `getSessionStatus` for each tracked agent, update local status, return summary as followup |
 | `list_sessions` | `manager.listSessions(filters)` and return as followup |
@@ -885,8 +984,14 @@ termination string (`"done"` / `"cancelled"` / `"deleted"` / `"failed"`).
 `runLoop` returns it on the next check.
 
 For `delete`, `cancelSession` additionally enumerates descendants via
-`getDescendantSessionIds` and calls `deleteSession` on each before deleting
-self.
+`getDescendantSessionIds` and calls `deleteSession` on each (non-fatal) before
+deleting self with `{ skipOrchestrationCancel: true }` (v1.0.88). The shared
+`deleteSession` activity retries transient PostgreSQL faults under
+`cmsRetryCritical`. On self-delete success, `cancelSession` writes the
+`"Session deleted"` command response and sets `orchestrationResult = "deleted"`.
+If self-delete still fails after retries, `cancelSession` writes an error
+command response, publishes `customStatus.status = "failed"`, attempts
+`updateCmsState(..., "failed", ...)`, and sets `orchestrationResult = "failed"`.
 
 In 1.0.1000, the `destroySession` of an owner-tagged session (in
 `completeSession`, `cancelSession` and `failPendingShutdown`) is raced against
@@ -1014,24 +1119,33 @@ Except on Windows, the worker also kills what each shell left behind:
   deadline, so nothing is signalled after the caller gives up.
 - An eviction sweep tears down up to eight sessions at a time.
 
-This also works when the worker is PID 1 of its container, as in the deploy
-images. A killed process whose parent has gone is reaped only if PID 1 is a
-reaping init, such as `tini` or `docker run --init`. Otherwise it stays a
-zombie, which holds only its PID slot.
+This also works when the worker runs as PID 1 of a custom container. The
+deploy images (`deploy/Dockerfile.worker` and `deploy/Dockerfile.portal`)
+install `tini` and run it as PID 1 (`ENTRYPOINT ["tini", "--", "node", ...]`),
+so orphaned processes killed during teardown are reaped instead of staying as
+zombies. In a custom container whose PID 1 does not reap, run it with
+`docker run --init`, use a reaping init, or enable
+`shareProcessNamespace: true`; otherwise a killed orphan stays a zombie and
+holds only its PID slot.
 
 **Shutdown.** A running turn must still be ended by `CopilotClient.stop()`,
 which aborts it so the attempt saves nothing. Cancelling its shells first
 would end the turn's tool call before that. So a shutdown lists and records
-each warm session's shells (bounded at 5 s), stops the runtimes, and kills
-each runtime's listed shells as soon as that runtime has stopped. These kills
-have no deadline.
+each warm session's shells (bounded at 5 s, its process reads included),
+stops the runtimes, and kills each runtime's listed shells as soon as that
+runtime has stopped. These kills have no deadline.
 
 **Not covered.** These need support in the Copilot runtime:
 
 - a shell started between the shutdown's list and the stop;
 - a process that starts its own session;
 - a daemon left by a shell that had ended before the teardown (the runtime
-  reports the shell completed, so the worker never saw it run).
+  reports the shell completed, so the worker never saw it run);
+- a daemon in a listed shell's session or group whose leader had ended
+  before the kill began, since that id may lead another session or group by
+  then (#453);
+- a session or group id that passes to a new leader between a teardown's
+  record and its sweep, when that leader exits before the sweep.
 
 ### Lossy handoff
 
@@ -1172,6 +1286,21 @@ as a worker's gate refusal does: an intake invocation the attempt carried is
 noted not sent and parked for the gate, so the busy timer's attempt carries it.
 A `deny` parks it as a non-retryable failure.
 
+In 1.0.1002 a `busy` answer also keeps a session's opening prompt (a bootstrap
+prompt with a sender, such as a spawn's task) recorded once, as upstream's
+1.0.88 does at a worker's gate (`docs/formal/session-orchestration/OpeningPrompt.tla`,
+`Hold`). The hold path writes the prompt's record only when none exists. The
+bit that an earlier attempt's result gave (`promptRecorded`) says that one does;
+without it, the untagged `getSessionTurnHigh` activity, which runs while the
+owner's workers are gone, reads the session row's highest started turn index.
+An earlier attempt that threw after its turn start recorded the prompt and left
+that index at this attempt's. A read that fails gives no answer: the attempt
+fails as one that threw before its turn start, and is retried at the same turn
+index. A turn of machinery alone (a system-only or carried-steers turn) opens
+nothing and reads nothing. The backstop's refusals and the admission hook's
+answers, which also come before turn start, carry the same answer in their
+result.
+
 ### Fast busy policy (1.0.1000)
 
 A session started with `workspaceBusyFastRelease` (a client with the option
@@ -1270,8 +1399,11 @@ src/orchestration_1_0_83/     │
 src/orchestration_1_0_84/     │
 src/orchestration_1_0_85/     │
 src/orchestration_1_0_86/     │
-src/orchestration_1_0_1000/   ┘
-src/orchestration/            ← current latest (1.0.1001, this fork's: its 1.0.1000 plus conditional question answers; 1.0.1000 is upstream's 1.0.86 plus owner routing; 1.0.86 is 1.0.85 plus a spawned child's workspace selection, 1.0.85 is 1.0.84 plus durable titles, 1.0.84 is 1.0.83 plus tool composition, 1.0.83 is 1.0.82 plus the durable workflow intake)
+src/orchestration_1_0_87/     │
+src/orchestration_1_0_88/     │
+src/orchestration_1_0_1000/   │
+src/orchestration_1_0_1001/   ┘
+src/orchestration/            ← current latest (1.0.1002, this fork's: upstream's 1.0.88 plus its 1.0.1000's owner routing and its 1.0.1001's conditional question answers; 1.0.88 is 1.0.87 plus the error state kept at retry exhaustion and upstream's other 0.8.26 changes, 1.0.87 is 1.0.86 plus a child's lifecycle in its turn-end notice; 1.0.1001 is 1.0.1000 plus conditional question answers; 1.0.1000 is upstream's 1.0.86 plus owner routing; 1.0.86 is 1.0.85 plus a spawned child's workspace selection, 1.0.85 is 1.0.84 plus durable titles, 1.0.84 is 1.0.83 plus tool composition, 1.0.83 is 1.0.82 plus the durable workflow intake)
 ```
 
 All registered versions are listed in

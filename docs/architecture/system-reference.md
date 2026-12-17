@@ -292,6 +292,7 @@ These can run on any worker, except a worker started with `ownerOnly`.
 | `getOrchestrationStats` | sessionId | stats | duroxide history size (CAN sizing) |
 | `getWorkerSessionPolicy` | {} | SessionPolicy | Creation-policy gate input |
 | `requestOwnerCapacity` | sessionId, ownerTag | `{ decision, code?, message?, retryAfterMs? }` | Orchestration 1.0.1000: asks the worker's capacity requester before a tagged session's turn; tagged `pilotswarm.owner-capacity.v1`, so only a worker with a requester runs it; answers within about 15 s |
+| `getSessionTurnHigh` | sessionId | `{ turnHigh }` | Orchestration 1.0.1002: the session row's highest started turn index, which a capacity `busy` hold of an opening prompt reads to record the prompt once; untagged, so it runs while the owner's workers are gone |
 | `computeCronAtNextFire` | schedule | timestamp | Next wall-clock cron_at occurrence |
 | `loadKnowledgeIndex` | {} | index | Knowledge/skill retrieval index |
 
@@ -886,8 +887,11 @@ Shared UI surfaces display wall-clock cron as `cron` with the next fire in the c
 | 1.0.84 | — | Frozen, replay-only — pinned spawn grants and subtree tool ceilings, `tool-composition-v1` (v0.8.12) |
 | 1.0.85 | — | Frozen, replay-only — durable session titles (v0.8.12) |
 | 1.0.86 | — | Frozen, replay-only — a spawned child's workspace selection (v0.8.13) |
+| 1.0.87 | — | Frozen, replay-only — a child's lifecycle in its turn-end notice (v0.8.25) |
+| 1.0.88 | — | Frozen, replay-only — the error state kept at retry exhaustion, a failed delete reported, one limit of 100 children and an opening prompt recorded once (v0.8.26) |
 | 1.0.1000 | — | Frozen, replay-only — this fork's own number: 1.0.86 plus owner routing tags, capacity requests and the fast busy policy (see [orchestration design](./orchestration/design.md)) |
-| **1.0.1001** | — | **Current** — this fork's own number: 1.0.1000 plus conditional question answers, an occurrence token per question and request-stable answer receipts (see [orchestration design](./orchestration/design.md#conditional-question-answers-101001)) |
+| 1.0.1001 | — | Frozen, replay-only — this fork's own number: 1.0.1000 plus conditional question answers, an occurrence token per question and request-stable answer receipts (see [orchestration design](./orchestration/design.md#conditional-question-answers-101001)) |
+| **1.0.1002** | — | **Current** — this fork's own number: upstream's 1.0.88 plus this fork's owner routing (1.0.1000) and conditional question answers (1.0.1001) (see [orchestration design](./orchestration/design.md)) |
 
 **Versioning rule:** Changing yield sequences requires a new version. Existing
 in-flight orchestrations replay against their recorded version; the registry

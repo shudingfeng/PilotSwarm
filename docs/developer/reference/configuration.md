@@ -47,6 +47,7 @@ AZURE_STORAGE_CONTAINER=copilot-sessions
 # PILOTSWARM_WORKER_CONCURRENCY=2
 # PILOTSWARM_TURN_TIMEOUT_MS=1200000
 # PILOTSWARM_COPILOT_CLIENT_IDLE_STOP_MS=30000
+# PILOTSWARM_COPILOT_RUNTIME_OOM_SCORE_ADJ=1000
 ```
 
 > **Provider types and models** are declared in `.model_providers.json`, usually
@@ -479,6 +480,20 @@ Duroxide runtime concurrency, and process-wide worker limits.
   readable row is not. Other sessions are unchanged. Default: `0`, which
   gives system sessions the CLI's built-in tools too and sets neither option.
   Leave it off if an app's system agents need tools beyond PilotSwarm's.
+- `PILOTSWARM_COPILOT_SDK_V2`
+  Forces the Copilot SDK for every session on the worker. Unset or empty
+  (default): the `copilot.sdk_v2` feature flag decides for each session owner
+  at every turn. `v2` (or `true`, `1`) runs every session on
+  `@microsoft/copilot-sdk` 2.x; `v1` (or `false`, `0`) on
+  `@github/copilot-sdk` 1.x, whatever the flag says. The two runtimes resume
+  each other's sessions, so a change takes effect at a session's next turn.
+  `COPILOT_CLI_PATH_V1` and `COPILOT_CLI_PATH_V2` override each SDK's runtime
+  binary; SDK 2 ignores a plain `COPILOT_CLI_PATH`. See
+  `docs/proposals/copilot-sdk-v2-feature-switch.md`. `PILOTSWARM_SCRUB_CLI_ENV`,
+  `PILOTSWARM_CLI_SECRET_ENV_VARS` and `PILOTSWARM_CLI_DISABLE_HOOKS` apply to
+  SDK 1 only: while one of them is on, an SDK 2 client refuses to start rather
+  than start its CLI without it ([Copilot CLI Environment](#copilot-cli-environment),
+  [Copilot CLI Hooks](#copilot-cli-hooks)).
 - `PILOTSWARM_COPILOT_CLIENT_IDLE_STOP_MS`
   Stops a pooled Copilot runtime (one `copilot` process per credential,
   transport and workspace root) after it has had no session and no
@@ -490,6 +505,48 @@ Duroxide runtime concurrency, and process-wide worker limits.
   `PilotSwarmWorker({ copilotClientIdleStopMs })` option takes precedence. It
   is parsed the same way, except that a number is rounded down, and an
   invalid option falls back to the default, not to the env var.
+- `PILOTSWARM_COPILOT_RUNTIME_OOM_SCORE_ADJ`
+  Linux only. Gives each Copilot runtime the worker starts this
+  `oom_score_adj`, a whole number from -999 to 1000. Unset by default: nothing
+  is written. When memory runs out, the kernel's OOM killer kills the process
+  with the highest memory use plus `oom_score_adj`/1000 of the memory limit.
+  `1000` is the useful value: a killed runtime is replaced and its turns
+  retry, while a killed worker drops every session. The score is written as
+  the runtime starts, so the tools it starts afterwards inherit it. The
+  worker's own score never changes. Limits:
+  - It is a preference, not a guarantee.
+  - Where the kernel kills a container's processes together
+    (`memory.oom.group=1`, which Kubernetes 1.28+ sets on cgroup v2 unless the
+    kubelet's `singleProcessOOMKill` is true), it does not help when the
+    container reaches its own limit. When the whole node runs out, a runtime
+    at `1000` can make the kernel pick the worker's container and kill all of
+    it.
+  - `-1000` (never kill) is refused. A value below the worker's own score is
+    not written; when the worker cannot read its own score, only 0 or more is
+    written. At startup the worker warns when the value is not above its own
+    score, if it can read that score.
+  - A killed runtime's turn is retried. A runtime killed again and again can
+    repeat a turn and its side effects. The worker tries to kill the tool
+    shells it last listed for a killed runtime, and the daemons in a shell's
+    own process session or group when it can bind them. Some can still
+    outlive it and run alongside the retry, for example a shell started just
+    before the exit; see
+    [the design](../../architecture/orchestration/design.md).
+  - It does not cover the short runtimes that list models or write title
+    summaries, tool handlers that run in the worker, workflow scripts the
+    worker starts, or the optional regen distiller: they keep the worker's
+    score. Only processes a runtime starts after the write inherit it. So a
+    handler or workflow script that uses a lot of memory can make the kernel
+    kill runtimes, again and again, instead of it. A tool a runtime started
+    that uses a lot of memory is itself the likelier victim, which is a tool
+    failure, not a runtime loss.
+  - The worker writes only when `/proc` shows its own PID namespace. A failed
+    write logs a warning (repeats are counted, not logged each time) and the
+    runtime keeps its score.
+
+  The `PilotSwarmWorker({ copilotRuntimeOomScoreAdj })` option takes
+  precedence; `null` there means unset, without reading the env var.
+  An invalid value logs a warning and sets nothing.
 - Duroxide lock settings. Each has a matching `PilotSwarmWorker` option
   (`workerLockTimeoutMs`, `workerLockRenewalBufferMs`, `orchestratorLockTimeoutMs`,
   `orchestratorLockRenewalBufferMs`, `sessionLockTimeoutMs`,
@@ -524,6 +581,7 @@ PILOTSWARM_ORCHESTRATION_CONCURRENCY=2
 PILOTSWARM_WORKER_CONCURRENCY=2
 PILOTSWARM_TURN_TIMEOUT_MS=1200000
 PILOTSWARM_COPILOT_CLIENT_IDLE_STOP_MS=30000
+PILOTSWARM_COPILOT_RUNTIME_OOM_SCORE_ADJ=1000
 PILOTSWARM_WORKER_LOCK_TIMEOUT_MS=10000
 PILOTSWARM_ORCHESTRATOR_LOCK_TIMEOUT_MS=60000
 PILOTSWARM_ORCHESTRATOR_LOCK_RENEWAL_BUFFER_MS=45000
@@ -675,6 +733,7 @@ new PilotSwarmWorker({
     ownerTag: "owner.<subject>", // owner routing: also run this owner's sessions (default: none)
     ownerOnly: false,        // owner routing: run only this owner's sessions, nothing else (needs ownerTag)
     copilotClientIdleStopMs: 30_000, // stop an unused pooled Copilot runtime after this long; 0 keeps it
+    copilotRuntimeOomScoreAdj: 1000, // Linux: prefer Copilot runtimes over the worker as OOM victims; unset by default
     workflowScripts: { enabled: true },  // run workflow script states; on by default (env PILOTSWARM_WORKFLOW_SCRIPTS=0 turns them off)
 
     // Blob storage for session dehydration
@@ -693,6 +752,8 @@ new PilotSwarmWorker({
   `PILOTSWARM_TURN_TIMEOUT_MS`, then the 20-minute SDK default. The idle
   runtime stop works the same way: `copilotClientIdleStopMs`, then
   `PILOTSWARM_COPILOT_CLIENT_IDLE_STOP_MS`, then 30 seconds.
+  `copilotRuntimeOomScoreAdj` wins over
+  `PILOTSWARM_COPILOT_RUNTIME_OOM_SCORE_ADJ`; with neither, nothing is written.
 
 ### Copilot CLI Environment
 

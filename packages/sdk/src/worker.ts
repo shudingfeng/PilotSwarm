@@ -8,8 +8,10 @@ import { workflowScriptsEnabledFromEnv } from "./workflow/scripts-gate.js";
 import { skillsIndexLine, skillsIndexSection, WORKFLOW_SKILLS_DIR, WORKFLOW_TEST_MODE_SKILLS_DIR } from "./workflow/guidance.js";
 import { workflowTestModeFromEnv } from "./workflow/test-mode-switch.js";
 import { resolveNativeSubagents } from "./native-subagents.js";
+import { parseCopilotSdkVersionEnv } from "./copilot-sdk-version.js";
 import { FeatureFlagCache } from "./feature-flag-cache.js";
 import { SessionManager, packageAgentKey, agentOwnerKey, DEFAULT_COPILOT_CLIENT_IDLE_STOP_MS, type AgentCopyEntry, type AgentPromptEntry } from "./session-manager.js";
+import { oomScorePreferenceWarning, parseOomScoreAdj, readOwnOomScoreAdj } from "./oom-score.js";
 import { loadAdminScope, ADMIN_SCOPE_POLICY_VERSION } from "../api/src/admin-scope.js";
 import { SessionBlobStore, createSessionBlobStore } from "./blob-store.js";
 import { FilesystemArtifactStore, FilesystemSessionStore, type ArtifactStore, type SessionStateStore } from "./session-store.js";
@@ -197,6 +199,34 @@ export function resolveCopilotClientIdleStopMs(
     return DEFAULT_COPILOT_CLIENT_IDLE_STOP_MS;
 }
 
+/**
+ * @internal Resolve the Copilot runtime's oom_score_adj (issue 441): explicit option > deployment env > none.
+ * Only a whole number from -999 to 1000 is accepted; anything else is ignored with a warning and sets none. An
+ * option of null is unset and does not fall back to the env var.
+ */
+export function resolveCopilotRuntimeOomScoreAdj(
+    explicitValue: unknown,
+    envValue: unknown = process.env.PILOTSWARM_COPILOT_RUNTIME_OOM_SCORE_ADJ,
+): number | undefined {
+    const [raw, name] = explicitValue !== undefined
+        ? [explicitValue, "copilotRuntimeOomScoreAdj"]
+        : [envValue, "PILOTSWARM_COPILOT_RUNTIME_OOM_SCORE_ADJ"];
+    if (raw === undefined || raw === null || (typeof raw === "string" && raw.trim() === "")) return undefined;
+    const value = parseOomScoreAdj(raw);
+    if (value !== undefined) return value;
+    let shown: string;
+    try {
+        shown = typeof raw === "string" ? JSON.stringify(raw) : String(raw);
+    } catch {
+        shown = `(${typeof raw})`;
+    }
+    console.warn(
+        `[PilotSwarmWorker] ignoring ${name}=${shown}: expected a whole number from -999 to 1000; ` +
+        "the Copilot runtime keeps its inherited oom_score_adj.",
+    );
+    return undefined;
+}
+
 export { buildSystemAgentBootstrapPayload } from "./system-agents.js";
 
 /**
@@ -269,7 +299,7 @@ interface PackageDirProvenance {
 }
 
 export class PilotSwarmWorker {
-    private config: PilotSwarmWorkerOptions & { waitThreshold: number };
+    private config: Omit<PilotSwarmWorkerOptions, "copilotRuntimeOomScoreAdj"> & { waitThreshold: number; copilotRuntimeOomScoreAdj?: number };
     private _sessionMessageScope: SessionMessageScope;
     private sessionManager: SessionManager;
     private sessionStore: SessionStateStore | null = null;
@@ -297,7 +327,7 @@ export class PilotSwarmWorker {
     private _shutdownWaiters: Array<{ resolve: (code: number) => void; reject: (error: unknown) => void }> = [];
     /** Owner routing: whether the running runtime declares the capacity tag. */
     private _declaresOwnerCapacity = false;
-    private _spawnSdkClient: Promise<{ stop(): Promise<void>; _workflowAgentModelCheck(): any; _workflowDecisionCapability(): any; _workflowDecisionProviderBindings(): any }> | null = null;
+    private _spawnSdkClient: Promise<{ stop(): Promise<void>; _workflowAgentModelCheck(): any; _workflowDecisionAdmission(): any }> | null = null;
     /** Worker-level tool registry — name → Tool. */
     private toolRegistry = new Map<string, Tool<any>>();
     /** Loaded skill directories from plugins + direct config. */
@@ -445,6 +475,7 @@ export class PilotSwarmWorker {
             waitThreshold: options.waitThreshold ?? 30,
             turnTimeoutMs: resolveWorkerTurnTimeoutMs(options.turnTimeoutMs),
             copilotClientIdleStopMs: resolveCopilotClientIdleStopMs(options.copilotClientIdleStopMs),
+            copilotRuntimeOomScoreAdj: resolveCopilotRuntimeOomScoreAdj(options.copilotRuntimeOomScoreAdj),
         };
         // Read here so a bad value stops the worker before its first turn.
         // Attaches read the attach timeout again when they run.
@@ -577,6 +608,7 @@ export class PilotSwarmWorker {
                 turnInactivityTimeoutMs: options.turnInactivityTimeoutMs,
                 cliAbortTimeoutMs,
                 copilotClientIdleStopMs: this.config.copilotClientIdleStopMs,
+                copilotRuntimeOomScoreAdj: this.config.copilotRuntimeOomScoreAdj,
             },
             effectiveSessionStateDir,
         );
@@ -1125,8 +1157,20 @@ export class PilotSwarmWorker {
             `[worker] runtime storage provider=${storage.runtime.provider}, enhancedFacts=${enhancedFactStore ? "on" : "off"}, graph=${this.graphStore ? "on" : "off"}; ` +
             `postgres pools: duroxidePgPoolMax=${process.env.DUROXIDE_PG_POOL_MAX ?? "(unset)"}, ` +
             `cmsPoolMax=${cmsPoolMax}, factsPoolMax=${factsPoolMax}; ` +
-            `turnTimeoutMs=${this.config.turnTimeoutMs}, copilotClientIdleStopMs=${this.config.copilotClientIdleStopMs}`,
+            `turnTimeoutMs=${this.config.turnTimeoutMs}, copilotClientIdleStopMs=${this.config.copilotClientIdleStopMs}, ` +
+            `copilotRuntimeOomScoreAdj=${this.config.copilotRuntimeOomScoreAdj ?? "(unset)"}`,
         );
+        if (this.config.copilotRuntimeOomScoreAdj !== undefined) {
+            const configured = this.config.copilotRuntimeOomScoreAdj;
+            const own = readOwnOomScoreAdj();
+            console.log(
+                `[PilotSwarmWorker] Copilot runtime oom_score_adj configured: ${configured}` +
+                (process.platform !== "linux" ? ` (ignored: ${process.platform} is not Linux)`
+                    : own === undefined ? " (this worker's own score is unreadable)" : ` (this worker's own: ${own})`),
+            );
+            const warning = oomScorePreferenceWarning(configured, own);
+            if (warning) console.warn(warning);
+        }
         this.sessionManager.setFactStore(this.factStore);
         this.sessionManager.setGraphStore(this.graphStore);
 
@@ -1401,8 +1445,7 @@ export class PilotSwarmWorker {
                         scripts: workflowScriptSettings.enabled,
                         ...(packageWorkflows ? { packageWorkflows } : {}),
                         checkAgentModel: sdkClient._workflowAgentModelCheck(),
-                        decisionCapability: sdkClient._workflowDecisionCapability(),
-                        resolveDecisionProviderBindings: sdkClient._workflowDecisionProviderBindings(),
+                        ...sdkClient._workflowDecisionAdmission(),
                         describeAgentTools: (node, binding, caller, agent) => this.sessionManager.describeWorkflowAgentTools(node, binding, caller, agent),
                         testMode: workflowTestModeFromEnv(),
                         resolveAgent: createWorkflowAgentResolver({
@@ -1508,6 +1551,7 @@ export class PilotSwarmWorker {
         const evictAfterMs = Number.isFinite(rawEvictMs) ? rawEvictMs : 2_100_000; // 35 min
         if (evictAfterMs > 0 && this.sessionStore) {
             this._evictionTimer = setInterval(() => {
+                // TLA+: docs/formal/session-consistency/TurnConsistency.tla Sweep
                 void this.sessionManager.sweepIdleSessions(evictAfterMs)
                     .then((count) => {
                         if (count > 0) {
@@ -1637,6 +1681,7 @@ export class PilotSwarmWorker {
      * (default 5 s). A call while a graceful shutdown is in progress joins it,
      * with that shutdown's budgets.
      */
+    // TLA+: docs/formal/session-consistency/TurnConsistency.tla Sweep, Crash
     async gracefulShutdown(opts: { drainTimeoutMs?: number; releaseTimeoutMs?: number } = {}): Promise<void> {
         if (this._gracefulShutdown) return this._gracefulShutdown;
         const shutdown = (async () => {
@@ -2285,7 +2330,9 @@ export class PilotSwarmWorker {
                 health: this._collectWorkerHealth(),
                 state: {
                     "feature-flags": { ...this._featureFlags?.state,
-                        nativeCapability: resolveNativeSubagents(this.config.nativeSubagents) },
+                        nativeCapability: resolveNativeSubagents(this.config.nativeSubagents),
+                        // PILOTSWARM_COPILOT_SDK_V2 beats copilot.sdk_v2 on this worker.
+                        copilotSdkOverride: parseCopilotSdkVersionEnv() ?? null },
                     "agent-packages": {
                         epoch: this._agentPackagesEpoch,
                         installed: this._agentPackagesInstalled,

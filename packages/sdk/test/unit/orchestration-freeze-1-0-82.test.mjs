@@ -71,7 +71,7 @@ test("the registry freezes 1.0.82 on its copy and registers a later version, fro
     assert.match(registry, new RegExp(`\\{ version: DURABLE_SESSION_LATEST_VERSION, handler: ${LATEST_HANDLER} \\}`));
     assert.ok(read("orchestration-version.ts").includes(`export const DURABLE_SESSION_LATEST_VERSION = "${DURABLE_SESSION_LATEST_VERSION}";`));
     // Every later frozen copy is imported from its own directory, never from the live tree.
-    for (const version of ["1.0.83", "1.0.84", "1.0.85", "1.0.86"]) {
+    for (const version of ["1.0.83", "1.0.84", "1.0.85", "1.0.86", "1.0.87", "1.0.88"]) {
         const name = version.replaceAll(".", "_");
         assert.match(registry, new RegExp(`import \\{ durableSessionOrchestration_${name} \\} from "\\.\\/orchestration_${name}\\/index\\.js";`));
     }

@@ -47,6 +47,8 @@ const GOLDEN_SURFACE = [
     "runtime.manager.getDescendantSessionIds",
     "runtime.manager.getOrchestrationStats",
     "runtime.manager.getSessionStatus",
+    // 1.0.1002 (issue 513 at the capacity gate): the session row's highest started turn, for an opening prompt it holds.
+    "runtime.manager.getSessionTurnHigh",
     "runtime.manager.getWorkerSessionPolicy",
     "runtime.manager.listChildSessions",
     "runtime.manager.listModels",

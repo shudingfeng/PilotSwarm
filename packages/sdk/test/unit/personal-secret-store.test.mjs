@@ -133,7 +133,7 @@ function storeOver({ secretStore = fakeSecretStore(), github = fakeGitHub(), ans
     const pool = fakePool({
         cms_provider_create: [{ name: "carol-ghcp", type_id: "github-copilot", class: "personal" }],
         cms_provider_update_personal_credential: [{ name: "carol-ghcp", type_id: "github-copilot", class: "personal" }],
-        cms_provider_delete: [{ waiting: 0 }],
+        cms_provider_delete_moving_sessions: [{ result: { moved: 0, waiting: 0 } }],
         ...answers,
     });
     const store = new ProviderStore(pool, "ps", { personalSecretStore: secretStore, gitHubTokenCheck: { fetch: github.fetch } });
@@ -282,7 +282,7 @@ test("deleting the provider deletes its secret; a failure on either side keeps b
     ok.secretStore.secrets.set("ghcp-7-1", [TOKEN]);
     assert.equal(await ok.store.deleteProvider("carol-ghcp", 7, false), 0);
     assert.deepEqual(ok.secretStore.calls, [["delete", reference("ghcp-7-1", "v1")]]);
-    assert.deepEqual(ok.pool.statements(), ["cms_provider_in_namespace", "BEGIN", "cms_provider_delete", "COMMIT", "RELEASE"]);
+    assert.deepEqual(ok.pool.statements(), ["cms_provider_in_namespace", "BEGIN", "cms_provider_delete_moving_sessions", "COMMIT", "RELEASE"]);
 
     const unreachable = storeOver({ secretStore: fakeSecretStore({ failDelete: true }), answers: { cms_provider_in_namespace: [row] } });
     await assert.rejects(unreachable.store.deleteProvider("carol-ghcp", 7, false), (err) => {
@@ -290,11 +290,11 @@ test("deleting the provider deletes its secret; a failure on either side keeps b
         assert.match(err.message, /the provider was kept/);
         return true;
     });
-    assert.deepEqual(unreachable.pool.statements(), ["cms_provider_in_namespace", "BEGIN", "cms_provider_delete", "ROLLBACK", "RELEASE"]);
+    assert.deepEqual(unreachable.pool.statements(), ["cms_provider_in_namespace", "BEGIN", "cms_provider_delete_moving_sessions", "ROLLBACK", "RELEASE"]);
 
     const inUse = storeOver({ answers: {
         cms_provider_in_namespace: [row],
-        cms_provider_delete: new Error('PROVIDER_IN_USE: "carol-ghcp" is selected by a default or system-agent override; clear that routing first'),
+        cms_provider_delete_moving_sessions: new Error('PROVIDER_IN_USE: "carol-ghcp" is selected by a default or system-agent override; clear that routing first'),
     } });
     await assert.rejects(inUse.store.deleteProvider("carol-ghcp", 7, false), (err) => err.code === "PROVIDER_IN_USE");
     assert.deepEqual(inUse.secretStore.calls, [], "a provider the database keeps keeps its secret");

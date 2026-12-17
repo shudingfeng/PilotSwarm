@@ -54,8 +54,9 @@ RUN npm ci --omit=dev --prefix deploy/providers/azure/linux-worker
 
 FROM node:24.22.1-trixie-slim
 
+# tini runs as PID 1 to reap orphaned child processes and forward signals to node.
 RUN apt-get update \
-    && apt-get install -y --no-install-recommends ca-certificates git nfs-common \
+    && apt-get install -y --no-install-recommends ca-certificates git nfs-common tini \
     && rm -rf /var/lib/apt/lists/* \
     && chmod u-s /usr/sbin/mount.nfs
 
@@ -131,4 +132,4 @@ RUN set -eu; if [ -n "${COPILOT_PKG_CACHE_HOME:-}" ]; then \
 # Run as the built-in node user (non-root)
 USER node
 
-ENTRYPOINT ["node", "--import", "pilotswarm-sdk/telemetry", "packages/sdk/examples/worker.js"]
+ENTRYPOINT ["tini", "--", "node", "--import", "pilotswarm-sdk/telemetry", "packages/sdk/examples/worker.js"]

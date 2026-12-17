@@ -15,7 +15,7 @@
  * @internal
  */
 export const DURABLE_SESSION_ORCHESTRATION_NAME = "durable-session-v2";
-export const DURABLE_SESSION_LATEST_VERSION = "1.0.1001";
+export const DURABLE_SESSION_LATEST_VERSION = "1.0.1002";
 export const DURABLE_SESSION_COMPATIBILITY_FLOOR_VERSION = "1.0.82";
 
 export const DURABLE_SESSION_RETIRED_MIN_VERSION = "1.0.26";
@@ -37,6 +37,7 @@ export const ORCHESTRATION_VERSION_RETIRED_CODE = "ORCHESTRATION_VERSION_RETIRED
 export const FORK_ORCHESTRATION_BASES: Readonly<Record<string, string>> = Object.freeze({
     "1.0.1000": "1.0.86", // owner routing, on upstream's 1.0.86 (spawn workspace selection)
     "1.0.1001": "1.0.1000", // conditional question answers, on 1.0.1000
+    "1.0.1002": "1.0.88", // owner routing and conditional question answers, on upstream's 1.0.88 (retry exhaustion keeps the error state)
 });
 
 /**

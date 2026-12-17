@@ -44,7 +44,8 @@ function fakeStore({ creationConfigs = true } = {}) {
     const duroxide = {
         async startOrchestrationVersioned(id, _name, input) { starts.push({ id, input }); },
         async enqueueEvent() {},
-        async getStatus() { throw new Error("no status"); },
+        // What duroxide answers for an orchestration not started yet (client-sync-turn-cursors.test.mjs).
+        async getStatus() { return { status: "NotFound", customStatusVersion: 0 }; },
     };
     const client = (options = {}) => {
         const c = new PilotSwarmClient({ store: "postgresql://unused", ...options });
