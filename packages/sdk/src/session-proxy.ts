@@ -1836,6 +1836,14 @@ export function createSessionManagerProxy(
         requestOwnerCapacity(sessionId: string, ownerTag: string) {
             return routeOwnerCapacityActivity(ctx.scheduleActivity("requestOwnerCapacity", { sessionId, ownerTag }));
         },
+        /**
+         * 1.0.1002 (issue 513 at this fork's capacity gate): the session row's highest started turn index, so the
+         * orchestration tells, as a worker's gate wait does, whether an opening prompt it holds is already recorded.
+         * Untagged: any worker answers it, also while the owner's workers are gone.
+         */
+        getSessionTurnHigh(sessionId: string) {
+            return ctx.scheduleActivity("getSessionTurnHigh", { sessionId });
+        },
     /**
      * Resolve a loaded agent config by name. Returns null if not found.
      *
@@ -8398,6 +8406,26 @@ export function registerActivities(
             + `${answer.decision === "ok" ? "" : ` ${answer.code} (${answer.message})`}`,
         );
         return answer;
+    });
+
+    // ── getSessionTurnHigh (issue 513 at the capacity gate, 1.0.1002) ──
+    // The highest turn index that a turn start of the session reached (sessions.turn_high), or null. An earlier attempt
+    // that threw after its turn start recorded the opening prompt at that index, which the orchestration's capacity hold
+    // must not record again (withOpeningRecord asks the same row for a worker's gate). A read that fails fails the
+    // activity; the orchestration then retries the attempt at the same turn index.
+    runtime.registerActivity("getSessionTurnHigh", async (
+        activityCtx: any,
+        input: { sessionId: string },
+    ): Promise<{ turnHigh: number | null }> => {
+        if (!catalog) return { turnHigh: null };
+        const row = await cmsRetryCritical(
+            `getSessionTurnHigh session=${input.sessionId}`,
+            () => catalog!.getSession(input.sessionId),
+            (msg) => activityCtx.traceInfo(msg),
+        );
+        const turnHigh = typeof row?.turnHigh === "number" ? row.turnHigh : null;
+        activityCtx.traceInfo(`[getSessionTurnHigh] session=${input.sessionId} turnHigh=${turnHigh ?? "none"}`);
+        return { turnHigh };
     });
 
     // ── loadKnowledgeIndex ──────────────────────────────────

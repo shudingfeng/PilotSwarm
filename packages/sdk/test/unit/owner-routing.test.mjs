@@ -40,6 +40,7 @@ import { durableSessionOrchestration_1_0_85 } from "../../dist/orchestration_1_0
 import { durableSessionOrchestration_1_0_86 } from "../../dist/orchestration_1_0_86/index.js";
 import { durableSessionOrchestration_1_0_1000 } from "../../dist/orchestration_1_0_1000/index.js";
 import { durableSessionOrchestration_1_0_1001 } from "../../dist/orchestration_1_0_1001/index.js";
+import { durableSessionOrchestration_1_0_1002 } from "../../dist/orchestration/index.js";
 import { WORKSPACE_CHECK_CAP_MS, WORKSPACE_RELEASE_CAP_MS, workspaceRetryDelayMs, WORKSPACE_BUSY_RETRY_SCHEDULE_SECONDS } from "../../dist/orchestration_1_0_1000/state.js";
 import { PilotSwarmClient, PilotSwarmWorker } from "../../dist/index.js";
 
@@ -141,6 +142,9 @@ test("manager activities carry no owner tag; the capacity request carries its ow
     for (const task of [manager.resolveAgentConfig("a"), manager.listModels(), manager.summarizeSession("s-1"), manager.updateCmsState("s-1", "idle")]) {
         assert.notEqual(task.tag, OWNER);
     }
+    // 1.0.1002: the capacity gate's read of the session row goes to any worker, also while the owner's are gone.
+    const turnHigh = manager.getSessionTurnHigh("s-1");
+    assert.deepEqual([turnHigh.name, turnHigh.input, turnHigh.tag, turnHigh.sessionId], ["getSessionTurnHigh", { sessionId: "s-1" }, undefined, undefined]);
 });
 
 test("a worker's filter: five capability tags, plus the owner tag or the capacity tag, never both", () => {
@@ -526,6 +530,9 @@ const PARKED = Symbol("parked");
  * script.fireTimers  how many long timers may fire when nothing is queued
  * script.hang        activity names that never finish: a race against a cap loses
  * script.check       checkWorkspace answer
+ * script.turnHigh    getSessionTurnHigh answers, in order: the session row's highest started turn index (default null)
+ *
+ * A runTurn or getSessionTurnHigh answer { throws: message } fails its activity: the orchestration gets the error.
  */
 function drive(handler, input, script = {}) {
     const kv = new Map(script.kv ?? []);
@@ -534,10 +541,14 @@ function drive(handler, input, script = {}) {
     const statuses = [];
     const turns = [...(script.turns ?? [])];
     const capacity = [...(script.capacity ?? [])];
+    const turnHighs = [...(script.turnHigh ?? [])];
     const queue = (script.queue ?? []).map((e) => (typeof e === "string" || !("msg" in e) ? { msg: e } : e));
     let timersLeft = script.fireTimers ?? 0;
     let now = 1_800_000_000_000;
     let guid = 0;
+    const THROWN = Symbol("thrown");
+    const thrownOr = (value) => (value && typeof value === "object" && typeof value.throws === "string"
+        ? { [THROWN]: new Error(value.throws) } : value);
     const h = {
         count: (name) => activities.filter((a) => a.name === name).length,
         activities,
@@ -597,9 +608,13 @@ function drive(handler, input, script = {}) {
             case "runTurnV6":
             case "runTurnEpochV6":
                 if (turns.length === 0) throw new Error(`runTurn past the script (${JSON.stringify(a.input.prompt).slice(0, 80)})`);
-                return turns.shift();
+                return thrownOr(turns.shift());
             case "requestOwnerCapacity":
                 return capacity.length > 0 ? capacity.shift() : { decision: "ok" };
+            case "getSessionTurnHigh": {
+                const next = turnHighs.length > 0 ? turnHighs.shift() : null;
+                return thrownOr(next !== null && typeof next === "object" ? next : { turnHigh: next });
+            }
             case "checkWorkspace":
                 return script.check ?? { ok: true, path: "/work/app" };
             case "getWorkerSessionPolicy":
@@ -620,8 +635,10 @@ function drive(handler, input, script = {}) {
     };
     let gen = handler(ctx, input);
     let value;
+    let failure;
     for (let step = 0; step < 5_000; step += 1) {
-        const next = gen.next(value);
+        const next = failure ? gen.throw(failure) : gen.next(value);
+        failure = undefined;
         if (next.done) return { ...h, done: true, result: next.value };
         const effect = next.value;
         log.push(describe(effect));
@@ -635,7 +652,13 @@ function drive(handler, input, script = {}) {
                 gen = handler(ctx, effect.input);
                 value = undefined;
                 break;
-            case "activity": value = answer(effect); break;
+            case "activity":
+                value = answer(effect);
+                if (value?.[THROWN]) {
+                    failure = value[THROWN];
+                    value = undefined;
+                }
+                break;
             case "dequeue": {
                 const msg = take();
                 if (msg === undefined) return { ...h, parked: "dequeue" };
@@ -963,6 +986,108 @@ test("an unanswered capacity request always waits its retryAfterMs, a minute, be
     });
     assert.deepEqual(refusedTwice.timersFired, [30_000, 60_000, 120_000]);
     assert.equal(released(refusedTwice), 1);
+});
+
+// ─── Issue 513 at the capacity gate (1.0.1002) ───────────────────────────────
+//
+// A session's opening prompt (a bootstrap prompt with a sender, such as a spawn's task) is recorded once: by the
+// worker's turn start, or by the hold path when a gate holds it (docs/formal/session-orchestration/OpeningPrompt.tla).
+// The hold path writes the record only when the refused attempt says that none exists. A worker's gate says it in its
+// result (session-proxy.ts withOpeningRecord). The capacity gate refuses in the orchestration, before any turn, so it
+// says the same itself: the bit an earlier attempt's result gave (promptRecorded), or the session row's highest
+// started turn reaching this turn index, which an earlier attempt that threw after its turn start leaves.
+
+const KICKOFF = "Review the schema for races.";
+const SPAWN_SENDER = { kind: "agent", sessionId: "mgr-1", display: "agent-manager · task" };
+const kickoff = () => prompt(KICKOFF, { bootstrap: true, sender: SPAWN_SENDER });
+const ownerChild = () => noWorkspace({ ownerTag: OWNER, parentSessionId: "mgr-1", nestingLevel: 1 });
+const ownerBusy = { decision: "busy", retryAfterMs: 45_000, message: "The owner's workers are starting." };
+const workerLost = { throws: "The worker that ran the turn was lost." };
+/** The records of the kickoff that the orchestration wrote itself (the hold path's). */
+const kickoffRecords = (run) => run.activities.filter((a) => a.name === "recordSessionEvent")
+    .flatMap((a) => a.input.events).filter((e) => e.eventType === "user.message" && e.data?.content === KICKOFF).map((e) => e.data);
+const turnInputs = (run) => run.activities.filter((a) => a.name === "runTurnV6").map((a) => a.input);
+
+test("issue 513: a busy answer holds a kickoff whose earlier attempt started its turn and threw, without a second record", () => {
+    // Attempt 1 ran on the owner's worker: its turn start recorded the kickoff, then that worker was lost. The retry
+    // finds no capacity, and the turn the timer then runs gives the held kickoff to the model.
+    const run = drive(durableSessionOrchestration_1_0_1002, ownerChild(), {
+        queue: [kickoff()],
+        capacity: [{ decision: "ok" }, ownerBusy],
+        turns: [workerLost, { type: "completed", content: "reviewed" }],
+        turnHigh: [0],
+        fireTimers: 1,
+    });
+    assert.deepEqual(kickoffRecords(run), [], "the record that turn start wrote stays the only one");
+    assert.deepEqual(run.activities.filter((a) => a.name === "getSessionTurnHigh").map((a) => [a.input, a.tag]),
+        [[{ sessionId: "s-1" }, undefined]], "one read of the session row, on any worker");
+    const [first, held] = turnInputs(run);
+    assert.deepEqual([first.prompt, first.bootstrap, first.turnIndex], [KICKOFF, true, 0]);
+    assert.deepEqual(held.stashedPrompts, [KICKOFF], "the held kickoff reaches the model");
+});
+
+test("issue 513: a busy answer holds a kickoff that no turn start recorded, and records it once", () => {
+    // Attempt 1 threw before its turn start (null: the row has no started turn; -1: none at this index).
+    for (const turnHigh of [null, -1]) {
+        const run = drive(durableSessionOrchestration_1_0_1002, ownerChild(), {
+            queue: [kickoff()],
+            capacity: [{ decision: "ok" }, ownerBusy],
+            turns: [workerLost, { type: "completed", content: "reviewed" }],
+            turnHigh: [turnHigh],
+            fireTimers: 1,
+        });
+        assert.deepEqual(kickoffRecords(run), [{ content: KICKOFF, workspaceQueued: true, sender: SPAWN_SENDER, bootstrap: true }], String(turnHigh));
+        assert.deepEqual(turnInputs(run)[1].stashedPrompts, [KICKOFF], String(turnHigh));
+    }
+});
+
+test("issue 513: a busy answer holds a kickoff whose earlier attempt returned that the record exists, without a read or a record", () => {
+    const run = drive(durableSessionOrchestration_1_0_1002, ownerChild(), {
+        queue: [kickoff()],
+        capacity: [{ decision: "ok" }, ownerBusy],
+        turns: [{ type: "error", message: "The model run failed.", promptRecorded: true }],
+    });
+    assert.equal(run.count("runTurnV6"), 1);
+    assert.deepEqual(kickoffRecords(run), []);
+    assert.equal(run.count("getSessionTurnHigh"), 0, "the bit says it");
+    assert.ok(run.statuses.some((s) => s.status === "waiting" && s.gate === "workspace" && s.waitSeconds === 45));
+});
+
+test("issue 513: a session row that can't be read fails the held attempt as a thrown one: it is retried at its turn index, and nothing is recorded", () => {
+    const run = drive(durableSessionOrchestration_1_0_1002, ownerChild(), {
+        queue: [kickoff()],
+        capacity: [{ decision: "ok" }, ownerBusy, { decision: "ok" }],
+        turns: [workerLost, { type: "completed", content: "reviewed" }],
+        turnHigh: [{ throws: "connection refused" }],
+    });
+    assert.deepEqual(kickoffRecords(run), [], "no guess");
+    assert.equal(run.count("getSessionTurnHigh"), 1);
+    const [first, retry] = turnInputs(run);
+    assert.deepEqual([retry.prompt, retry.bootstrap, retry.turnIndex, retry.retryCount], [KICKOFF, true, first.turnIndex, 2]);
+    assert.ok(first.snapshot.turnKey);
+    assert.equal(retry.snapshot.turnKey, first.snapshot.turnKey, "a thrown attempt's retry: it sends that attempt's key");
+    assert.ok(!("promptRecorded" in retry), "the retry's turn start decides");
+    assert.ok(!("stashedPrompts" in retry), "nothing was held");
+});
+
+test("issue 513: a busy answer reads no session row for a prompt that opens nothing", () => {
+    const run = drive(durableSessionOrchestration_1_0_1002, ownerChild(), {
+        queue: [prompt("hello", { clientMessageIds: ["m-1"] })],
+        capacity: [ownerBusy],
+    });
+    assert.equal(run.count("getSessionTurnHigh"), 0);
+    const held = run.activities.find((a) => a.name === "recordSessionEvent" && a.input.events[0].eventType === "user.message");
+    assert.deepEqual([held.input.events[0].data.content, held.input.events[0].data.workspaceQueued], ["hello", true]);
+});
+
+test("issue 513: a busy answer reads no session row for a turn of machinery alone, with a sender too, as a worker reads none", () => {
+    const run = drive(durableSessionOrchestration_1_0_1002, ownerChild(), {
+        queue: [prompt("[SYSTEM: The manager asks for a status.]", { bootstrap: true, sender: SPAWN_SENDER })],
+        capacity: [ownerBusy],
+    });
+    assert.equal(run.count("requestOwnerCapacity"), 1);
+    assert.equal(run.count("getSessionTurnHigh"), 0);
+    assert.ok(run.statuses.some((s) => s.status === "waiting" && s.gate === "workspace"));
 });
 
 test("the fast busy policy: the first WORKSPACE_BUSY refusal releases the worker and retries follow 10 s, 20 s, 1 min, 3 min", () => {

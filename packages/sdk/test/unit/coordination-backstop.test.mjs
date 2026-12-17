@@ -65,7 +65,7 @@ function workerWith({
     const ctx = { traceInfo() {}, orchestrationVersion: "1.0.1000", isCancelled: () => false };
     const turn = (sessionId, extra = {}, activity = WORKFLOW_INTAKE_TURN_ACTIVITY_NAMES.runTurn) =>
         handlers.get(activity)(ctx, { sessionId, prompt: "hello", config: {}, turnIndex: 1, ...extra });
-    return { turn, ran, reads, asked };
+    return { turn, ran, reads, asked, handlers };
 }
 
 const RAN = { type: "completed", content: "ran" };
@@ -188,4 +188,12 @@ test("issue 513: an opening prompt's attempt that the admission hook holds or re
         assert.deepEqual(started.ran, [], decision);
         assert.ok(!("promptRecorded" in await workerWith({ turnHigh: 0, admission: hook }).turn("untagged", opening())), decision);
     }
+});
+
+test("issue 513: the capacity gate's read gives the session row's highest started turn, or null; a read that fails fails it", async () => {
+    const read = (options) => workerWith(options).handlers.get("getSessionTurnHigh")({ traceInfo() {} }, { sessionId: "tagged" });
+    assert.deepEqual(await read({ turnHigh: 4 }), { turnHigh: 4 });
+    assert.deepEqual(await read({ turnHigh: null }), { turnHigh: null });
+    assert.deepEqual(await read({}), { turnHigh: null });
+    await assert.rejects(read({ failSession: Object.assign(new Error("relation does not exist"), { code: "42P01" }) }), /relation does not exist/);
 });

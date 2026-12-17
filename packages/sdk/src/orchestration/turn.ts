@@ -552,6 +552,37 @@ export function* processPrompt(
                 yield* projectNonRetryableTurnFailure(runtime, capacity.message, clientMessageIds, { statusAfterResponse: true });
                 return;
             }
+            // Issue 513 (1.0.1002): the hold path records an opening prompt only when the refused attempt says that no
+            // record exists, as a worker's gate wait says it (session-proxy.ts withOpeningRecord). This gate refuses
+            // before any turn, so it asks for the same answer here, for the prompts a worker asks it for: a turn of
+            // machinery alone (a system-only or carried-steers turn) opens nothing.
+            // TLA+: docs/formal/session-orchestration/OpeningPrompt.tla Hold
+            const openingPrompt = promptIsBootstrap && sender !== undefined && !systemOnlyTurn && !carriedOnlyTurn;
+            let recorded: boolean;
+            try {
+                recorded = yield* openingPromptRecordedAtGate(runtime, openingPrompt, promptRecorded);
+            } catch (err: any) {
+                // No guess: the attempt fails as an attempt that threw before its turn start does, and is retried at
+                // the same turn index, where the retry's turn start or the hold path records the prompt once.
+                if (intakePayload) yield* noteIntakeResult(runtime, { invocationId: intakePayload.invocationId, sent: false });
+                state.retryCount++;
+                const errorMsg = `The session row could not be read to hold this opening prompt: ${err?.message ?? err}`;
+                ctx.traceInfo(`[orch] ${errorMsg} (attempt ${state.retryCount}/${MAX_RETRIES})`);
+                yield* handleGenericRetry(runtime, errorMsg, {
+                    sourcePrompt: prompt,
+                    systemOnlyTurn,
+                    requiredTool,
+                    cycleOrigin,
+                    turnSystemPrompt,
+                    clientMessageIds,
+                    sender,
+                    attachments,
+                    phase: "runTurn.throw",
+                    bootstrap: promptIsBootstrap,
+                    promptRecorded,
+                });
+                return;
+            }
             // 1.0.83's intake (design 5.5): this attempt ends at a gate before
             // any turn ran, as a worker's gate refusal does, so an invocation
             // it carried was not sent and rides the busy timer's attempt.
@@ -564,6 +595,7 @@ export function* processPrompt(
                 gate: "workspace",
                 code: capacity.code,
                 ...(capacity.retryAfterMs ? { retryAfterMs: capacity.retryAfterMs } : {}),
+                ...(recorded ? { promptRecorded: true } : {}),
             } as TurnResult;
             yield* holdForWorkspace(runtime, refusal, prompt, clientMessageIds, promptIsBootstrap, requiredTool, sender, attachments, {
                 countsAsFailure: capacity.code !== CAPACITY_UNAVAILABLE,
@@ -1340,6 +1372,26 @@ function holdRefusedTurnNote(runtime: DurableSessionRuntime, sourcePrompt: strin
  */
 function heldPromptRecorded(result: TurnResult, isBootstrap: boolean | undefined, sender: MessageSender | undefined, otherwise: boolean): boolean {
     return isBootstrap === true && sender !== undefined ? result.promptRecorded === true : otherwise;
+}
+
+/**
+ * Issue 513 at this fork's capacity gate (1.0.1002): whether the record of the opening prompt that the gate holds
+ * exists, as a worker's gate wait says it (session-proxy.ts withOpeningRecord): the bit an earlier attempt's result
+ * gave (`promptRecorded`), or the session row's highest started turn index reaching this attempt's, which an earlier
+ * attempt that threw after its turn start leaves (it gave no result). Only an opening prompt without the bit reads the
+ * row, through an activity on any worker; a read that fails throws. Any other prompt gets no answer, as from a worker,
+ * and keeps the hold path's own rule (heldPromptRecorded).
+ */
+function* openingPromptRecordedAtGate(
+    runtime: DurableSessionRuntime,
+    openingPrompt: boolean,
+    promptRecorded: boolean,
+): Generator<any, boolean, any> {
+    if (!openingPrompt) return false;
+    if (promptRecorded) return true;
+    const raw: any = yield runtime.manager.getSessionTurnHigh(runtime.input.sessionId);
+    const turnHigh = (typeof raw === "string" ? JSON.parse(raw) : raw)?.turnHigh;
+    return typeof turnHigh === "number" && turnHigh >= runtime.state.iteration;
 }
 
 /**
